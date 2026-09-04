@@ -1,0 +1,28 @@
+AGENTS = gc-toggle thread-hider math-random-override tty-hijack npe-stub gc-disabler hotpatch
+
+.PHONY: all build test clean $(AGENTS)
+
+all: build
+
+build:
+	@for d in $(AGENTS); do \
+	  echo "=== building $$d ==="; \
+	  $(MAKE) -C $$d all || exit 1; \
+	done
+	$(MAKE) -C math-live all
+
+test:
+	@for d in $(AGENTS); do \
+	  echo "=== testing $$d ==="; \
+	  $(MAKE) -C $$d test || exit 1; \
+	done
+
+clean:
+	@for d in $(AGENTS) math-live; do \
+	  $(MAKE) -C $$d clean 2>/dev/null || true; \
+	done
+
+# Convenience: build + test a single agent
+gc-toggle thread-hider math-random-override tty-hijack npe-stub gc-disabler hotpatch:
+	$(MAKE) -C $@ all
+	$(MAKE) -C $@ test

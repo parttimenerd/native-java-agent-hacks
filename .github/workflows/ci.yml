@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'sapmachine'
+
+      - name: Set up Maven
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'sapmachine'
+          cache: 'maven'
+
+      - name: Install Node.js (for math-live Playwright tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build hotpatch
+        run: make -C hotpatch all
+
+      - name: Test hotpatch
+        run: make -C hotpatch test
+
+      - name: Build gc-toggle
+        run: make -C gc-toggle all
+
+      - name: Test gc-toggle
+        run: make -C gc-toggle test
+
+      - name: Build thread-hider
+        run: make -C thread-hider all
+
+      - name: Test thread-hider
+        run: make -C thread-hider test
+
+      - name: Build math-random-override
+        run: make -C math-random-override all
+
+      - name: Test math-random-override
+        run: make -C math-random-override test
+
+      - name: Build tty-hijack
+        run: make -C tty-hijack all
+
+      - name: Test tty-hijack
+        run: make -C tty-hijack test
+
+      - name: Build npe-stub
+        run: make -C npe-stub all
+
+      - name: Test npe-stub (safe modes only)
+        run: make -C npe-stub test
+
+      - name: Build gc-disabler
+        run: make -C gc-disabler all
+
+      - name: Build math-live
+        run: make -C math-live all
+
+      # math-live Playwright tests need a running server — skip in CI for now
+      # To run locally: make -C math-live run  (in one terminal)
+      #                 make -C math-live test  (in another terminal)
