@@ -49,6 +49,12 @@ jobs:
       - name: Test thread-hider
         run: make -C thread-hider test
 
+      - name: Build thread-namer
+        run: make -C thread-namer all
+
+      - name: Test thread-namer
+        run: make -C thread-namer test
+
       - name: Build math-random-override
         run: make -C math-random-override all
 

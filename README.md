@@ -74,6 +74,7 @@ Overhead: ~10 µs per call. Only works in interpreted mode.
 | [hotpatch/](hotpatch/) | Header-only library used by all agents | Symbol scanning, `vm_protect`, vtable copy-on-write | — |
 | [gc-toggle/](gc-toggle/) | Suppress / resume all G1 GC pauses | Patch 6 VM-op vtable slots via `vm_protect`; heap-copy `G1CollectedHeap` vptr | Heap exhaustion → OOM |
 | [thread-hider/](thread-hider/) | Hide a Java thread from all monitoring tools | Per-object `JavaThread` vptr swap, slot 10 (`is_hidden_from_external_view`) | Wrong slot → crash |
+| [thread-namer/](thread-namer/) | Give every thread a random adjective-noun name on every `name()` call | Per-object `JavaThread` vptr swap, slot 22 (`name()`) | `Thread.getName()` unaffected (reads Java field) |
 | [math-random-override/](math-random-override/) | Make `Math.random()` deterministic | JVMTI breakpoint + `ForceEarlyReturnDouble` | ~10 µs/call overhead |
 | [tty-hijack/](tty-hijack/) | Intercept all JVM diagnostic / tty output | Heap-copy vptr swap on `defaultStream`, patch `write()` slot | Deadlock if hook re-enters tty |
 | [npe-stub/](npe-stub/) | Convert or suppress `NullPointerException` | Interpreter stub swap or in-place klass field surgery | Interpreter-only; klass bits version-specific |
