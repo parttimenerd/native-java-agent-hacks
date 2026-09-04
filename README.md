@@ -77,7 +77,7 @@ Overhead: ~10 µs per call. Only works in interpreted mode.
 | [math-random-override/](math-random-override/) | Make `Math.random()` deterministic | JVMTI breakpoint + `ForceEarlyReturnDouble` | ~10 µs/call overhead |
 | [tty-hijack/](tty-hijack/) | Intercept all JVM diagnostic / tty output | Heap-copy vptr swap on `defaultStream`, patch `write()` slot | Deadlock if hook re-enters tty |
 | [npe-stub/](npe-stub/) | Convert or suppress `NullPointerException` | Interpreter stub swap or in-place klass field surgery | Interpreter-only; klass bits version-specific |
-| [gc-disabler/](gc-disabler/) | Suppress G1 GC (no toggle, prototype) | `G1CollectedHeap` vptr + `VM_G1CollectForAllocation` vtable | Heap exhaustion; no way to re-enable |
+| [gc-disabler/](gc-disabler/) | Suppress G1 GC permanently (prototype) | `G1CollectedHeap` vptr + `VM_G1CollectForAllocation` vtable | Heap exhaustion; no Java API to re-enable (see gc-toggle) |
 | [math-live/](math-live/) | Interactive calculator + live browser UI for toggling `Method*` patches | `Method*` surgery via `gHotSpotVMStructs`; self-contained C++ HTTP server | Interpreter-only; ~5 µs/call |
 
 ---

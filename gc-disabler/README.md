@@ -91,7 +91,11 @@ ends with an OOM line and zero `[gc]` log entries.
 
 ## Notes
 
-- This agent suppresses GC **permanently** from VMInit onwards.
+- This agent suppresses GC **permanently** from VMInit onwards because it has
+  no Java API — the vtable patches are never reverted. The underlying
+  `hp::InstanceVtablePatch` / `hp::VtablePatch` objects do hold the original
+  function pointers and could revert them; `gc-toggle/` exposes exactly that
+  as `GcToggle.enable()` / `GcToggle.disable()`.
   Use `gc-toggle/` for runtime control.
 - `G1CollectedHeap` vtable slots 23/24 are version-specific — verify with
   `lldb` if the JVM version changes.
