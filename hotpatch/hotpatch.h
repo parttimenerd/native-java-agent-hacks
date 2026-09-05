@@ -484,6 +484,13 @@ struct InstanceVtablePatch {
     }
 
     bool is_active() const { return vptr_loc != nullptr && fake_vtable != nullptr; }
+
+    // Returns the original function pointer at slot `s` from the saved vtable copy.
+    // Only valid after prepare() has been called.
+    void* saved_slot(int s) const {
+        if (!orig_vtable || s < 0 || s >= nslots_) return nullptr;
+        return orig_vtable[s];
+    }
 };
 
 } // namespace hp
