@@ -1,0 +1,339 @@
+/*
+ * jit-suppressor: prevents named classes or methods from being JIT-compiled by
+ * calling Method::set_not_compilable() on each method via JVMTI.
+ *
+ * Technique:
+ *   CompileQueue::add() is NOT a virtual method (no vtable on CompileQueue), so
+ *   InstanceVtablePatch cannot be used.  Instead, we go directly to the source:
+ *   Method::set_not_compilable(reason, comp_level=-1, report=false) sets two flag
+ *   bits (0x100 and 0x200) in Method::_flags at offset 0x30, which makes
+ *   CompileBroker::compilation_is_prohibited() return true for every compile
+ *   attempt on that method — equivalent to -XX:CompileCommand=exclude at runtime.
+ *
+ *   jmethodID in HotSpot is Method** (indirect pointer).  Dereferencing once gives
+ *   the Method* on which we call set_not_compilable.
+ *
+ *   allow() reverses the suppression by clearing bits 0x100 and 0x200 (bits 8 and 9)
+ *   atomically from Method+0x30.
+ *
+ * Java API (registered via JVMTI ClassPrepare on JitSuppressor):
+ *   suppress(String classInternalName)
+ *   suppress(String classInternalName, String methodName)
+ *   allow(String classInternalName)
+ *   isSuppressed(String classInternalName)
+ *
+ * Suppression of future-loaded classes: when a class appears in ClassPrepare and
+ * its name is in the suppression set, all its methods are immediately marked.
+ *
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ */
+
+#include "../hotpatch/hotpatch.h"
+
+#include <jvmti.h>
+#include <jni.h>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <unordered_set>
+#include <unordered_map>
+#include <mutex>
+#include <stdint.h>
+
+// ── Method::set_not_compilable / flag bits ────────────────────────────────────
+//
+// Verified via disassembly of SapMachine 25 aarch64:
+//   set_not_compilable(reason, comp_level=-1, report=false)
+//     → atomically ORs (0x200 | 0x100) into *(uint32_t*)(method + 0x30)
+//   is_not_compilable(comp_level=-1)
+//     → returns 1 iff BOTH bit9 (0x200) AND bit8 (0x100) are set
+//
+// allow() clears both bits atomically.
+
+static constexpr uint32_t NOT_COMPILABLE_BITS = 0x300u; // bits 8+9
+
+// Method::set_not_compilable(const char* reason, int comp_level, bool report)
+typedef void (*set_not_compilable_fn)(void* method, const char* reason, int comp_level, bool report);
+static set_not_compilable_fn g_set_not_compilable = nullptr;
+
+// ── jmethodID → Method* ───────────────────────────────────────────────────────
+
+// In HotSpot, jmethodID is Method** (an indirect pointer).
+// Dereference once to get the Method*.
+static inline void* jmethodid_to_method(jmethodID mid) {
+    return mid ? *reinterpret_cast<void**>(mid) : nullptr;
+}
+
+// ── Suppression sets ──────────────────────────────────────────────────────────
+
+static std::mutex                      g_mu;
+// Whole-class suppressions (internal name with '/')
+static std::unordered_set<std::string> g_suppressed_classes;
+// Per-method suppressions key: "ClassName/methodName"
+static std::unordered_set<std::string> g_suppressed_methods;
+
+static bool is_class_suppressed(const std::string& klass) {
+    return g_suppressed_classes.count(klass) > 0;
+}
+
+// ── Apply suppression to loaded class methods ──────────────────────────────
+
+static jvmtiEnv* g_jvmti = nullptr;
+
+static void apply_class_suppression(JNIEnv* jni, jclass klass) {
+    if (!g_set_not_compilable) return;
+
+    jint method_count = 0;
+    jmethodID* methods = nullptr;
+    if (g_jvmti->GetClassMethods(klass, &method_count, &methods) != JVMTI_ERROR_NONE) return;
+
+    // Get class signature for method-level suppression check
+    char* sig = nullptr;
+    g_jvmti->GetClassSignature(klass, &sig, nullptr);
+    std::string klass_name;
+    if (sig) {
+        // Convert "LFoo/Bar;" -> "Foo/Bar"
+        klass_name = sig;
+        if (!klass_name.empty() && klass_name[0] == 'L')
+            klass_name = klass_name.substr(1);
+        if (!klass_name.empty() && klass_name.back() == ';')
+            klass_name.pop_back();
+        g_jvmti->Deallocate((unsigned char*)sig);
+    }
+
+    bool whole_class = is_class_suppressed(klass_name);
+
+    for (jint i = 0; i < method_count; i++) {
+        jmethodID mid = methods[i];
+        if (!mid) continue;
+
+        bool suppress_this = whole_class;
+        if (!suppress_this && !klass_name.empty()) {
+            // Check per-method suppression
+            char* mname = nullptr;
+            if (g_jvmti->GetMethodName(mid, &mname, nullptr, nullptr) == JVMTI_ERROR_NONE && mname) {
+                std::string key = klass_name + "/" + mname;
+                g_jvmti->Deallocate((unsigned char*)mname);
+                std::lock_guard<std::mutex> lk(g_mu);
+                suppress_this = g_suppressed_methods.count(key) > 0;
+            }
+        }
+
+        if (suppress_this) {
+            void* method_ptr = jmethodid_to_method(mid);
+            if (method_ptr) {
+                g_set_not_compilable(method_ptr, "jit-suppressor", -1, false);
+                HP_INFO("jit-suppressor: marked not-compilable %s (method_ptr=%p)",
+                        klass_name.c_str(), method_ptr);
+            }
+        }
+    }
+    g_jvmti->Deallocate((unsigned char*)methods);
+}
+
+static void apply_suppression_by_name(JNIEnv* jni, const std::string& klass_name) {
+    // Find the class by name and apply suppression to currently loaded class
+    std::string jni_name = klass_name;  // '/' separators are correct for FindClass
+    jclass klass = jni->FindClass(jni_name.c_str());
+    if (!klass) {
+        jni->ExceptionClear();
+        HP_INFO("jit-suppressor: class %s not yet loaded, will suppress on ClassPrepare",
+                klass_name.c_str());
+        return;
+    }
+    apply_class_suppression(jni, klass);
+    jni->DeleteLocalRef(klass);
+}
+
+static void apply_allow_by_name(JNIEnv* jni, const std::string& klass_name) {
+    std::string jni_name = klass_name;
+    jclass klass = jni->FindClass(jni_name.c_str());
+    if (!klass) { jni->ExceptionClear(); return; }
+
+    jint method_count = 0;
+    jmethodID* methods = nullptr;
+    if (g_jvmti->GetClassMethods(klass, &method_count, &methods) != JVMTI_ERROR_NONE) {
+        jni->DeleteLocalRef(klass);
+        return;
+    }
+
+    for (jint i = 0; i < method_count; i++) {
+        void* method_ptr = jmethodid_to_method(methods[i]);
+        if (!method_ptr) continue;
+        // Atomically clear not-compilable bits
+        uint32_t* flags = reinterpret_cast<uint32_t*>((char*)method_ptr + 0x30);
+        uint32_t old_val, new_val;
+        do {
+            old_val = __atomic_load_n(flags, __ATOMIC_RELAXED);
+            new_val = old_val & ~NOT_COMPILABLE_BITS;
+        } while (!__atomic_compare_exchange_n(flags, &old_val, new_val,
+                                               false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+        __asm__ volatile("dmb ish" ::: "memory");
+    }
+    HP_INFO("jit-suppressor: re-allowed %s (%d methods)", klass_name.c_str(), method_count);
+    g_jvmti->Deallocate((unsigned char*)methods);
+    jni->DeleteLocalRef(klass);
+}
+
+// ── Java native API ───────────────────────────────────────────────────────────
+
+static void JNICALL java_suppress1(JNIEnv* env, jclass, jstring cls) {
+    const char* c = env->GetStringUTFChars(cls, nullptr);
+    std::string klass_name(c);
+    env->ReleaseStringUTFChars(cls, c);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_suppressed_classes.insert(klass_name);
+    }
+    HP_INFO("jit-suppressor: suppress class %s", klass_name.c_str());
+    apply_suppression_by_name(env, klass_name);
+}
+
+static void JNICALL java_suppress2(JNIEnv* env, jclass, jstring cls, jstring meth) {
+    const char* c = env->GetStringUTFChars(cls, nullptr);
+    const char* m = env->GetStringUTFChars(meth, nullptr);
+    std::string klass_name(c);
+    std::string key = klass_name + "/" + std::string(m);
+    env->ReleaseStringUTFChars(cls, c);
+    env->ReleaseStringUTFChars(meth, m);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_suppressed_methods.insert(key);
+    }
+    HP_INFO("jit-suppressor: suppress method %s", key.c_str());
+    // Apply per-method suppression to currently loaded class
+    std::string jni_name = klass_name;
+    jclass klass = env->FindClass(jni_name.c_str());
+    if (klass) {
+        apply_class_suppression(env, klass);
+        env->DeleteLocalRef(klass);
+    } else {
+        env->ExceptionClear();
+    }
+}
+
+static void JNICALL java_allow(JNIEnv* env, jclass, jstring cls) {
+    const char* c = env->GetStringUTFChars(cls, nullptr);
+    std::string klass_name(c);
+    env->ReleaseStringUTFChars(cls, c);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_suppressed_classes.erase(klass_name);
+        // Also remove per-method entries for this class
+        std::string prefix = klass_name + "/";
+        for (auto it = g_suppressed_methods.begin(); it != g_suppressed_methods.end(); ) {
+            if (it->substr(0, prefix.size()) == prefix)
+                it = g_suppressed_methods.erase(it);
+            else
+                ++it;
+        }
+    }
+    HP_INFO("jit-suppressor: allow %s", klass_name.c_str());
+    apply_allow_by_name(env, klass_name);
+}
+
+static jboolean JNICALL java_is_suppressed(JNIEnv* env, jclass, jstring cls) {
+    const char* c = env->GetStringUTFChars(cls, nullptr);
+    bool result;
+    { std::lock_guard<std::mutex> lk(g_mu); result = g_suppressed_classes.count(c) > 0; }
+    env->ReleaseStringUTFChars(cls, c);
+    return result ? JNI_TRUE : JNI_FALSE;
+}
+
+static const JNINativeMethod kMethods[] = {
+    { const_cast<char*>("suppress"),     const_cast<char*>("(Ljava/lang/String;)V"),
+      (void*)java_suppress1 },
+    { const_cast<char*>("suppress"),     const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)V"),
+      (void*)java_suppress2 },
+    { const_cast<char*>("allow"),        const_cast<char*>("(Ljava/lang/String;)V"),
+      (void*)java_allow },
+    { const_cast<char*>("isSuppressed"), const_cast<char*>("(Ljava/lang/String;)Z"),
+      (void*)java_is_suppressed },
+};
+
+// ── JVMTI callbacks ───────────────────────────────────────────────────────────
+
+static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass klass) {
+    char* sig = nullptr;
+    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
+    // Convert "LFoo/Bar;" → "Foo/Bar"
+    std::string klass_name(sig);
+    g_jvmti->Deallocate((unsigned char*)sig);
+    if (!klass_name.empty() && klass_name[0] == 'L')
+        klass_name = klass_name.substr(1);
+    if (!klass_name.empty() && klass_name.back() == ';')
+        klass_name.pop_back();
+
+    // Check if this is JitSuppressor itself — register natives
+    if (klass_name == "JitSuppressor") {
+        HP_INFO("jit-suppressor: registering JitSuppressor natives");
+        jni->RegisterNatives(klass, kMethods, sizeof(kMethods) / sizeof(kMethods[0]));
+        return;
+    }
+
+    // Check if this class or any of its methods are in the suppression set
+    bool whole_class = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        whole_class = g_suppressed_classes.count(klass_name) > 0;
+    }
+
+    if (whole_class) {
+        HP_INFO("jit-suppressor: suppressing newly loaded class %s", klass_name.c_str());
+        apply_class_suppression(jni, klass);
+        return;
+    }
+
+    // Check if any per-method suppression applies
+    std::string prefix = klass_name + "/";
+    bool has_method_suppression = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& key : g_suppressed_methods) {
+            if (key.substr(0, prefix.size()) == prefix) {
+                has_method_suppression = true;
+                break;
+            }
+        }
+    }
+    if (has_method_suppression) {
+        apply_class_suppression(jni, klass);
+    }
+}
+
+static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
+    // Resolve Method::set_not_compilable
+    g_set_not_compilable = (set_not_compilable_fn)hp::find_symbol(
+        "libjvm", "__ZN6Method18set_not_compilableEPKcib");
+    if (!g_set_not_compilable) {
+        HP_ERR("jit-suppressor: Method::set_not_compilable not found — agent disabled");
+    } else {
+        HP_INFO("jit-suppressor: Method::set_not_compilable resolved @ %p", (void*)g_set_not_compilable);
+    }
+}
+
+static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+    HP_INFO("jit-suppressor: VM shutting down");
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
+    hp::g_log_level = hp::parse_log_level(options);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) return JNI_ERR;
+
+    jvmtiCapabilities caps{};
+    caps.can_generate_all_class_hook_events = 1;
+    g_jvmti->AddCapabilities(&caps);
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMInit       = on_vm_init;
+    cbs.VMDeath      = on_vm_death;
+    cbs.ClassPrepare = on_class_prepare;
+    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,       nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH,      nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+
+    HP_INFO("jit-suppressor: agent loaded");
+    return JNI_OK;
+}
