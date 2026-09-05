@@ -70,6 +70,24 @@ jobs:
       - name: Build gc-disabler
         run: make -C gc-disabler all
 
+      - name: Build clock-skew
+        run: make -C clock-skew all
+
+      - name: Test clock-skew
+        run: make -C clock-skew test
+
+      - name: Build safepoint-logger
+        run: make -C safepoint-logger all
+
+      - name: Test safepoint-logger
+        run: make -C safepoint-logger test
+
+      - name: Build jit-suppressor
+        run: make -C jit-suppressor all
+
+      - name: Test jit-suppressor
+        run: make -C jit-suppressor test
+
       - name: Build math-live
         run: make -C math-live all
 
