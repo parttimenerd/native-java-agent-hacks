@@ -18,6 +18,25 @@ Each hack is self-contained in its own directory with a Makefile, a Java demo cl
 
 ---
 
+## The Game
+
+These hacks are primarily **fun** — a playground for exploring how deep you can reach into a live JVM without touching bytecode or using the standard instrumentation APIs. Watching `jstack` show threads named `"lanky-narwhal"` or making `Math.random()` tick like a clock is its own reward.
+
+But each hack also has a **real usefulness angle**: some techniques here are exactly what profilers, debuggers, and chaos-engineering tools do under the hood. Part of the game is finding that angle.
+
+### Constraints (what makes it a game)
+
+1. **No bytecode changes.** `RedefineClasses` and `RetransformClasses` are banned. The bytecode stream the JVM loaded must never be altered.
+2. **No JVMTI debugger APIs** in new agents (`SetBreakpoint`, `ForceEarlyReturn`, `PopFrame`, etc.). `math-random-override` is kept as a documented counter-example.
+3. **Sanctioned techniques only**: vtable patching (`hp::VtablePatch` / `hp::InstanceVtablePatch`), `Method*` entry-point surgery, JNI field access, and Mach-O symbol scanning.
+4. **No hard-coded struct offsets** — all field offsets are read at runtime from `gHotSpotVMStructs`.
+5. **Every patch must revert on `VMDeath`** — the JVM must exit in an unmodified state.
+6. **No deliberate heap corruption** — side effects (OOM from suppressing GC) are acceptable; intentional corruption is not.
+
+See [AGENTS.md](AGENTS.md) for the full rule set.
+
+---
+
 ## How the Techniques Work
 
 ### 1. vtable patching (`hp::VtablePatch`)
@@ -69,17 +88,19 @@ Overhead: ~10 µs per call. Only works in interpreted mode.
 
 ## Agents
 
-| Directory | What it does | Technique | Risk |
-|---|---|---|---|
-| [hotpatch/](hotpatch/) | Header-only library used by all agents | Symbol scanning, `vm_protect`, vtable copy-on-write | — |
-| [gc-toggle/](gc-toggle/) | Suppress / resume all G1 GC pauses | Patch 6 VM-op vtable slots via `vm_protect`; heap-copy `G1CollectedHeap` vptr | Heap exhaustion → OOM |
-| [thread-hider/](thread-hider/) | Hide a Java thread from all monitoring tools | Per-object `JavaThread` vptr swap, slot 10 (`is_hidden_from_external_view`) | Wrong slot → crash |
-| [thread-namer/](thread-namer/) | Give every thread a random adjective-noun name on every `name()` call | Per-object `JavaThread` vptr swap, slot 22 (`name()`) | `Thread.getName()` unaffected (reads Java field) |
-| [math-random-override/](math-random-override/) | Make `Math.random()` deterministic | JVMTI breakpoint + `ForceEarlyReturnDouble` | ~10 µs/call overhead |
-| [tty-hijack/](tty-hijack/) | Intercept all JVM diagnostic / tty output | Heap-copy vptr swap on `defaultStream`, patch `write()` slot | Deadlock if hook re-enters tty |
-| [npe-stub/](npe-stub/) | Convert or suppress `NullPointerException` | Interpreter stub swap or in-place klass field surgery | Interpreter-only; klass bits version-specific |
-| [gc-disabler/](gc-disabler/) | Suppress G1 GC permanently (prototype) | `G1CollectedHeap` vptr + `VM_G1CollectForAllocation` vtable | Heap exhaustion; no Java API to re-enable (see gc-toggle) |
-| [math-live/](math-live/) | Interactive calculator + live browser UI for toggling `Method*` patches | `Method*` surgery via `gHotSpotVMStructs`; self-contained C++ HTTP server | Interpreter-only; ~5 µs/call |
+Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux amd64 (needs porting: replace Mach-O symbol scan + `vm_protect` with ELF/`mprotect` equivalents) · **🔬** = JVMTI-only, more portable but still JDK-version-specific
+
+| Directory | What it does | Technique | Platform | Fun angle | Useful angle | Risk |
+|---|---|---|---|---|---|---|
+| [hotpatch/](hotpatch/) | Header-only library used by all agents | Symbol scanning, `vm_protect`, vtable copy-on-write | 🍎 | — | Core primitive for all vtable hacks | — |
+| [gc-toggle/](gc-toggle/) | Suppress / resume all G1 GC pauses at runtime | Patch 6 VM-op vtable slots; heap-copy `G1CollectedHeap` vptr | 🍎 | Allocate forever without a single GC log line | Chaos engineering: test OOM handling without `kill -9` | Heap exhaustion → OOM |
+| [thread-hider/](thread-hider/) | Hide a Java thread from `jstack`, JConsole, JFR, and all monitoring | Per-object `JavaThread` vptr swap, slot 10 (`is_hidden_from_external_view`) | 🍎 | A ghost thread that no tool can see | Understand how HotSpot enumerates threads internally | Wrong slot → crash |
+| [thread-namer/](thread-namer/) | Give every thread a random adjective-noun name on every `name()` call | Per-object `JavaThread` vptr swap, slot 22 (`name()`) | 🍎 | `jstack` output that reads like a nature documentary | Shows the gap between C++ `JavaThread::name()` and `Thread.getName()` | `Thread.getName()` unaffected (reads Java field) |
+| [math-random-override/](math-random-override/) | Make `Math.random()` return a deterministic counter | JVMTI breakpoint + `ForceEarlyReturnDouble` | 🍎 🔬 | Deterministic "randomness" — flip a coin 1000× and always get heads | Reference for why the debugger API approach is slow; compare to `math-live` | ~10 µs/call overhead; interpreted mode only |
+| [tty-hijack/](tty-hijack/) | Capture all JVM diagnostic / tty output to a gzip file | Heap-copy vptr swap on `defaultStream`, patch `write()` slot | 🍎 | Silently archive every GC log, JIT trace, and safepoint notice | Low-overhead JVM log capture without `-Xlog:file` redirection | Deadlock if hook re-enters tty |
+| [npe-stub/](npe-stub/) | Convert `NullPointerException` to a different type, or suppress it | Interpreter stub swap or in-place klass field surgery | 🍎 | Make NPE throw `ArithmeticException` — chaos for anyone reading stack traces | Explore how HotSpot dispatches interpreter exceptions | Interpreter-only; klass bits version-specific |
+| [gc-disabler/](gc-disabler/) | Suppress G1 GC permanently (prototype) | `G1CollectedHeap` vptr + `VM_G1CollectForAllocation` vtable | 🍎 | Simpler always-on reference for the gc-toggle technique | See `gc-toggle/` for the version with a runtime Java API | Heap exhaustion; no Java API to re-enable |
+| [math-live/](math-live/) | Interactive calculator + live browser UI for live `Method*` patching | `Method*` surgery via `gHotSpotVMStructs`; C++ HTTP server | 🍎 | Toggle `Math.min` → "always 0" live in a browser while the REPL runs | Shows version-independent Method* patching via `gHotSpotVMStructs` | Interpreter-only; ~5 µs/call |
 
 ---
 
