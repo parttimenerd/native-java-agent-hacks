@@ -13,11 +13,11 @@ ThreadHider.class: ThreadHider.java
 
 test: $(TARGET) ThreadHider.class
 	@echo "=== Thread-hider test ==="
-	java -agentpath:$(PWD)/$(TARGET) -cp . ThreadHider 2>&1
+	java -agentpath:$(CURDIR)/$(TARGET) -cp . ThreadHider 2>&1
 
 hide-main: $(TARGET) ThreadHider.class
 	@echo "=== Auto-hide main thread via agent option ==="
-	java -agentpath:$(PWD)/$(TARGET)=main -cp . ThreadHider 2>&1
+	java -agentpath:$(CURDIR)/$(TARGET)=main -cp . ThreadHider 2>&1
 
 check: test
 	@echo "PASS: thread-hider"

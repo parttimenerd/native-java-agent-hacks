@@ -16,11 +16,11 @@ MathRandomOverride.class: MathRandomOverride.java
 
 test: $(TARGET) MathRandomOverride.class
 	@echo "=== Math.random() deterministic override test ==="
-	java -agentpath:$(PWD)/$(TARGET) -cp . MathRandomOverride 2>&1
+	java -agentpath:$(CURDIR)/$(TARGET) -cp . MathRandomOverride 2>&1
 
 test-step: $(TARGET) MathRandomOverride.class
 	@echo "=== Math.random() with step=0.25 ==="
-	java -agentpath:$(PWD)/$(TARGET)=0.25 -cp . MathRandomOverride 2>&1
+	java -agentpath:$(CURDIR)/$(TARGET)=0.25 -cp . MathRandomOverride 2>&1
 
 check: test
 	@echo "PASS: math-random-override"
