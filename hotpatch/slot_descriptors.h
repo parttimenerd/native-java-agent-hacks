@@ -86,6 +86,24 @@ inline const VtableSlot DEFAULT_STREAM_WRITE = {
     "defaultStream::write(const char*, size_t)"
 };
 
+// ── VM_Operation ───────────────────────────────────────────────────────────────
+
+inline const VtableSlot VM_OPERATION_DOIT_PROLOGUE = {
+    "libjvm",
+    "__ZTV12VM_Operation",
+    1,
+    "__ZN12VM_Operation13doit_prologueEv",
+    "VM_Operation::doit_prologue()"
+};
+
+inline const VtableSlot VM_OPERATION_DOIT_EPILOGUE = {
+    "libjvm",
+    "__ZTV12VM_Operation",
+    2,
+    "__ZN12VM_Operation13doit_epilogueEv",
+    "VM_Operation::doit_epilogue()"
+};
+
 // ── All slots (for bulk verification) ─────────────────────────────────────────
 
 inline const VtableSlot ALL_SLOTS[] = {
@@ -96,9 +114,11 @@ inline const VtableSlot ALL_SLOTS[] = {
     VMOP_G1_COLLECT_FOR_ALLOC_DOIT,
     VMOP_G1_COLLECT_FULL_DOIT,
     DEFAULT_STREAM_WRITE,
+    VM_OPERATION_DOIT_PROLOGUE,
+    VM_OPERATION_DOIT_EPILOGUE,
 };
 
-inline constexpr int N_ALL_SLOTS = 7;
+inline constexpr int N_ALL_SLOTS = 9;
 
 } // namespace slots
 } // namespace hp

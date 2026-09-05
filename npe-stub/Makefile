@@ -41,27 +41,27 @@ check: test
 
 test0: libnpe_hijack_mode0.dylib TestNPE.class
 	@echo "=== Mode 0: NPE → ArithmeticException ==="
-	java -agentpath:$(PWD)/libnpe_hijack_mode0.dylib -cp . TestNPE 0 2>&1
+	java -agentpath:$(CURDIR)/libnpe_hijack_mode0.dylib -cp . TestNPE 0 2>&1
 
 test1: libnpe_hijack_mode1.dylib TestNPE.class
 	@echo "=== Mode 1: NPE → IllegalStateException ==="
-	java -agentpath:$(PWD)/libnpe_hijack_mode1.dylib -cp . TestNPE 1 2>&1
+	java -agentpath:$(CURDIR)/libnpe_hijack_mode1.dylib -cp . TestNPE 1 2>&1
 
 test2: libnpe_hijack_mode2.dylib TestNPE.class
 	@echo "=== Mode 2: NPE suppressed (crash demo) ==="
-	java -agentpath:$(PWD)/libnpe_hijack_mode2.dylib -cp . TestNPE 2 2>&1 || true
+	java -agentpath:$(CURDIR)/libnpe_hijack_mode2.dylib -cp . TestNPE 2 2>&1 || true
 
 sp0: libsp_hijack_mode0.dylib TestNPE.class
 	@echo "=== Safepoint Mode 0: observe ==="
-	java -agentpath:$(PWD)/libsp_hijack_mode0.dylib -cp . TestNPE 0 2>&1
+	java -agentpath:$(CURDIR)/libsp_hijack_mode0.dylib -cp . TestNPE 0 2>&1
 
 sp1: libsp_hijack_mode1.dylib TestNPE.class
 	@echo "=== Safepoint Mode 1: trigger via VMThread::execute ==="
-	java -agentpath:$(PWD)/libsp_hijack_mode1.dylib -cp . TestNPE 0 2>&1
+	java -agentpath:$(CURDIR)/libsp_hijack_mode1.dylib -cp . TestNPE 0 2>&1
 
 sp2: libsp_hijack_mode2.dylib TestNPE.class
 	@echo "=== Safepoint Mode 2: arm/disarm swap (3s chaos) ==="
-	java -agentpath:$(PWD)/libsp_hijack_mode2.dylib -cp . TestNPE 0 2>&1 || true
+	java -agentpath:$(CURDIR)/libsp_hijack_mode2.dylib -cp . TestNPE 0 2>&1 || true
 
 clean:
 	rm -f $(TARGETS) TestNPE.class TestNPEExplicit.class

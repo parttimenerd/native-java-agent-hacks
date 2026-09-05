@@ -19,7 +19,7 @@ smoke: $(TARGET)
 	@echo "=== Smoke test: allocation loop, no GC pauses expected ==="
 	java -Xmx14g -Xms1g \
 	     -Xlog:gc*:stdout:time \
-	     -agentpath:$(PWD)/$(TARGET) \
+	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -cp . \
 	     AllocTest 2>&1
 
@@ -31,7 +31,7 @@ renaissance: $(TARGET) $(RENAISSANCE_JAR)
 	@echo "=== Renaissance: finagle-http (allocation-heavy) ==="
 	java -Xmx14g -Xms1g \
 	     -Xlog:gc*:stdout:time \
-	     -agentpath:$(PWD)/$(TARGET) \
+	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -jar $(RENAISSANCE_JAR) finagle-http 2>&1
 
 clean:

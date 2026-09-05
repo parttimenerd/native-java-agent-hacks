@@ -14,17 +14,17 @@ $(DYLIB): agent/math_live_agent.cpp
 # Normal run: interpreter-only patches work in the REPL;
 # JIT-compiled call sites bypass the stubs.
 run: all
-	java -agentpath:$(PWD)/$(DYLIB) -jar $(JAR)
+	java -agentpath:$(CURDIR)/$(DYLIB) -jar $(JAR)
 
 # Interpreter-only run: -Xint disables the JIT entirely so the
 # Method* stubs intercept every call site in the whole JVM.
 # ~10-50x slower but patches are universally effective.
 run-xint: all
-	java -Xint -agentpath:$(PWD)/$(DYLIB) -jar $(JAR)
+	java -Xint -agentpath:$(CURDIR)/$(DYLIB) -jar $(JAR)
 
 # Playwright browser tests — requires `make run` in another terminal first.
 test: all
-	cd $(PWD) && npm ci && npx playwright test
+	cd $(CURDIR) && npm ci && npx playwright test
 
 clean:
 	mvn -q clean

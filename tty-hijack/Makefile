@@ -18,7 +18,7 @@ Test.class: Test.java
 	javac Test.java
 
 test: $(TARGET) Test.class
-	java -agentpath:$(PWD)/$(TARGET)=quiet \
+	java -agentpath:$(CURDIR)/$(TARGET)=quiet \
 	     -XX:+PrintCompilation \
 	     -Xlog:disable \
 	     -cp . Test 2>&1; \
@@ -27,7 +27,7 @@ test: $(TARGET) Test.class
 	  gunzip -c tty_hijack_*.log.gz | head -10 || true
 
 test-ws: $(TARGET_WS) Test.class
-	java -agentpath:$(PWD)/$(TARGET_WS)=quiet \
+	java -agentpath:$(CURDIR)/$(TARGET_WS)=quiet \
 	     -XX:+PrintCompilation \
 	     -Xlog:disable \
 	     -cp . Test 2>&1; \
@@ -36,13 +36,13 @@ test-ws: $(TARGET_WS) Test.class
 	  gunzip -c tty_hijack_ws_*.log.gz | head -10 || true
 
 test-quiet: $(TARGET) Test.class
-	java -agentpath:$(PWD)/$(TARGET)=quiet \
+	java -agentpath:$(CURDIR)/$(TARGET)=quiet \
 	     -XX:+PrintCompilation \
 	     -Xlog:disable \
 	     -cp . Test 2>&1
 
 demo-ws: $(TARGET_WS) TtyDemo.class
-	java -agentpath:$(PWD)/$(TARGET_WS) \
+	java -agentpath:$(CURDIR)/$(TARGET_WS) \
 	     -XX:+PrintCompilation \
 	     -Xlog:gc:stderr \
 	     -cp . TtyDemo

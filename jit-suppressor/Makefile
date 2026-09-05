@@ -17,7 +17,7 @@ JitSuppressorDemo.class: JitSuppressorDemo.java JitSuppressor.class
 test: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
 	@echo "=== jit-suppressor test ==="
 	java -XX:+PrintCompilation \
-	     -agentpath:$(PWD)/$(TARGET) \
+	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -cp . JitSuppressorDemo 2>&1
 
 check: test

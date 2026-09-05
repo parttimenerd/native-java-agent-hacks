@@ -15,7 +15,7 @@ test: $(TARGET) GcToggle.class
 	@echo "=== gc-toggle smoke test ==="
 	java -Xmx512m -Xms64m \
 	     -Xlog:gc*:stdout:time \
-	     -agentpath:$(PWD)/$(TARGET) \
+	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -cp . \
 	     GcToggle 2>&1
 
@@ -23,7 +23,7 @@ bench: $(TARGET) GcToggle.class
 	@echo "=== gc-toggle benchmark: allocation with GC suppressed ==="
 	java -Xmx14g -Xms1g \
 	     -Xlog:gc*:stdout:time \
-	     -agentpath:$(PWD)/$(TARGET) \
+	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -cp . \
 	     GcToggle 2>&1
 
