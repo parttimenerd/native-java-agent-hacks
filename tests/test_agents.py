@@ -1,0 +1,157 @@
+"""
+tests/test_agents.py — pytest harness for native-java-agent-hacks.
+
+Requires: all agents built (`make build`), pytest installed.
+Run: pytest tests/test_agents.py -v
+"""
+import subprocess
+import os
+import glob
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def run(args, **kwargs):
+    kwargs.setdefault("capture_output", True)
+    kwargs.setdefault("text", True)
+    kwargs.setdefault("timeout", 60)
+    r = subprocess.run(args, **kwargs)
+    return r.stdout + r.stderr, r.returncode
+
+
+def agent(name):
+    return f"{REPO}/{name}/lib{name.replace('-', '_')}.dylib"
+
+
+# ── Build smoke tests ──────────────────────────────────────────────────────────
+
+AGENTS = [
+    "gc-toggle",
+    "thread-hider",
+    "thread-namer",
+    "math-random-override",
+    "tty-hijack",
+    "npe-stub",
+    "gc-disabler",
+    "hotpatch",
+]
+
+
+@pytest.mark.parametrize("agent_name", AGENTS)
+def test_agent_builds(agent_name):
+    out, code = run(["make", "-C", f"{REPO}/{agent_name}", "all"])
+    assert code == 0, f"{agent_name} build failed:\n{out}"
+
+
+# ── Slot descriptor verification ──────────────────────────────────────────────
+
+def test_slot_descriptors_verified():
+    """All 7 canonical VtableSlot descriptors must pass against live libjvm."""
+    dylib = f"{REPO}/hotpatch/libhotpatch_test.dylib"
+    out, code = run([
+        "java", f"-agentpath:{dylib}", "-version",
+    ])
+    assert "All 7 slot descriptors OK" in out, \
+        f"Expected 'All 7 slot descriptors OK' in output:\n{out}"
+    assert "FAIL" not in out, f"Slot descriptor failures:\n{out}"
+    # Each slot should be reported as OK
+    for desc in ["JavaThread::is_hidden", "JavaThread::name",
+                 "G1CollectedHeap::collect", "G1CollectedHeap::do_full",
+                 "VM_G1CollectForAllocation::doit", "VM_G1CollectFull::doit",
+                 "defaultStream::write"]:
+        assert desc in out, f"Expected '{desc}' in slot descriptor output:\n{out}"
+
+
+# ── thread-hider ──────────────────────────────────────────────────────────────
+
+def test_thread_hider_hides_main():
+    out, code = run([
+        "java", f"-agentpath:{REPO}/thread-hider/libthread_hider.dylib",
+        "-cp", f"{REPO}/thread-hider", "ThreadHider",
+    ])
+    assert code == 0, f"thread-hider exited {code}:\n{out}"
+    # Demo prints "main thread in getAllStackTraces: false" when hidden
+    assert "getAllStackTraces: false" in out, \
+        f"Expected main thread hidden from getAllStackTraces:\n{out}"
+
+
+# ── thread-namer ──────────────────────────────────────────────────────────────
+
+def test_thread_namer_produces_names():
+    out, code = run([
+        "java", f"-agentpath:{REPO}/thread-namer/libthread_namer.dylib",
+        "-cp", f"{REPO}/thread-namer", "ThreadNamer",
+    ])
+    assert code == 0, f"thread-namer exited {code}:\n{out}"
+    # Agent patches C++ vtable (Layer 1) and Java Thread.name field (Layer 2)
+    assert "patched" in out, \
+        f"Expected '[hotpatch] patched' lines in output:\n{out}"
+    # Thread.getName() must return random adjective-noun names (Layer 2 visible in demo output)
+    import re
+    assert re.search(r'\w+-\w+', out), \
+        f"Expected adjective-noun names in Thread.getName() output:\n{out}"
+
+
+# ── math-random-override ──────────────────────────────────────────────────────
+
+def test_math_random_deterministic():
+    out, code = run([
+        "java", f"-agentpath:{REPO}/math-random-override/libmath_random_override.dylib",
+        "-cp", f"{REPO}/math-random-override", "MathRandomOverride",
+    ])
+    assert code == 0, f"math-random-override exited {code}:\n{out}"
+    # Default step 0.001: output contains 0.001, 0.002, etc.
+    assert "0.001" in out, f"Expected deterministic sequence starting at 0.001:\n{out}"
+
+
+# ── tty-hijack ────────────────────────────────────────────────────────────────
+
+def test_tty_hijack_writes_gz():
+    # Use -version to exit quickly so VMDeath fires and flushes the gz file
+    run([
+        "java",
+        f"-agentpath:{REPO}/tty-hijack/libtty_hijack.dylib=quiet",
+        "-XX:+PrintCompilation", "-Xlog:disable",
+        "-version",
+    ])
+    gz_files = glob.glob(f"{REPO}/tty-hijack/tty_hijack_*.log.gz")
+    assert gz_files, "Expected at least one tty_hijack_*.log.gz file"
+    assert os.path.getsize(gz_files[-1]) > 0, "gz file is empty"
+
+
+# ── npe-stub ──────────────────────────────────────────────────────────────────
+
+def test_npe_mode0_builds():
+    """npe-stub mode 0 builds; runtime behavior is JVM-version-specific."""
+    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode0.dylib"), \
+        "libnpe_hijack_mode0.dylib not found — run make -C npe-stub all"
+
+
+def test_npe_mode1_builds():
+    """npe-stub mode 1 builds; runtime behavior is JVM-version-specific."""
+    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode1.dylib"), \
+        "libnpe_hijack_mode1.dylib not found — run make -C npe-stub all"
+
+
+# ── gc-toggle ─────────────────────────────────────────────────────────────────
+
+def test_gc_toggle_enable_disable():
+    out, code = run([
+        "java", "-Xmx512m", "-Xms64m",
+        "-Xlog:gc*:stdout:time",
+        f"-agentpath:{REPO}/gc-toggle/libgc_toggle.dylib",
+        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+    ], timeout=90)
+    assert code == 0, f"gc-toggle exited {code}:\n{out}"
+    assert "GC re-enabled" in out, f"Expected 'GC re-enabled' in output:\n{out}"
+
+
+# ── gc-disabler ───────────────────────────────────────────────────────────────
+
+def test_gc_disabler_builds():
+    """gc-disabler requires a large heap for its smoke test; just verify it builds."""
+    out, code = run(["make", "-C", f"{REPO}/gc-disabler", "all"])
+    assert code == 0, f"gc-disabler build failed:\n{out}"
+    assert os.path.exists(f"{REPO}/gc-disabler/libgc_disabler.dylib"), \
+        "libgc_disabler.dylib not found after build"

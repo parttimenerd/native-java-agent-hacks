@@ -25,6 +25,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -37,24 +38,20 @@
 // G1CollectedHeap vtable (per-instance copy-on-write)
 // ---------------------------------------------------------------------------
 static constexpr int G1_VTABLE_SLOTS = 70;
-static constexpr int SLOT_COLLECT    = 23;
-static constexpr int SLOT_DO_FULL    = 24;
 
 static hp::InstanceVtablePatch g_g1_patch;
 
 static void replacement_collect(void* /*self*/, int /*cause*/) {
-    fprintf(stderr, "gc_disabler: collect() suppressed\n");
+    HP_INFO("collect() suppressed");
 }
 
 static void replacement_do_full_collection(void* /*self*/, bool /*clear_all*/) {
-    fprintf(stderr, "gc_disabler: do_full_collection() suppressed\n");
+    HP_INFO("do_full_collection() suppressed");
 }
 
 // ---------------------------------------------------------------------------
 // VM_G1CollectForAllocation / VM_G1CollectFull vtables (in-place via VtablePatch)
 // ---------------------------------------------------------------------------
-static constexpr int SLOT_DOIT = 0;
-
 static hp::VtablePatch g_vmop_patch;
 static hp::VtablePatch g_vmfull_patch;
 
@@ -65,18 +62,18 @@ static void* g_g1_heap = nullptr;
 static void replacement_collect_for_alloc_doit(void* op) {
     size_t word_size;
     memcpy(&word_size, (char*)op + 0x20, sizeof(word_size));
-    fprintf(stderr, "gc_disabler: VM_G1CollectForAllocation::doit() intercepted"
-            " (word_size=%zu) — skipping GC\n", word_size);
+    HP_INFO("VM_G1CollectForAllocation::doit() intercepted (word_size=%zu) — skipping GC",
+            word_size);
     void* result = nullptr;
     if (g_g1_heap && g_attempt_at_safepoint && word_size > 0)
         result = g_attempt_at_safepoint(g_g1_heap, word_size, false);
-    fprintf(stderr, "gc_disabler: attempt_allocation_at_safepoint(%zu) → %p%s\n",
+    HP_INFO("attempt_allocation_at_safepoint(%zu) → %p%s",
             word_size, result, result ? "" : " (null — heap full, OOM)");
     memcpy((char*)op + 0x28, &result, sizeof(result));
 }
 
 static void replacement_collect_full_doit(void* /*op*/) {
-    fprintf(stderr, "gc_disabler: VM_G1CollectFull::doit() suppressed\n");
+    HP_INFO("VM_G1CollectFull::doit() suppressed");
 }
 
 // ---------------------------------------------------------------------------
@@ -84,33 +81,29 @@ static void replacement_collect_full_doit(void* /*op*/) {
 // ---------------------------------------------------------------------------
 static bool patch_vtables() {
     void* heap_field = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
-    if (!heap_field) { fprintf(stderr, "gc_disabler: _collectedHeap not found\n"); return false; }
+    if (!heap_field) { HP_ERR("_collectedHeap not found"); return false; }
     void* heap_obj = *(void**)heap_field;
-    if (!heap_obj)   { fprintf(stderr, "gc_disabler: _collectedHeap is null\n");   return false; }
+    if (!heap_obj)   { HP_ERR("_collectedHeap is null");   return false; }
     g_g1_heap = heap_obj;
 
     g_attempt_at_safepoint = (attempt_at_sp_fn)hp::find_symbol(
         "libjvm", "__ZN15G1CollectedHeap31attempt_allocation_at_safepointEmb");
     if (!g_attempt_at_safepoint)
-        fprintf(stderr, "gc_disabler: attempt_allocation_at_safepoint not found\n");
+        HP_ERR("attempt_allocation_at_safepoint not found");
 
-    // Patch G1CollectedHeap (per-instance copy-on-write)
-    fprintf(stderr, "gc_disabler: G1CollectedHeap @ %p  vptr @ %p\n",
-            heap_obj, *(void***)heap_obj);
+    HP_DBG("G1CollectedHeap @ %p  vptr @ %p", heap_obj, *(void***)heap_obj);
     if (!g_g1_patch.prepare(heap_obj, G1_VTABLE_SLOTS)) return false;
-    g_g1_patch.patch_slot(SLOT_COLLECT, (void*)replacement_collect);
-    g_g1_patch.patch_slot(SLOT_DO_FULL, (void*)replacement_do_full_collection);
+    g_g1_patch.patch_slot(hp::slots::G1HEAP_COLLECT,  (void*)replacement_collect);
+    g_g1_patch.patch_slot(hp::slots::G1HEAP_DO_FULL,  (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
-    fprintf(stderr, "gc_disabler: G1CollectedHeap vtable patched (slots %d, %d)\n",
-            SLOT_COLLECT, SLOT_DO_FULL);
+    HP_INFO("G1CollectedHeap vtable patched");
 
-    // Patch VM-op vtables in-place
     bool ok = true;
-    ok &= g_vmop_patch.apply("libjvm", "__ZTV25VM_G1CollectForAllocation",
-                             SLOT_DOIT, (void*)replacement_collect_for_alloc_doit);
-    ok &= g_vmfull_patch.apply("libjvm", "__ZTV16VM_G1CollectFull",
-                               SLOT_DOIT, (void*)replacement_collect_full_doit);
-    if (ok) fprintf(stderr, "gc_disabler: VM-op vtables patched\n");
+    ok &= g_vmop_patch.apply(hp::slots::VMOP_G1_COLLECT_FOR_ALLOC_DOIT,
+                             (void*)replacement_collect_for_alloc_doit);
+    ok &= g_vmfull_patch.apply(hp::slots::VMOP_G1_COLLECT_FULL_DOIT,
+                               (void*)replacement_collect_full_doit);
+    if (ok) HP_INFO("VM-op vtables patched");
     return ok;
 }
 
@@ -118,7 +111,7 @@ static bool patch_vtables() {
 // JVMTI callbacks
 // ---------------------------------------------------------------------------
 static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/, jthread /*thread*/) {
-    fprintf(stderr, "gc_disabler: VMInit — patching vtables\n");
+    HP_INFO("VMInit — patching vtables");
     patch_vtables();
 }
 
@@ -126,13 +119,14 @@ static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
     g_g1_patch.revert();
     g_vmop_patch.revert();
     g_vmfull_patch.revert();
-    fprintf(stderr, "gc_disabler: VMDeath — vtables restored\n");
+    HP_INFO("VMDeath — vtables restored");
 }
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* /*options*/, void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
+    hp::g_log_level = hp::parse_log_level(options);
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        fprintf(stderr, "gc_disabler: GetEnv failed\n");
+        HP_ERR("GetEnv failed");
         return JNI_ERR;
     }
 
@@ -143,6 +137,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* /*options*/, void* /*reser
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,  nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
-    fprintf(stderr, "gc_disabler: agent loaded\n");
+    HP_INFO("agent loaded");
     return JNI_OK;
 }

@@ -24,6 +24,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -60,7 +61,6 @@ static bool  g_quiet   = false;
 typedef void (*write_fn_t)(void*, const char*, size_t);
 static write_fn_t              g_orig_write = nullptr;
 static hp::InstanceVtablePatch g_patch;
-static constexpr int WRITE_SLOT = 1;
 
 // gz log buffer
 struct LogBuffer {
@@ -408,7 +408,7 @@ static void handle_client(int fd) {
             g_ws_clients.push_back(fd);
         }
         // fd is now owned by broadcast loop — don't close here
-        fprintf(stderr, "tty_hijack_ws: websocket client connected (fd=%d)\n", fd);
+        HP_DBG("websocket client connected (fd=%d)", fd);
         return;
     }
 
@@ -450,7 +450,7 @@ static void* server_thread(void*) {
         perror("tty_hijack_ws: bind"); close(g_server_fd); return nullptr;
     }
     listen(g_server_fd, 8);
-    fprintf(stderr, "tty_hijack_ws: HTTP+WS server on http://localhost:%d\n", g_port);
+    HP_INFO("HTTP+WS server on http://localhost:%d", g_port);
 
     while (g_server_running) {
         pollfd pfd{g_server_fd, POLLIN, 0};
@@ -514,20 +514,22 @@ static void hooked_write(void* self, const char* str, size_t len) {
 
 static bool install() {
     void* tty_sym = hp::find_symbol("libjvm", "_tty");
-    if (!tty_sym) { fprintf(stderr,"tty_hijack_ws: _tty not found\n"); return false; }
+    if (!tty_sym) { HP_ERR("_tty not found"); return false; }
     void* stream = *(void**)tty_sym;
-    if (!stream)  { fprintf(stderr,"tty_hijack_ws: _tty is null\n"); return false; }
+    if (!stream)  { HP_ERR("_tty is null"); return false; }
 
     void** orig_vptr = *(void***)stream;
-    fprintf(stderr, "tty_hijack_ws: stream=%p  vptr=%p  slot[%d]=%p\n",
-            stream, orig_vptr, WRITE_SLOT, orig_vptr[WRITE_SLOT]);
+    HP_DBG("stream=%p  vptr=%p  slot[%d]=%p",
+           stream, orig_vptr, hp::slots::DEFAULT_STREAM_WRITE.expected_slot,
+           orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot]);
 
     if (!g_patch.prepare(stream, 32)) return false;
-    g_orig_write = (write_fn_t)orig_vptr[WRITE_SLOT];
-    g_patch.patch_slot(WRITE_SLOT, (void*)hooked_write);
+    g_orig_write = (write_fn_t)orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot];
+    g_patch.patch_slot(hp::slots::DEFAULT_STREAM_WRITE, (void*)hooked_write);
     g_patch.commit(stream);
 
-    fprintf(stderr, "tty_hijack_ws: installed (slot %d → hooked_write)\n", WRITE_SLOT);
+    HP_INFO("installed (slot %d → hooked_write)",
+            hp::slots::DEFAULT_STREAM_WRITE.expected_slot);
     return true;
 }
 
@@ -536,10 +538,10 @@ static void flush_gz() {
     char path[1200];
     snprintf(path, sizeof(path), "%s/tty_hijack_ws_%d.log.gz", g_logdir, (int)getpid());
     gzFile gz = gzopen(path, "wb9");
-    if (!gz) { fprintf(stderr,"tty_hijack_ws: gzopen failed\n"); return; }
+    if (!gz) { HP_ERR("gzopen failed"); return; }
     gzwrite(gz, g_log.data, (unsigned)g_log.size);
     gzclose(gz);
-    fprintf(stderr, "tty_hijack_ws: wrote %zu bytes to %s\n", g_log.size, path);
+    HP_INFO("wrote %zu bytes to %s", g_log.size, path);
 }
 
 static void uninstall() {
@@ -569,7 +571,7 @@ static void uninstall() {
 
     flush_gz();
     g_log.destroy();
-    fprintf(stderr, "tty_hijack_ws: uninstalled\n");
+    HP_INFO("uninstalled");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -588,7 +590,8 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    fprintf(stderr, "tty_hijack_ws: loading (pid=%d)\n", (int)getpid());
+    hp::g_log_level = hp::parse_log_level(options);
+    HP_INFO("loading (pid=%d)", (int)getpid());
 
     if (options && options[0]) {
         char buf[2048]; strncpy(buf, options, sizeof(buf)-1); buf[sizeof(buf)-1]='\0';
@@ -598,8 +601,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
             else if (strcmp(tok,"quiet")==0)      g_quiet = true;
         }
     }
-    fprintf(stderr, "tty_hijack_ws: port=%d  logdir='%s'  quiet=%s\n",
-            g_port, g_logdir, g_quiet?"yes":"no");
+    HP_INFO("port=%d  logdir='%s'  quiet=%s", g_port, g_logdir, g_quiet?"yes":"no");
 
     if (!g_log.init(256*1024)) return JNI_ERR;
 

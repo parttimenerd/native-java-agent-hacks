@@ -18,12 +18,6 @@ jobs:
         with:
           java-version: '25'
           distribution: 'sapmachine'
-
-      - name: Set up Maven
-        uses: actions/setup-java@v4
-        with:
-          java-version: '25'
-          distribution: 'sapmachine'
           cache: 'maven'
 
       - name: Install Node.js (for math-live Playwright tests)
@@ -34,7 +28,7 @@ jobs:
       - name: Build hotpatch
         run: make -C hotpatch all
 
-      - name: Test hotpatch
+      - name: Test hotpatch (includes slot descriptor verification against live libjvm)
         run: make -C hotpatch test
 
       - name: Build gc-toggle
@@ -78,6 +72,15 @@ jobs:
 
       - name: Build math-live
         run: make -C math-live all
+
+      - name: Run make check (all agents)
+        run: make check
+
+      - name: Install pytest
+        run: pip install pytest
+
+      - name: Run pytest harness
+        run: pytest tests/test_agents.py -v
 
       # math-live Playwright tests need a running server — skip in CI for now
       # To run locally: make -C math-live run  (in one terminal)

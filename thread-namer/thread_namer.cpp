@@ -2,27 +2,31 @@
  * thread_namer: JVMTI agent that patches JavaThread::name() to return a fresh
  * random adjective-noun name on every call.
  *
- * Effect: every tool that reads thread names (jstack, JConsole, VisualVM,
- * Thread.getAllStackTraces(), JFR) sees a different random name each time it
- * asks.  The actual Java Thread.getName() is unaffected — that reads a field
- * on the Java object, not this virtual method.  Only the JVM-internal C++
- * name() path (used by diagnostic output) is redirected.
+ * Two interception layers:
  *
- * Technique: per-instance vtable swap on every JavaThread object.
- *   • JavaThread::name() is at vtable slot 22 on SapMachine 25 aarch64.
- *   • hp::InstanceVtablePatch makes a private malloc'd copy of the vtable,
- *     patches slot 22, and atomically swaps the vptr in the target thread.
- *   • The replacement returns a pointer to a static thread-local buffer
- *     (valid for the duration of the call; callers copy it immediately).
+ * Layer 1 — C++ vtable patch (JavaThread::name(), slot 22):
+ *   Affects JVM-internal diagnostic paths: jstack, JConsole, JVMTI thread
+ *   info, JFR, Thread.getAllStackTraces() key iteration.  Per-instance
+ *   copy-on-write via hp::InstanceVtablePatch.
+ *
+ * Layer 2 — Java Thread.name field update via JNI SetObjectField:
+ *   Each time a thread is patched, its Java-side name field is also set to a
+ *   fresh random name.  This makes Thread.getName() return the random name
+ *   at the moment of patching.  Since the C++ name() vtable is also patched,
+ *   subsequent calls through JVM diagnostics return a *new* random name each
+ *   time, while Thread.getName() returns the name set at patch time (until
+ *   the thread is re-patched).
  *
  * Options:
  *   -agentpath:libthread_namer.dylib           — rename all threads
  *   -agentpath:libthread_namer.dylib=main      — rename only "main"
+ *   -agentpath:libthread_namer.dylib=quiet     — suppress log output
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -58,8 +62,6 @@ static const char* k_noun[] = {
 static constexpr int N_ADJ  = sizeof(k_adj)  / sizeof(k_adj[0]);
 static constexpr int N_NOUN = sizeof(k_noun) / sizeof(k_noun[0]);
 
-// Returns a random "adjective-noun" string into a thread-local buffer.
-// Safe to call from any thread; callers must copy before the next call.
 static const char* random_name() {
     static thread_local char buf[64];
     int a = rand() % N_ADJ;
@@ -69,25 +71,22 @@ static const char* random_name() {
 }
 
 // ---------------------------------------------------------------------------
-// Per-thread vtable patches
+// Layer 1: per-thread C++ vtable patches
 // ---------------------------------------------------------------------------
 
 static std::mutex g_lock;
 static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_patched;
 
 static constexpr int JAVATHREAD_VTABLE_SLOTS = 35;
-static constexpr int SLOT_NAME = 22;  // JavaThread::name() — SapMachine 25 aarch64
 
-// Replacement for JavaThread::name(): return fresh random name every call.
 static const char* replacement_name(void* /*self*/) {
     return random_name();
 }
 
-// ---------------------------------------------------------------------------
-// JVMTI helpers
-// ---------------------------------------------------------------------------
-
 static jvmtiEnv* g_jvmti = nullptr;
+
+// JNI cache for Thread.name field
+static jfieldID g_name_field = nullptr;
 
 static void* get_native_thread(JNIEnv* jni, jthread thread) {
     jclass cls = jni->FindClass("java/lang/Thread");
@@ -97,21 +96,36 @@ static void* get_native_thread(JNIEnv* jni, jthread thread) {
     return (void*)jni->GetLongField(thread, fid);
 }
 
-static void patch_thread(void* native, const char* java_name) {
+// Update the Java Thread.name field so Thread.getName() returns the random name.
+static void set_java_name(JNIEnv* jni, jthread thread, const char* name) {
+    if (!g_name_field || !jni || !thread) return;
+    jstring jname = jni->NewStringUTF(name);
+    if (!jname) return;
+    jni->SetObjectField(thread, g_name_field, jname);
+    jni->DeleteLocalRef(jname);
+}
+
+static void patch_thread(JNIEnv* jni, jthread thread,
+                         void* native, const char* java_name) {
     if (!native) return;
     std::lock_guard<std::mutex> lk(g_lock);
     uintptr_t key = (uintptr_t)native;
     if (g_patched.count(key)) return;
 
     auto* p = new hp::InstanceVtablePatch();
-    if (!p->apply(native, SLOT_NAME, (void*)replacement_name,
+    if (!p->apply(native, hp::slots::JAVATHREAD_NAME, (void*)replacement_name,
                   JAVATHREAD_VTABLE_SLOTS)) {
         delete p;
-        fprintf(stderr, "thread_namer: failed to patch thread '%s'\n", java_name);
+        HP_ERR("failed to patch thread '%s'", java_name);
         return;
     }
     g_patched[key] = p;
-    fprintf(stderr, "thread_namer: patched '%s' @ %p\n", java_name, native);
+
+    // Also update the Java-side name field
+    const char* rname = random_name();
+    set_java_name(jni, thread, rname);
+
+    HP_INFO("patched '%s' → '%s' @ %p", java_name, rname, native);
 }
 
 static void unpatch_thread(void* native) {
@@ -145,7 +159,7 @@ static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
     g_jvmti->GetThreadInfo(thread, &info);
     const char* name = info.name ? info.name : "";
     if (should_patch(name))
-        patch_thread(get_native_thread(jni, thread), name);
+        patch_thread(jni, thread, get_native_thread(jni, thread), name);
     if (info.name) g_jvmti->Deallocate((unsigned char*)info.name);
 }
 
@@ -157,8 +171,14 @@ static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
 
 static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
                                 jthread /*thread*/) {
-    // Patch threads already alive at VMInit (the main thread and any
-    // early-started system threads).
+    // Cache Thread.name field ID
+    jclass thread_cls = jni->FindClass("java/lang/Thread");
+    if (thread_cls) {
+        g_name_field = jni->GetFieldID(thread_cls, "name", "Ljava/lang/String;");
+        if (!g_name_field) jni->ExceptionClear();
+    }
+
+    // Patch threads already alive at VMInit
     jint count = 0;
     jthread* threads = nullptr;
     if (g_jvmti->GetAllThreads(&count, &threads) == JVMTI_ERROR_NONE) {
@@ -167,7 +187,8 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
             g_jvmti->GetThreadInfo(threads[i], &info);
             const char* name = info.name ? info.name : "";
             if (should_patch(name))
-                patch_thread(get_native_thread(jni, threads[i]), name);
+                patch_thread(jni, threads[i],
+                             get_native_thread(jni, threads[i]), name);
             if (info.name) g_jvmti->Deallocate((unsigned char*)info.name);
         }
         g_jvmti->Deallocate((unsigned char*)threads);
@@ -186,9 +207,10 @@ static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
                                      void* /*reserved*/) {
+    hp::g_log_level = hp::parse_log_level(options);
     srand((unsigned)time(nullptr));
 
-    if (options && options[0])
+    if (options && options[0] && !strstr(options, "quiet") && !strstr(options, "verbose"))
         g_target = strdup(options);
 
     vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2);
@@ -204,8 +226,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START,  nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END,    nullptr);
 
-    fprintf(stderr, "thread_namer: loaded (target=%s)\n",
-            g_target ? g_target : "ALL");
+    HP_INFO("loaded (target=%s)", g_target ? g_target : "ALL");
     return 0;
 }
 

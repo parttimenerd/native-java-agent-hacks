@@ -29,6 +29,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -47,7 +48,6 @@ static std::mutex g_hidden_lock;
 static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_hidden_threads;
 
 static constexpr int JAVATHREAD_VTABLE_SLOTS = 35;
-static constexpr int SLOT_IS_HIDDEN = 10;  // vptr[10] = is_hidden_from_external_view()
 
 static bool replacement_is_hidden(void* /*self*/) { return true; }
 
@@ -62,7 +62,7 @@ static void* get_native_thread(JNIEnv* jni, jthread thread) {
     jfieldID eetopField = jni->GetFieldID(threadClass, "eetop", "J");
     if (!eetopField) {
         jni->ExceptionClear();
-        fprintf(stderr, "thread_hider: eetop field not found in Thread\n");
+        HP_ERR("eetop field not found in Thread");
         return nullptr;
     }
     jlong eetop = jni->GetLongField(thread, eetopField);
@@ -80,13 +80,13 @@ static bool hide_thread(void* native_thread) {
     if (g_hidden_threads.count(key)) return true;
 
     auto* patch = new hp::InstanceVtablePatch();
-    if (!patch->apply(native_thread, SLOT_IS_HIDDEN,
+    if (!patch->apply(native_thread, hp::slots::JAVATHREAD_IS_HIDDEN,
                       (void*)replacement_is_hidden, JAVATHREAD_VTABLE_SLOTS)) {
         delete patch;
         return false;
     }
     g_hidden_threads[key] = patch;
-    fprintf(stderr, "thread_hider: thread %p hidden (vptr swapped)\n", native_thread);
+    HP_INFO("thread %p hidden (vptr swapped)", native_thread);
     return true;
 }
 
@@ -101,7 +101,7 @@ static bool show_thread(void* native_thread) {
     it->second->revert();
     delete it->second;
     g_hidden_threads.erase(it);
-    fprintf(stderr, "thread_hider: thread %p shown (vptr restored)\n", native_thread);
+    HP_INFO("thread %p shown (vptr restored)", native_thread);
     return true;
 }
 
@@ -113,7 +113,7 @@ static void JNICALL java_hide_current_thread(JNIEnv* jni, jclass /*cls*/) {
     if (g_jvmti->GetCurrentThread(&current) != JVMTI_ERROR_NONE) return;
     void* native = get_native_thread(jni, current);
     if (!native) {
-        fprintf(stderr, "thread_hider: could not get native thread for current thread\n");
+        HP_ERR("could not get native thread for current thread");
         return;
     }
     hide_thread(native);
@@ -157,7 +157,7 @@ static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
     g_jvmti->Deallocate((unsigned char*)sig);
     if (!match) return;
 
-    fprintf(stderr, "thread_hider: ThreadHider class loaded — registering native methods\n");
+    HP_INFO("ThreadHider class loaded — registering native methods");
     jni->RegisterNatives(klass, kNativeMethods,
                          sizeof(kNativeMethods) / sizeof(kNativeMethods[0]));
 }
@@ -178,8 +178,7 @@ static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread th
     if (match) {
         void* native = get_native_thread(jni, thread);
         if (native) {
-            fprintf(stderr, "thread_hider: auto-hiding thread '%s' @ %p\n",
-                    g_target_thread_name, native);
+            HP_INFO("auto-hiding thread '%s' @ %p", g_target_thread_name, native);
             hide_thread(native);
         }
     }
@@ -192,18 +191,19 @@ static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
         delete patch;
     }
     g_hidden_threads.clear();
-    fprintf(stderr, "thread_hider: VMDeath — all vtables restored\n");
+    HP_INFO("VMDeath — all vtables restored");
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
+    hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        fprintf(stderr, "thread_hider: GetEnv failed\n");
+        HP_ERR("GetEnv failed");
         return JNI_ERR;
     }
 
-    if (options && options[0]) {
+    if (options && options[0] && !strstr(options, "quiet") && !strstr(options, "verbose")) {
         g_target_thread_name = strdup(options);
-        fprintf(stderr, "thread_hider: will auto-hide thread named '%s'\n", options);
+        HP_INFO("will auto-hide thread named '%s'", options);
     }
 
     jvmtiCapabilities caps{};
@@ -220,6 +220,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (g_target_thread_name)
         g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
 
-    fprintf(stderr, "thread_hider: agent loaded\n");
+    HP_INFO("agent loaded");
     return JNI_OK;
 }
