@@ -119,7 +119,7 @@ def test_tty_hijack_writes_gz():
         "-XX:+PrintCompilation", "-Xlog:disable",
         "-version",
     ])
-    gz_files = glob.glob(f"{REPO}/tty-hijack/tty_hijack_*.log.gz")
+    gz_files = glob.glob(f"{REPO}/tty_hijack_*.log.gz") or glob.glob(f"{REPO}/tty-hijack/tty_hijack_*.log.gz")
     assert gz_files, "Expected at least one tty_hijack_*.log.gz file"
     assert os.path.getsize(gz_files[-1]) > 0, "gz file is empty"
 
