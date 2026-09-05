@@ -4,25 +4,31 @@
  *
  * Building blocks
  * ───────────────
- *  1. hp::find_symbol(lib, sym)       — locate private Mach-O symbols at runtime
- *  2. hp::make_writable(ptr, len)     — make __DATA_CONST vtable pages writable
- *     hp::restore_protection(…)       — restore page protection after patching
- *     hp::write_ptr_atomic(loc, val)  — atomic pointer store + dmb ish barrier
- *  3. hp::VtablePatch                 — in-place patch of a shared vtable
- *                                       (affects every instance; requires vm_protect)
- *  4. hp::InstanceVtablePatch         — per-object vtable copy-on-write
- *                                       (affects one object; no mprotect needed)
+ *  1. hp::find_symbol(lib, sym)          — locate private Mach-O symbols at runtime
+ *  2. hp::make_writable / restore_protection / write_ptr_atomic
+ *                                         — page-protection and atomic pointer writes
+ *  3. hp::VtableSlot                      — descriptor (class, slot#, method sym, description)
+ *     hp::find_vtable_slot(desc)          — resolve slot# at runtime, auto-recover if moved
+ *     hp::parse_log_level(options)        — parse "quiet"/"verbose" from agent options
+ *  4. hp::VtablePatch                     — in-place patch of a shared vtable
+ *                                           (affects every instance; requires vm_protect)
+ *  5. hp::InstanceVtablePatch             — per-object vtable copy-on-write
+ *                                           (affects one object; no vm_protect needed)
  *
- * All functions return bool / nullptr on failure and print to stderr.
+ * Logging
+ * ───────
+ *  Set hp::g_log_level before calling any hp:: function:
+ *    0 = errors only   1 = info (default)   2 = debug/trace
+ *  Convenience: call hp::parse_log_level(options) in Agent_OnLoad.
+ *  Macros HP_ERR / HP_INFO / HP_DBG are available after including this header.
  *
  * Platform notes
  * ──────────────
- *  • hp::make_writable uses Mach vm_protect, not POSIX mprotect.  On Apple Silicon
+ *  • make_writable uses Mach vm_protect, not POSIX mprotect.  On Apple Silicon
  *    the PPL blocks mprotect for __DATA_CONST but allows vm_protect(RW).
- *  • __TEXT pages (JIT code) cannot be made writable on Apple Silicon even with
- *    vm_protect.  See HOT.md §II.
- *  • Vtable slot numbers are version-specific.  Use hp::verify_slot() before
- *    patching to catch mismatches early.
+ *  • __TEXT pages cannot be made writable on Apple Silicon.  See HOT.md §II.
+ *  • Vtable slot numbers are JVM-version-specific.  Use VtableSlot descriptors
+ *    with find_vtable_slot() to catch and auto-recover from slot drift.
  *
  * Usage — every translation unit that includes this header gets its own copy of
  * each inline function (static linkage).  Safe to include from multiple .cpp files.
@@ -44,6 +50,41 @@
 namespace hp {
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Logging
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Per-translation-unit log level.  Set via hp::g_log_level = N or parse_log_level().
+static int g_log_level = 1;  // 0=errors 1=info 2=debug
+
+/*
+ * parse_log_level(options)
+ *
+ * Extract a log level from an agent options string.
+ * Scans for substrings:  "quiet" → 0,  "verbose" → 2,  default → 1.
+ * Agents call this once in Agent_OnLoad:
+ *   hp::g_log_level = hp::parse_log_level(options);
+ */
+inline int parse_log_level(const char* options) {
+    if (!options) return 1;
+    if (strstr(options, "quiet"))   return 0;
+    if (strstr(options, "verbose")) return 2;
+    return 1;
+}
+
+} // namespace hp  (macros must be outside namespace)
+
+// Logging macros — usable anywhere after this header is included.
+// Use HP_INFO / HP_ERR / HP_DBG instead of raw fprintf(stderr, ...) in agents.
+#define HP_ERR(fmt, ...)  do { if (hp::g_log_level >= 0) \
+    fprintf(stderr, "[hotpatch] ERR  " fmt "\n", ##__VA_ARGS__); } while(0)
+#define HP_INFO(fmt, ...) do { if (hp::g_log_level >= 1) \
+    fprintf(stderr, "[hotpatch] " fmt "\n", ##__VA_ARGS__); } while(0)
+#define HP_DBG(fmt, ...)  do { if (hp::g_log_level >= 2) \
+    fprintf(stderr, "[hotpatch] DBG  " fmt "\n", ##__VA_ARGS__); } while(0)
+
+namespace hp {
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 1.  Symbol scanning
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -58,7 +99,7 @@ namespace hp {
  * Returns the symbol's runtime address, or nullptr on failure.
  *
  * Example:
- *   void* heap_field = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
+ *   void* heap = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
  */
 inline void* find_symbol(const char* lib_substr, const char* sym_name) {
     const char* want = sym_name + (sym_name[0] == '_' ? 1 : 0);
@@ -68,13 +109,13 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
         const char* name = _dyld_get_image_name(i);
         if (!name || !strstr(name, lib_substr)) continue;
 
-        intptr_t slide            = _dyld_get_image_vmaddr_slide(i);
-        const mach_header_64* mh  = (const mach_header_64*)_dyld_get_image_header(i);
+        intptr_t slide           = _dyld_get_image_vmaddr_slide(i);
+        const mach_header_64* mh = (const mach_header_64*)_dyld_get_image_header(i);
         if (!mh || mh->magic != MH_MAGIC_64) continue;
 
-        const load_command*        lc      = (const load_command*)((char*)mh + sizeof(mach_header_64));
-        const symtab_command*      symtab  = nullptr;
-        const segment_command_64*  linkedit = nullptr;
+        const load_command*       lc       = (const load_command*)((char*)mh + sizeof(mach_header_64));
+        const symtab_command*     symtab   = nullptr;
+        const segment_command_64* linkedit = nullptr;
 
         for (uint32_t j = 0; j < mh->ncmds; j++) {
             if (lc->cmd == LC_SYMTAB)
@@ -87,14 +128,12 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
         }
         if (!symtab || !linkedit) continue;
 
-        // __LINKEDIT: link_base = vmaddr+slide − fileoff maps file offsets → vm addrs
-        const char*      link_base = (const char*)(linkedit->vmaddr + slide - linkedit->fileoff);
-        const nlist_64*  syms      = (const nlist_64*)(link_base + symtab->symoff);
-        const char*      strtab    = link_base + symtab->stroff;
+        const char*     link_base = (const char*)(linkedit->vmaddr + slide - linkedit->fileoff);
+        const nlist_64* syms      = (const nlist_64*)(link_base + symtab->symoff);
+        const char*     strtab    = link_base + symtab->stroff;
 
         for (uint32_t k = 0; k < symtab->nsyms; k++) {
             const nlist_64& s = syms[k];
-            // Skip debug/stab entries and undefined symbols
             if ((s.n_type & 0xe0) != 0 || s.n_sect == 0) continue;
             const char* sname = strtab + s.n_un.n_strx;
             if (sname[0] == '_') sname++;
@@ -102,13 +141,12 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
                 return (void*)(s.n_value + slide);
         }
     }
-    fprintf(stderr, "hp::find_symbol: '%s' not found in images containing '%s'\n",
-            sym_name, lib_substr);
+    HP_ERR("find_symbol: '%s' not found in images containing '%s'", sym_name, lib_substr);
     return nullptr;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2.  Page protection
+// 2.  Page protection  +  atomic pointer write
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
@@ -116,42 +154,52 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
  *
  * Make the page(s) covering [addr, addr+len) writable via Mach vm_protect.
  * Tries READ|WRITE|EXECUTE first; falls back to READ|WRITE.
- * Returns true on success.  Does NOT restore protection — call restore_protection
- * afterwards if the page should go back to read-only.
+ * Returns true on success.
  */
 inline bool make_writable(void* addr, size_t len) {
-    mach_port_t   task     = mach_task_self();
-    vm_address_t  page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
-    vm_size_t     page_len = len + ((vm_address_t)addr - page);
+    mach_port_t  task     = mach_task_self();
+    vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
+    vm_size_t    page_len = len + ((vm_address_t)addr - page);
 
-    kern_return_t kr = vm_protect(task, page, page_len, /*set_max=*/false,
+    kern_return_t kr = vm_protect(task, page, page_len, false,
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
     if (kr == KERN_SUCCESS) return true;
 
     kr = vm_protect(task, page, page_len, false, VM_PROT_READ | VM_PROT_WRITE);
     if (kr == KERN_SUCCESS) return true;
 
-    fprintf(stderr, "hp::make_writable: vm_protect failed at %p len=%zu (kr=%d)\n",
-            addr, len, (int)kr);
+    HP_ERR("make_writable: vm_protect failed at %p len=%zu (kr=%d)", addr, len, (int)kr);
     return false;
 }
 
 /*
  * restore_protection(addr, len, prot)
  *
- * Restore page protection after patching.  Typical call after patching a
- * vtable slot that lives in __DATA_CONST:
+ * Restore page protection after patching.  Typical use after patching a vtable
+ * slot in __DATA_CONST:
  *   hp::restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
  */
 inline bool restore_protection(void* addr, size_t len, vm_prot_t prot) {
-    mach_port_t   task     = mach_task_self();
-    vm_address_t  page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
-    vm_size_t     page_len = len + ((vm_address_t)addr - page);
-    kern_return_t kr       = vm_protect(task, page, page_len, false, prot);
+    mach_port_t  task     = mach_task_self();
+    vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
+    vm_size_t    page_len = len + ((vm_address_t)addr - page);
+    kern_return_t kr      = vm_protect(task, page, page_len, false, prot);
     if (kr != KERN_SUCCESS)
-        fprintf(stderr, "hp::restore_protection: vm_protect failed at %p (kr=%d)\n",
-                addr, (int)kr);
+        HP_ERR("restore_protection: vm_protect failed at %p (kr=%d)", addr, (int)kr);
     return kr == KERN_SUCCESS;
+}
+
+/*
+ * write_ptr_atomic(location, new_value)
+ *
+ * Atomically write a pointer to *location (sequential consistency) followed by
+ * a full data memory barrier so all CPUs see the new value before subsequent
+ * loads/stores.  Use for patching Method::_from_interpreted_entry and similar
+ * fields that are read by other threads without a lock.
+ */
+inline void write_ptr_atomic(void** location, void* new_value) {
+    __atomic_store_n(location, new_value, __ATOMIC_SEQ_CST);
+    __asm__ volatile("dmb ish" ::: "memory");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -160,15 +208,12 @@ inline bool restore_protection(void* addr, size_t len, vm_prot_t prot) {
 
 namespace detail {
 
-// Atomic pointer store with full sequential consistency.
-// Prevents the CPU from reordering the vptr write with surrounding loads.
 inline void atomic_store_ptr(void*** loc, void** value) {
     __atomic_store_n(loc, value, __ATOMIC_SEQ_CST);
 }
 
-// vptr_base_of(vtable_sym_addr) — the in-object vptr points 2 words past the symbol.
-// Layout (Itanium ABI):  [offset-to-top][RTTI ptr][vfunc0][vfunc1]...
-//                         ^sym                     ^vptr
+// Itanium ABI: [offset-to-top][RTTI ptr][vfunc0][vfunc1]...
+//                ^vtable_sym              ^vptr
 inline void** vptr_base_of(void* vtable_sym_addr) {
     return (void**)((char*)vtable_sym_addr + 2 * sizeof(void*));
 }
@@ -176,44 +221,87 @@ inline void** vptr_base_of(void* vtable_sym_addr) {
 } // namespace detail
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2b.  Atomic pointer write with memory barrier
+// 3.  VtableSlot descriptor  +  find_vtable_slot()
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
- * write_ptr_atomic(location, new_value)
+ * VtableSlot — a self-describing vtable slot.
  *
- * Atomically write a pointer value to *location with sequential consistency,
- * followed by a data memory barrier (dmb ish) so that all CPUs see the new
- * value before any subsequent loads/stores.
+ * Carrying the expected slot number *and* the method symbol name lets
+ * find_vtable_slot() verify the slot at runtime and auto-recover if the JVM
+ * build reordered the vtable.
  *
- * Use this when patching pointer fields that are read by other threads without
- * a lock (e.g. Method::_from_interpreted_entry, Method::_i2i_entry).
- *
- * Example — redirect Method::_from_interpreted_entry to a stub:
- *   void** entry_ptr = (void**)((char*)method + interp_entry_offset);
- *   hp::write_ptr_atomic(entry_ptr, stub_addr);
+ * Example:
+ *   constexpr hp::VtableSlot JAVATHREAD_NAME = {
+ *       "libjvm", "__ZTV10JavaThread", 22,
+ *       "__ZNK10JavaThread4nameEv", "JavaThread::name()"
+ *   };
  */
-inline void write_ptr_atomic(void** location, void* new_value) {
-    __atomic_store_n(location, new_value, __ATOMIC_SEQ_CST);
-    __asm__ volatile("dmb ish" ::: "memory");
+struct VtableSlot {
+    const char* lib;            // library containing the vtable, e.g. "libjvm"
+    const char* vtable_sym;     // mangled vtable symbol, e.g. "__ZTV10JavaThread"
+    int         expected_slot;  // expected slot index (0-based, relative to vptr base)
+    const char* method_sym;     // mangled method symbol used to locate the slot
+    const char* description;    // human-readable, e.g. "JavaThread::name()"
+};
+
+/*
+ * find_vtable_slot(slot_desc, max_scan)
+ *
+ * Verify that vtable[expected_slot] == method_sym.  If so, return expected_slot
+ * immediately (fast path).  If not, scan slots 0..max_scan for method_sym:
+ *   - Found at slot N ≠ expected: log a warning, return N (auto-recover).
+ *   - Not found anywhere: log an error, return -1.
+ *
+ * Returns the actual slot index (≥ 0) or -1 on complete failure.
+ *
+ * Agents use this once at startup via the apply() overloads below.
+ */
+inline int find_vtable_slot(const VtableSlot& s, int max_scan = 128) {
+    void* vtable_sym = find_symbol(s.lib, s.vtable_sym);
+    if (!vtable_sym) {
+        HP_ERR("find_vtable_slot: vtable symbol '%s' not found — wrong library?", s.vtable_sym);
+        return -1;
+    }
+    void* method_addr = find_symbol(s.lib, s.method_sym);
+    if (!method_addr) {
+        HP_ERR("find_vtable_slot: method symbol '%s' not found — wrong JVM build?", s.method_sym);
+        return -1;
+    }
+
+    void** base = detail::vptr_base_of(vtable_sym);
+
+    // Fast path: expected slot holds the method
+    if (base[s.expected_slot] == method_addr) {
+        HP_DBG("find_vtable_slot: %s confirmed at slot %d", s.description, s.expected_slot);
+        return s.expected_slot;
+    }
+
+    // Slow path: scan for method_addr
+    HP_DBG("find_vtable_slot: %s not at expected slot %d (got %p, want %p) — scanning...",
+           s.description, s.expected_slot, base[s.expected_slot], method_addr);
+    for (int i = 0; i <= max_scan; i++) {
+        if (base[i] == method_addr) {
+            HP_INFO("find_vtable_slot: %s moved from slot %d to %d in this JVM build — auto-recovering",
+                    s.description, s.expected_slot, i);
+            return i;
+        }
+    }
+    HP_ERR("find_vtable_slot: %s not found in vtable slots 0..%d — JVM version incompatible?",
+           s.description, max_scan);
+    return -1;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3a.  In-place vtable patch  (shared vtable, affects ALL instances)
+// 4.  In-place vtable patch  (shared vtable, affects ALL instances)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
  * verify_slot(lib, vtable_sym, slot, expected_fn)
  *
- * Before patching, confirm that vtable slot N currently holds expected_fn.
- * Returns true if the slot matches, false (+ stderr message) otherwise.
- * Use this to catch vtable layout changes between JVM versions early.
- *
- * Example:
- *   // Slot 10 of JavaThread vtable should be is_hidden_from_external_view()
- *   hp::verify_slot("libjvm", "__ZTV10JavaThread", 10,
- *                   hp::find_symbol("libjvm",
- *                       "__ZNK6Thread28is_hidden_from_external_viewEv"));
+ * Confirm that vtable slot N currently holds expected_fn.
+ * Returns true if the slot matches, false (+ error message) otherwise.
+ * Prefer VtableSlot + find_vtable_slot() for new code.
  */
 inline bool verify_slot(const char* lib, const char* vtable_sym,
                         int slot, void* expected_fn) {
@@ -222,67 +310,59 @@ inline bool verify_slot(const char* lib, const char* vtable_sym,
     void** vptr_base = detail::vptr_base_of(sym);
     void*  actual    = vptr_base[slot];
     if (actual == expected_fn) return true;
-    fprintf(stderr,
-            "hp::verify_slot: slot %d of %s mismatch — expected %p, got %p\n"
-            "  (vtable layout may have changed in this JVM build)\n",
-            slot, vtable_sym, expected_fn, actual);
+    HP_ERR("verify_slot: slot %d of %s mismatch — expected %p, got %p\n"
+           "  (vtable layout may have changed in this JVM build)",
+           slot, vtable_sym, expected_fn, actual);
     return false;
 }
 
 /*
- * VtablePatch — patch one or more slots of a C++ vtable in-place.
+ * VtablePatch — patch one slot of a C++ vtable in-place.
  *
  * The vtable lives in __DATA_CONST and is shared by all instances of the class.
  * Patching it affects every object of that type simultaneously.
- * Requires make_writable (vm_protect) because __DATA_CONST is read-only by default.
+ * Requires make_writable (vm_protect) because __DATA_CONST is read-only.
  *
- * Itanium ABI vtable layout reminder:
- *   vtable_sym + 0  : offset-to-top (ptrdiff_t)
- *   vtable_sym + 8  : RTTI pointer
- *   vtable_sym + 16 : vfunc slot 0  ← in-object vptr points here
- *   vtable_sym + 24 : vfunc slot 1
- *   …
- *
- * Usage — single slot:
+ * Usage — raw slot number:
  *   hp::VtablePatch p;
  *   p.apply("libjvm", "__ZTV25VM_G1CollectForAllocation", 0, (void*)my_doit);
- *   // …
  *   p.revert();
  *
- * Usage — multiple slots (one VtablePatch per slot):
- *   hp::VtablePatch p0, p1;
- *   p0.apply("libjvm", "__ZTV10JavaThread", 10, (void*)my_hidden);
- *   p1.apply("libjvm", "__ZTV10JavaThread", 22, (void*)my_name);
+ * Usage — VtableSlot descriptor (preferred, slot auto-discovered):
+ *   hp::VtablePatch p;
+ *   p.apply(hp::slots::VMOP_G1_COLLECT_FOR_ALLOC_DOIT, (void*)my_doit);
+ *   p.revert();
  */
 struct VtablePatch {
-    void** slot_addr = nullptr;   // runtime address of the patched vtable slot
-    void*  orig_fn   = nullptr;   // original function pointer (for revert)
+    void** slot_addr = nullptr;
+    void*  orig_fn   = nullptr;
 
-    /*
-     * apply(lib, vtable_sym, slot, replacement)
-     * Optionally call verify_slot() first to guard against layout changes.
-     * Returns true on success.
-     */
     bool apply(const char* lib, const char* vtable_sym, int slot, void* replacement) {
         void* sym = find_symbol(lib, vtable_sym);
         if (!sym) return false;
-
         void** base = detail::vptr_base_of(sym);
         slot_addr   = &base[slot];
         orig_fn     = *slot_addr;
-
         if (!make_writable(slot_addr, sizeof(void*))) return false;
         *slot_addr = replacement;
         __asm__ volatile("dmb ish" ::: "memory");
+        HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", vtable_sym, slot, replacement, orig_fn);
         return true;
     }
 
-    /* revert() — restore the original function pointer. */
+    // Preferred: resolve slot via VtableSlot descriptor
+    bool apply(const VtableSlot& slot, void* replacement) {
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) return false;
+        return apply(slot.lib, slot.vtable_sym, actual, replacement);
+    }
+
     void revert() {
         if (!slot_addr || !orig_fn) return;
         if (make_writable(slot_addr, sizeof(void*))) {
             *slot_addr = orig_fn;
             __asm__ volatile("dmb ish" ::: "memory");
+            HP_DBG("VtablePatch: reverted");
         }
         slot_addr = nullptr;
         orig_fn   = nullptr;
@@ -290,7 +370,7 @@ struct VtablePatch {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3b.  Per-instance vtable swap  (copy-on-write, affects ONE object)
+// 5.  Per-instance vtable swap  (copy-on-write, affects ONE object)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
@@ -300,43 +380,40 @@ struct VtablePatch {
  *   1. malloc() a fresh copy of the object's current vtable (nslots entries).
  *   2. Patch the desired slot(s) in the copy.
  *   3. Atomically swap the object's vptr to point at the copy.
- *   All other instances of the class continue using the original shared vtable.
  *
  * Requirements:
- *   • The object must be on the C++ heap (not in a static/global).
+ *   • The object must be on the C++ heap.
  *   • No vm_protect needed — the copy lives in normal heap memory.
- *   • nslots must cover all virtual methods.  Too small → UB on any out-of-range
- *     virtual call.  Too large → wastes a few bytes.  Use a generous upper bound
- *     (e.g. 35 for JavaThread, 32 for defaultStream, 70 for G1CollectedHeap).
- *   • Call revert() before the object is destroyed, or pass the vtable copy to
- *     the object's destructor path so it doesn't free the wrong memory.
+ *   • nslots must cover all virtual methods.  Use a generous upper bound
+ *     (35 for JavaThread, 32 for defaultStream, 70 for G1CollectedHeap).
+ *   • Call revert() before the object is destroyed.
  *
- * Usage — single slot (convenience):
+ * Usage — single slot, raw number:
  *   hp::InstanceVtablePatch p;
- *   p.apply(java_thread_ptr, 10, (void*)always_hidden, 35);  // nslots
- *   // …
+ *   p.apply(java_thread, 10, (void*)always_hidden, 35);
+ *   p.revert();
+ *
+ * Usage — single slot, VtableSlot descriptor (preferred):
+ *   hp::InstanceVtablePatch p;
+ *   p.apply(java_thread, hp::slots::JAVATHREAD_IS_HIDDEN, (void*)always_hidden, 35);
  *   p.revert();
  *
  * Usage — multiple slots (staged):
  *   hp::InstanceVtablePatch p;
- *   if (p.prepare(stream_obj, 32)) {  // nslots
+ *   if (p.prepare(stream_obj, 32)) {
  *       p.patch_slot(1, (void*)my_write);
  *       p.patch_slot(3, (void*)my_flush);
  *       p.commit(stream_obj);
  *   }
- *   // …
  *   p.revert();
  */
 struct InstanceVtablePatch {
-    void** fake_vtable = nullptr;   // malloc'd copy with patches applied
-    void** orig_vtable = nullptr;   // original vptr value (for revert)
-    void*** vptr_loc   = nullptr;   // &(object->vptr)  (for revert)
+    void** fake_vtable = nullptr;
+    void** orig_vtable = nullptr;
+    void*** vptr_loc   = nullptr;
     int    nslots_     = 0;
 
-    /*
-     * apply(obj, slot, replacement, nslots) — single-slot convenience.
-     * Returns true on success.
-     */
+    // Single-slot convenience, raw slot number
     bool apply(void* obj, int slot, void* replacement, int nslots = 64) {
         if (!prepare(obj, nslots)) return false;
         if (!patch_slot(slot, replacement)) { free(fake_vtable); fake_vtable = nullptr; return false; }
@@ -344,59 +421,61 @@ struct InstanceVtablePatch {
         return true;
     }
 
-    /*
-     * prepare(obj, nslots) — allocate and copy the vtable; do NOT swap the vptr yet.
-     * Call patch_slot() for each slot to modify, then commit().
-     */
+    // Single-slot convenience, VtableSlot descriptor (preferred)
+    bool apply(void* obj, const VtableSlot& slot, void* replacement, int nslots = 64) {
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) return false;
+        return apply(obj, actual, replacement, nslots);
+    }
+
     bool prepare(void* obj, int nslots = 64) {
         orig_vtable = *(void***)obj;
         vptr_loc    = (void***)obj;
         nslots_     = nslots;
         fake_vtable = (void**)malloc((size_t)nslots * sizeof(void*));
         if (!fake_vtable) {
-            fprintf(stderr, "hp::InstanceVtablePatch::prepare: malloc(%d slots) failed\n",
-                    nslots);
+            HP_ERR("InstanceVtablePatch::prepare: malloc(%d slots) failed", nslots);
             return false;
         }
         memcpy(fake_vtable, orig_vtable, (size_t)nslots * sizeof(void*));
+        HP_DBG("InstanceVtablePatch::prepare: obj=%p nslots=%d vtable_copy=%p", obj, nslots, fake_vtable);
         return true;
     }
 
-    /*
-     * patch_slot(slot, fn) — overwrite slot N in the copy.
-     * Returns false if the copy isn't ready or slot is out of range.
-     */
+    // Raw slot number
     bool patch_slot(int slot, void* fn) {
         if (!fake_vtable) {
-            fprintf(stderr, "hp::InstanceVtablePatch::patch_slot: call prepare() first\n");
+            HP_ERR("InstanceVtablePatch::patch_slot: call prepare() first");
             return false;
         }
         if (slot < 0 || slot >= nslots_) {
-            fprintf(stderr, "hp::InstanceVtablePatch::patch_slot: slot %d out of range [0,%d)\n",
-                    slot, nslots_);
+            HP_ERR("InstanceVtablePatch::patch_slot: slot %d out of range [0,%d)", slot, nslots_);
             return false;
         }
+        HP_DBG("InstanceVtablePatch::patch_slot: slot %d → %p (was %p)", slot, fn, fake_vtable[slot]);
         fake_vtable[slot] = fn;
         return true;
     }
 
-    /*
-     * commit(obj) — atomically swap the object's vptr to the patched copy.
-     * Must be called after prepare() + patch_slot().
-     */
+    // VtableSlot descriptor — finds actual slot, then patches
+    bool patch_slot(const VtableSlot& slot, void* fn) {
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) return false;
+        return patch_slot(actual, fn);
+    }
+
     void commit(void* obj) {
         if (!fake_vtable) return;
         vptr_loc = (void***)obj;
         detail::atomic_store_ptr((void***)obj, fake_vtable);
+        HP_DBG("InstanceVtablePatch::commit: obj=%p vptr → %p", obj, fake_vtable);
     }
 
-    /*
-     * revert() — atomically restore the original vptr and free the copy.
-     * Safe to call even if apply()/commit() was never called.
-     */
     void revert() {
-        if (vptr_loc && orig_vtable)
+        if (vptr_loc && orig_vtable) {
             detail::atomic_store_ptr(vptr_loc, orig_vtable);
+            HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", orig_vtable);
+        }
         free(fake_vtable);
         fake_vtable = nullptr;
         orig_vtable = nullptr;
@@ -404,7 +483,6 @@ struct InstanceVtablePatch {
         nslots_     = 0;
     }
 
-    /* is_active() — true if the vptr swap is currently installed. */
     bool is_active() const { return vptr_loc != nullptr && fake_vtable != nullptr; }
 };
 

@@ -1,6 +1,6 @@
 AGENTS = gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch
 
-.PHONY: all build test clean $(AGENTS)
+.PHONY: all build test check clean $(AGENTS)
 
 all: build
 
@@ -16,6 +16,12 @@ test:
 	  echo "=== testing $$d ==="; \
 	  $(MAKE) -C $$d test || exit 1; \
 	done
+
+check:
+	@for d in $(AGENTS); do \
+	  $(MAKE) -C $$d check || exit 1; \
+	done
+	@echo "=== All checks passed ==="
 
 clean:
 	@for d in $(AGENTS) math-live; do \

@@ -24,6 +24,7 @@
 
 // hotpatch.h lives one level up
 #include "../hotpatch/hotpatch.h"
+#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -40,7 +41,6 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 static constexpr int  VTABLE_SLOTS   = 32;   // defaultStream vtable is small
-static constexpr int  WRITE_SLOT     = 1;    // vtable slot for write()
 static constexpr int  LOG_INITIAL_KB = 256;  // initial buffer size
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -117,50 +117,46 @@ static void hooked_write(void* self, const char* str, size_t len) {
 static bool install() {
     void* tty_sym = hp::find_symbol("libjvm", "_tty");
     if (!tty_sym) {
-        fprintf(stderr, "tty_hijack: _tty not found in libjvm\n");
+        HP_ERR("_tty not found in libjvm");
         return false;
     }
 
     void* stream = *(void**)tty_sym;
     if (!stream) {
-        fprintf(stderr, "tty_hijack: _tty is null (stream not yet initialised)\n");
+        HP_ERR("_tty is null (stream not yet initialised)");
         return false;
     }
 
-    // Optionally verify the slot before patching
     void** orig_vptr = *(void***)stream;
-    fprintf(stderr, "tty_hijack: stream=%p  vptr=%p  slot[1]=%p\n",
-            stream, orig_vptr, orig_vptr[WRITE_SLOT]);
+    HP_DBG("stream=%p  vptr=%p  slot[1]=%p", stream, orig_vptr, orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot]);
 
     if (!g_patch.prepare(stream, VTABLE_SLOTS)) return false;
-    g_orig_write = (write_fn_t)orig_vptr[WRITE_SLOT];
-    g_patch.patch_slot(WRITE_SLOT, (void*)hooked_write);
+    g_orig_write = (write_fn_t)orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot];
+    g_patch.patch_slot(hp::slots::DEFAULT_STREAM_WRITE, (void*)hooked_write);
     g_patch.commit(stream);
 
-    fprintf(stderr, "tty_hijack: installed (slot %d → hooked_write, orig=%p)\n",
-            WRITE_SLOT, (void*)g_orig_write);
+    HP_INFO("installed (slot %d → hooked_write, orig=%p)",
+            hp::slots::DEFAULT_STREAM_WRITE.expected_slot, (void*)g_orig_write);
     return true;
 }
 
 static void flush_log() {
     if (!g_log.data || g_log.size == 0) {
-        fprintf(stderr, "tty_hijack: log empty, nothing to write\n");
+        HP_INFO("log empty, nothing to write");
         return;
     }
 
     char path[1200];
     snprintf(path, sizeof(path), "%s/tty_hijack_%d.log.gz", g_logdir, (int)getpid());
 
-    gzFile gz = gzopen(path, "wb9");   // level 9 compression
+    gzFile gz = gzopen(path, "wb9");
     if (!gz) {
-        fprintf(stderr, "tty_hijack: gzopen(%s) failed: %s\n", path, strerror(errno));
+        HP_ERR("gzopen(%s) failed: %s", path, strerror(errno));
         return;
     }
     int written = gzwrite(gz, g_log.data, (unsigned)g_log.size);
     gzclose(gz);
-
-    fprintf(stderr, "tty_hijack: wrote %d bytes (%zu raw) to %s\n",
-            written, g_log.size, path);
+    HP_INFO("wrote %d bytes (%zu raw) to %s", written, g_log.size, path);
 }
 
 static void uninstall() {
@@ -173,7 +169,7 @@ static void uninstall() {
 
     flush_log();
     g_log.destroy();
-    fprintf(stderr, "tty_hijack: uninstalled\n");
+    HP_INFO("uninstalled");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -193,7 +189,8 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
-    fprintf(stderr, "tty_hijack: loading (pid=%d)\n", (int)getpid());
+    hp::g_log_level = hp::parse_log_level(options);
+    HP_INFO("loading (pid=%d)", (int)getpid());
 
     // Parse options: logdir=<path>,quiet
     if (options && options[0]) {
@@ -210,17 +207,16 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
             tok = strtok(nullptr, ",");
         }
     }
-    fprintf(stderr, "tty_hijack: logdir='%s'  quiet=%s\n",
-            g_logdir, g_quiet ? "yes" : "no");
+    HP_INFO("logdir='%s'  quiet=%s", g_logdir, g_quiet ? "yes" : "no");
 
     if (!g_log.init(LOG_INITIAL_KB * 1024)) {
-        fprintf(stderr, "tty_hijack: log buffer alloc failed\n");
+        HP_ERR("log buffer alloc failed");
         return JNI_ERR;
     }
 
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        fprintf(stderr, "tty_hijack: GetEnv failed\n");
+        HP_ERR("GetEnv failed");
         return JNI_ERR;
     }
 
