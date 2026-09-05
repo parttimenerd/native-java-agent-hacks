@@ -1,4 +1,4 @@
-AGENTS = gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch
+AGENTS = gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch clock-skew safepoint-logger jit-suppressor
 
 .PHONY: all build test check clean $(AGENTS)
 
@@ -29,6 +29,6 @@ clean:
 	done
 
 # Convenience: build + test a single agent
-gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch:
+gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch clock-skew safepoint-logger jit-suppressor:
 	$(MAKE) -C $@ all
 	$(MAKE) -C $@ test

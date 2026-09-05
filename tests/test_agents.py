@@ -35,6 +35,9 @@ AGENTS = [
     "npe-stub",
     "gc-disabler",
     "hotpatch",
+    "clock-skew",
+    "safepoint-logger",
+    "jit-suppressor",
 ]
 
 
@@ -47,19 +50,20 @@ def test_agent_builds(agent_name):
 # ── Slot descriptor verification ──────────────────────────────────────────────
 
 def test_slot_descriptors_verified():
-    """All 7 canonical VtableSlot descriptors must pass against live libjvm."""
+    """All 9 canonical VtableSlot descriptors must pass against live libjvm."""
     dylib = f"{REPO}/hotpatch/libhotpatch_test.dylib"
     out, code = run([
         "java", f"-agentpath:{dylib}", "-version",
     ])
-    assert "All 7 slot descriptors OK" in out, \
-        f"Expected 'All 7 slot descriptors OK' in output:\n{out}"
+    assert "All 9 slot descriptors OK" in out, \
+        f"Expected 'All 9 slot descriptors OK' in output:\n{out}"
     assert "FAIL" not in out, f"Slot descriptor failures:\n{out}"
     # Each slot should be reported as OK
     for desc in ["JavaThread::is_hidden", "JavaThread::name",
                  "G1CollectedHeap::collect", "G1CollectedHeap::do_full",
                  "VM_G1CollectForAllocation::doit", "VM_G1CollectFull::doit",
-                 "defaultStream::write"]:
+                 "defaultStream::write",
+                 "VM_Operation::doit_prologue", "VM_Operation::doit_epilogue"]:
         assert desc in out, f"Expected '{desc}' in slot descriptor output:\n{out}"
 
 
@@ -155,3 +159,42 @@ def test_gc_disabler_builds():
     assert code == 0, f"gc-disabler build failed:\n{out}"
     assert os.path.exists(f"{REPO}/gc-disabler/libgc_disabler.dylib"), \
         "libgc_disabler.dylib not found after build"
+
+
+# ── clock-skew ────────────────────────────────────────────────────────────────
+
+def test_clock_skew_demo_runs():
+    out, code = run([
+        "java", f"-agentpath:{REPO}/clock-skew/libclock_skew.dylib=10.0",
+        "-cp", f"{REPO}/clock-skew", "ClockSkewDemo",
+    ])
+    assert code == 0, f"clock-skew exited {code}:\n{out}"
+    assert "ClockSkewDemo done" in out, f"Expected demo to complete:\n{out}"
+    assert "sample" in out, f"Expected sample lines:\n{out}"
+
+
+# ── safepoint-logger ──────────────────────────────────────────────────────────
+
+def test_safepoint_logger_logs_ops():
+    out, code = run([
+        "java", "-Xmx128m", "-Xms32m",
+        f"-agentpath:{REPO}/safepoint-logger/libsafepoint_logger.dylib",
+        "-cp", f"{REPO}/safepoint-logger", "SafepointLoggerDemo",
+    ], timeout=90)
+    assert code == 0, f"safepoint-logger exited {code}:\n{out}"
+    assert "[safepoint]" in out, f"Expected [safepoint] log lines:\n{out}"
+    assert "SafepointLoggerDemo done" in out, f"Expected demo to complete:\n{out}"
+
+
+# ── jit-suppressor ────────────────────────────────────────────────────────────
+
+def test_jit_suppressor_api():
+    out, code = run([
+        "java", "-XX:+PrintCompilation",
+        f"-agentpath:{REPO}/jit-suppressor/libjit_suppressor.dylib",
+        "-cp", f"{REPO}/jit-suppressor", "JitSuppressorDemo",
+    ], timeout=90)
+    assert code == 0, f"jit-suppressor exited {code}:\n{out}"
+    assert "suppressed: true" in out, f"Expected 'suppressed: true':\n{out}"
+    assert "re-allowed: true" in out, f"Expected 're-allowed: true':\n{out}"
+    assert "JitSuppressorDemo done" in out, f"Expected demo to complete:\n{out}"
