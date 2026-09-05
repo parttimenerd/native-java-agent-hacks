@@ -493,4 +493,134 @@ struct InstanceVtablePatch {
     }
 };
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 6.  Inline trampoline patch  (free function / non-virtual symbol)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/*
+ * InlinePatch — overwrite the first 16 bytes of a non-virtual function with an
+ * aarch64 trampoline and optionally build a bounce stub so callers can invoke
+ * the original.
+ *
+ * Trampoline layout written at fn:
+ *   [+0]  ldr x9, #8       ; load 64-bit address from PC+8
+ *   [+4]  br  x9           ; branch to replacement
+ *   [+8]  .quad <replacement>
+ *
+ * Bounce stub (only allocated when with_bounce=true, needed to call original):
+ *   Allocated in a vm_allocate(RX) page (avoids MAP_JIT SIGBUS from compiler threads).
+ *   Layout (32 bytes):
+ *     [+0 ..+15]  saved original 16 bytes
+ *     [+16..+19]  ldr x9, #8
+ *     [+20..+23]  br  x9
+ *     [+24..+31]  .quad (fn + 16)    ; resume in patched function after trampoline
+ *
+ * Usage — replacement only (no call-through needed):
+ *   hp::InlinePatch p;
+ *   p.apply("libjvm", "__ZN2os14javaTimeMillisEv", (void*)my_millis);
+ *   p.revert();
+ *
+ * Usage — with bounce stub (replacement needs to call original):
+ *   hp::InlinePatch p;
+ *   p.apply("libjvm", "__ZN8VMThread18evaluate_operationEP12VM_Operation",
+ *            (void*)my_eval, true);
+ *   auto orig = (void(*)(void*, void*))p.orig_stub();
+ *   p.revert();
+ *
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Note: uses Mach vm_protect to patch __TEXT — not MAP_JIT.
+ */
+struct InlinePatch {
+    void*   fn_       = nullptr;
+    void*   bounce_   = nullptr;
+    uint8_t saved_[16] = {};
+
+    bool apply(const char* lib, const char* sym, void* replacement,
+               bool with_bounce = false) {
+        fn_ = find_symbol(lib, sym);
+        if (!fn_) {
+            HP_ERR("InlinePatch: symbol '%s' not found in '%s'", sym, lib);
+            return false;
+        }
+
+        if (with_bounce) {
+            mach_port_t  task = mach_task_self();
+            vm_address_t addr = 0;
+            kern_return_t kr  = vm_allocate(task, &addr, 4096, VM_FLAGS_ANYWHERE);
+            if (kr != KERN_SUCCESS) {
+                HP_ERR("InlinePatch: vm_allocate for bounce stub failed: %d", kr);
+                return false;
+            }
+            bounce_ = (void*)addr;
+        }
+
+        // Save + patch the inline trampoline
+        if (!make_writable(fn_, 16)) {
+            if (bounce_) vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+            bounce_ = nullptr;
+            return false;
+        }
+        memcpy(saved_, fn_, 16);
+
+        uint8_t stub[16];
+        uint32_t ldr_x9 = 0x58000049u;
+        uint32_t br_x9  = 0xD61F0120u;
+        uint64_t target = (uint64_t)replacement;
+        memcpy(stub + 0, &ldr_x9, 4);
+        memcpy(stub + 4, &br_x9,  4);
+        memcpy(stub + 8, &target, 8);
+        memcpy(fn_, stub, 16);
+        __builtin___clear_cache(fn_, (char*)fn_ + 16);
+        restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE);
+
+        HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, replacement);
+
+        if (bounce_) {
+            _write_bounce();
+            HP_DBG("InlinePatch: bounce stub @ %p", bounce_);
+        }
+        return true;
+    }
+
+    void revert() {
+        if (!fn_) return;
+        if (make_writable(fn_, 16)) {
+            memcpy(fn_, saved_, 16);
+            __builtin___clear_cache(fn_, (char*)fn_ + 16);
+            restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE);
+            HP_DBG("InlinePatch: reverted @ %p", fn_);
+        }
+        if (bounce_) {
+            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+            bounce_ = nullptr;
+        }
+        fn_ = nullptr;
+    }
+
+    // Returns the bounce stub address (callable as the original function).
+    // Only valid after apply(..., true).  nullptr if no bounce was requested.
+    void* orig_stub() const { return bounce_; }
+
+    bool is_active() const { return fn_ != nullptr; }
+
+private:
+    void _write_bounce() {
+        mach_port_t task = mach_task_self();
+        vm_protect(task, (vm_address_t)bounce_, 4096, false, VM_PROT_READ | VM_PROT_WRITE);
+
+        uint8_t* p = (uint8_t*)bounce_;
+        memcpy(p, saved_, 16);                       // original first 16 bytes
+
+        uint32_t ldr_x9 = 0x58000049u;
+        uint32_t br_x9  = 0xD61F0120u;
+        uint64_t resume = (uint64_t)fn_ + 16;        // continue in libjvm after trampoline
+        memcpy(p + 16, &ldr_x9, 4);
+        memcpy(p + 20, &br_x9,  4);
+        memcpy(p + 24, &resume, 8);
+
+        __builtin___clear_cache(bounce_, p + 32);
+        vm_protect(task, (vm_address_t)bounce_, 4096, false, VM_PROT_READ | VM_PROT_EXECUTE);
+    }
+};
+
 } // namespace hp
