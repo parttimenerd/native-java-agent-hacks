@@ -202,7 +202,7 @@ def test_jit_suppressor_api():
 
 # ── heap-watermark-hooks ──────────────────────────────────────────────────────
 
-EXP_DIR = f"{REPO}/experiments/heap-watermark-hooks"
+EXP_DIR = f"{REPO}/heap-watermark-hooks"
 AGENT   = f"{EXP_DIR}/libheap_watermark_hooks.dylib"
 API_JAR = f"{EXP_DIR}/heap-watermark-hooks-api.jar"
 CLASSES = f"{EXP_DIR}/target/classes"
@@ -259,3 +259,29 @@ def test_heap_watermark_hooks_cancel():
     out, _ = _run_demo()
     assert "HOOK-DEREGISTER-OK" in out, \
         f"Cancelled hook was invoked or deregister check missing:\n{out}"
+
+
+def _run_demo_gc(gc_flag):
+    return run([
+        "java",
+        f"-agentpath:{AGENT}",
+        gc_flag, "-Xmx128m",
+        "-cp", f"{CLASSES}:{API_JAR}",
+        "me.bechberger.agent.Demo",
+    ], timeout=120)
+
+
+def test_heap_watermark_hooks_serial_gc():
+    """Agent must work (hook fires) under SerialGC."""
+    out, code = _run_demo_gc("-XX:+UseSerialGC")
+    assert code == 0,           f"Serial demo exited {code}:\n{out}"
+    assert "DEMO-PASS" in out,  f"Expected DEMO-PASS with SerialGC:\n{out}"
+    assert "patched" in out,    f"Expected vtable patch log with SerialGC:\n{out}"
+
+
+def test_heap_watermark_hooks_parallel_gc():
+    """Agent must work (hook fires) under ParallelGC."""
+    out, code = _run_demo_gc("-XX:+UseParallelGC")
+    assert code == 0,           f"Parallel demo exited {code}:\n{out}"
+    assert "DEMO-PASS" in out,  f"Expected DEMO-PASS with ParallelGC:\n{out}"
+    assert "patched" in out,    f"Expected vtable patch log with ParallelGC:\n{out}"

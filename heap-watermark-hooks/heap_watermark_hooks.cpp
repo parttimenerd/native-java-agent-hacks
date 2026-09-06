@@ -21,7 +21,7 @@
  * Category: 🛠 Useful
  */
 
-#include "../../hotpatch/hotpatch.h"
+#include "../hotpatch/hotpatch.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -53,22 +53,58 @@ struct VMGCOpView {
     int32_t  gc_cause;
 };
 
+// ── orig-group identifiers ────────────────────────────────────────────────────
+// Each group shares one original doit_epilogue implementation.
+//   GC_OP     — VM_GC_Operation::doit_epilogue (G1, Serial, Parallel, base)
+//   Z_OP      — VM_ZOperation::doit_epilogue
+//   SHENA_BASE — VM_ShenandoahOperation::doit_epilogue
+//   SHENA_REF  — VM_ShenandoahReferenceOperation::doit_epilogue
+enum OrigGroup { GC_OP = 0, Z_OP = 1, SHENA_BASE = 2, SHENA_REF = 3, N_GROUPS = 4 };
+
 // ── vtable patch targets ──────────────────────────────────────────────────────
-struct VtableTarget { const char* sym; int slot; };
+struct VtableTarget { const char* sym; int slot; OrigGroup group; };
 static constexpr VtableTarget TARGETS[] = {
-    { "__ZTV15VM_GC_Operation",               2 },
-    { "__ZTV25VM_G1CollectForAllocation",      2 },
-    { "__ZTV16VM_G1CollectFull",               2 },
-    { "__ZTV24VM_G1TryInitiateConcMark",       2 },
-    { "__ZTV20VM_GC_HeapInspection",           2 },
-    { "__ZTV20VM_GC_Sync_Operation",           2 },
-    { "__ZTV20VM_G1PauseConcurrent",          15 },
+    // ── G1 ────────────────────────────────────────────────────────────────────
+    { "__ZTV15VM_GC_Operation",               2,  GC_OP },
+    { "__ZTV25VM_G1CollectForAllocation",      2,  GC_OP },
+    { "__ZTV16VM_G1CollectFull",               2,  GC_OP },
+    { "__ZTV24VM_G1TryInitiateConcMark",       2,  GC_OP },
+    { "__ZTV20VM_GC_HeapInspection",           2,  GC_OP },
+    { "__ZTV20VM_GC_Sync_Operation",           2,  GC_OP },
+    { "__ZTV20VM_G1PauseConcurrent",          15,  GC_OP },
+    // ── Serial ────────────────────────────────────────────────────────────────
+    { "__ZTV29VM_SerialCollectForAllocation",  2,  GC_OP },
+    { "__ZTV18VM_SerialGCCollect",             2,  GC_OP },
+    // ── Parallel ─────────────────────────────────────────────────────────────
+    { "__ZTV31VM_ParallelCollectForAllocation",2,  GC_OP },
+    { "__ZTV20VM_ParallelGCCollect",           2,  GC_OP },
+    { "__ZTV23VM_CollectForAllocation",        2,  GC_OP },
+    { "__ZTV31VM_CollectForMetadataAllocation",2,  GC_OP },
+    // ── ZGC ──────────────────────────────────────────────────────────────────
+    { "__ZTV24VM_ZMarkStartYoungAndOld",       2,  Z_OP },
+    { "__ZTV18VM_ZMarkStartYoung",             2,  Z_OP },
+    { "__ZTV16VM_ZMarkEndYoung",               2,  Z_OP },
+    { "__ZTV22VM_ZRelocateStartYoung",         2,  Z_OP },
+    { "__ZTV14VM_ZMarkEndOld",                 2,  Z_OP },
+    { "__ZTV20VM_ZRelocateStartOld",           2,  Z_OP },
+    // ── Shenandoah (base) ─────────────────────────────────────────────────────
+    { "__ZTV22VM_ShenandoahOperation",         2,  SHENA_BASE },
+    { "__ZTV21VM_ShenandoahInitMark",          2,  SHENA_BASE },
+    { "__ZTV31VM_ShenandoahFinalMarkStartEvac",2,  SHENA_BASE },
+    { "__ZTV27VM_ShenandoahInitUpdateRefs",    2,  SHENA_BASE },
+    { "__ZTV28VM_ShenandoahFinalUpdateRefs",   2,  SHENA_BASE },
+    { "__ZTV23VM_ShenandoahFinalRoots",        2,  SHENA_BASE },
+    // ── Shenandoah (reference) ───────────────────────────────────────────────
+    { "__ZTV31VM_ShenandoahReferenceOperation",2,  SHENA_REF },
+    { "__ZTV26VM_ShenandoahDegeneratedGC",     2,  SHENA_REF },
+    { "__ZTV19VM_ShenandoahFullGC",            2,  SHENA_REF },
 };
 static constexpr int N_TARGETS = (int)(sizeof(TARGETS)/sizeof(TARGETS[0]));
 
 // ── global state ──────────────────────────────────────────────────────────────
 static hp::VtablePatch       g_patches[N_TARGETS];
-static void (*g_orig)(void*) = nullptr;
+// One original function pointer per orig-group; populated during Agent_OnLoad.
+static void (*g_orig[N_GROUPS])(void*) = {};
 static void**                g_heap_ptr  = nullptr;
 static JavaVM*               g_jvm       = nullptr;
 
@@ -177,9 +213,26 @@ struct JIntArrayGuard {
     bool  valid() const { return elems != nullptr; }
 };
 
-// ── replacement doit_epilogue ─────────────────────────────────────────────────
-static void replacement_doit_epilogue(void* self) {
-    g_orig(self);   // release Heap_lock, notify waiters — always first
+// ── per-group replacement trampolines ────────────────────────────────────────
+// Each trampoline calls the correct original for its group then runs shared logic.
+// We need four separate function pointers so each vtable slot gets the right one.
+
+static void do_hook_logic(void* self);  // forward
+
+static void repl_gc_op     (void* self) { g_orig[GC_OP     ](self); do_hook_logic(self); }
+static void repl_z_op      (void* self) { g_orig[Z_OP      ](self); do_hook_logic(self); }
+static void repl_shena_base(void* self) { g_orig[SHENA_BASE](self); do_hook_logic(self); }
+static void repl_shena_ref (void* self) { g_orig[SHENA_REF ](self); do_hook_logic(self); }
+
+static void* const REPLACEMENTS[N_GROUPS] = {
+    (void*)repl_gc_op,
+    (void*)repl_z_op,
+    (void*)repl_shena_base,
+    (void*)repl_shena_ref,
+};
+
+// ── shared hook logic (called by every trampoline) ───────────────────────────
+static void do_hook_logic(void* self) {
 
     // Skip if we triggered this GC ourselves (fullGcFirst path)
     if (g_in_full_gc.load(std::memory_order_acquire)) return;
@@ -221,40 +274,39 @@ static void replacement_doit_epilogue(void* self) {
             HP_INFO("heap-watermark-hooks: hook %d: full GC before fire (%.1f%% used)",
                     (int)hook_id, fire_pct);
 
-            // Atomically claim the full-GC slot; skip if another thread is already doing it
             bool expected = false;
-            if (!g_in_full_gc.compare_exchange_strong(expected, true,
-                                                       std::memory_order_seq_cst)) {
+            bool did_gc = g_in_full_gc.compare_exchange_strong(expected, true,
+                                                                std::memory_order_seq_cst);
+            if (did_gc) {
+                g_system_gc();
+                g_in_full_gc.store(false, std::memory_order_seq_cst);
+            } else {
                 HP_DBG("heap-watermark-hooks: hook %d: full GC already in progress, skipping", (int)hook_id);
-                goto fire;
             }
-            g_system_gc();
-            g_in_full_gc.store(false, std::memory_order_seq_cst);
 
-            double pct2; size_t u2, c2;
-            if (!read_heap_usage(&pct2, &u2, &c2)) continue;
-            HP_INFO("heap-watermark-hooks: hook %d: after full GC %.1f%% used", (int)hook_id, pct2);
+            if (did_gc) {
+                double pct2; size_t u2, c2;
+                if (!read_heap_usage(&pct2, &u2, &c2)) continue;
+                HP_INFO("heap-watermark-hooks: hook %d: after full GC %.1f%% used", (int)hook_id, pct2);
 
-            // Re-check this specific hook against the post-GC heap
-            jintArray re_arr = (jintArray)env->CallStaticObjectMethod(
-                g_hw_class, g_check_mid, (jdouble)pct2);
-            if (env->ExceptionCheck()) { env->ExceptionClear(); continue; }
-            JIntArrayGuard re(env, re_arr);
-            bool still = false;
-            for (jint j = 0; j < re.len(); j++) {
-                if (re[j] == hook_id) { still = true; break; }
+                jintArray re_arr = (jintArray)env->CallStaticObjectMethod(
+                    g_hw_class, g_check_mid, (jdouble)pct2);
+                if (env->ExceptionCheck()) { env->ExceptionClear(); continue; }
+                JIntArrayGuard re(env, re_arr);
+                bool still = false;
+                for (jint j = 0; j < re.len(); j++) {
+                    if (re[j] == hook_id) { still = true; break; }
+                }
+                if (!still) {
+                    HP_INFO("heap-watermark-hooks: hook %d: back below threshold after full GC — skipped",
+                            (int)hook_id);
+                    continue;
+                }
+                fire_pct  = pct2;
+                fire_used = u2;
+                fire_cap  = c2;
             }
-            if (!still) {
-                HP_INFO("heap-watermark-hooks: hook %d: back below threshold after full GC — skipped",
-                        (int)hook_id);
-                continue;
-            }
-            fire_pct  = pct2;
-            fire_used = u2;
-            fire_cap  = c2;
         }
-
-    fire:
         HP_INFO("heap-watermark-hooks: firing hook %d at %.1f%% used (%zu/%zu MB)",
                 (int)hook_id, fire_pct, fire_used >> 20, fire_cap >> 20);
         g_fire_count.fetch_add(1, std::memory_order_relaxed);
@@ -309,20 +361,21 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (!g_system_gc)
         HP_INFO("heap-watermark-hooks: JVM_GC not found — fullGcFirst hooks will fire without pre-GC");
 
-    if (!g_patches[0].apply("libjvm", TARGETS[0].sym, TARGETS[0].slot,
-                             (void*)replacement_doit_epilogue)) {
-        HP_ERR("heap-watermark-hooks: vtable patch failed");
+    int applied = 0;
+    for (int i = 0; i < N_TARGETS; i++) {
+        OrigGroup grp = TARGETS[i].group;
+        if (g_patches[i].apply("libjvm", TARGETS[i].sym, TARGETS[i].slot,
+                               REPLACEMENTS[grp])) {
+            if (!g_orig[grp])
+                g_orig[grp] = (void (*)(void*))g_patches[i].orig_fn;
+            applied++;
+        }
+    }
+    if (applied == 0) {
+        HP_ERR("heap-watermark-hooks: no vtable patches succeeded — aborting");
         return 1;
     }
-    g_orig = (void (*)(void*))g_patches[0].orig_fn;
-
-    int applied = 1;
-    for (int i = 1; i < N_TARGETS; i++) {
-        if (g_patches[i].apply("libjvm", TARGETS[i].sym, TARGETS[i].slot,
-                               (void*)replacement_doit_epilogue))
-            applied++;
-    }
-    HP_INFO("heap-watermark-hooks: patched %d vtables", applied);
+    HP_INFO("heap-watermark-hooks: patched %d/%d vtables", applied, N_TARGETS);
     return 0;
 }
 
