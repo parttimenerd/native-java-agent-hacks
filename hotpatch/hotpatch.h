@@ -571,7 +571,11 @@ struct InlinePatch {
         memcpy(stub + 8, &target, 8);
         memcpy(fn_, stub, 16);
         __builtin___clear_cache(fn_, (char*)fn_ + 16);
-        restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE);
+        // Try strict RX; fall back to RWX to ensure the page stays executable
+        // even on kernels where vm_protect(RX) on a previously-writable __TEXT
+        // page fails (kr=2).
+        if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
+            restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
 
         HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, replacement);
 
@@ -587,7 +591,8 @@ struct InlinePatch {
         if (make_writable(fn_, 16)) {
             memcpy(fn_, saved_, 16);
             __builtin___clear_cache(fn_, (char*)fn_ + 16);
-            restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE);
+            if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
+                restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
             HP_DBG("InlinePatch: reverted @ %p", fn_);
         }
         if (bounce_) {
