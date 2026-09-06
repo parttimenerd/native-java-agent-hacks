@@ -27,6 +27,9 @@
 | `defaultStream` | 🎉 Fun | ⭐⭐⭐ | — | `write()` ← tty-hijack |
 | `YoungGCTracer` | 🎓 Educational | ⭐⭐⭐ | — | GC event reporting; intercept JFR/JMX GC metrics |
 | `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | — | Intercepts `jcmd Thread.print` / thread dumps |
+| `VM_ThreadDump` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Intercepts all `ThreadMXBean.dumpAllThreads()` and `jcmd Thread.print` at VM-op level |
+| `G1EdenPool` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Fakes Eden space memory stats reported via JMX |
+| `JfrEventThrottler` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Controls JFR adaptive sampling window parameters per event type |
 | `SuspendThreadHandshake` | 🤯 Crazy | ⭐⭐⭐ | — | Intercepts per-thread suspend operations |
 | `AbstractCompiler` | 🎓 Educational | ⭐⭐⭐ | — | Shared base for C2/JVMCI; `is_intrinsic_supported()` |
 | `HandshakeOperation` | 🤯 Crazy | ⭐⭐⭐⭐ | — | Base of all per-thread async ops |
@@ -128,6 +131,67 @@ Done — check [jit-logger] lines above for compilations
 
 ---
 
+### `VM_ThreadDump` (`__ZTV13VM_ThreadDump`) ✅
+
+**What this class does:** The `VM_Operation` subclass that snapshots every Java thread's stack, monitors, and synchronizers at a global safepoint. This is the exact codepath triggered by `ThreadMXBean.dumpAllThreads()`, `jstack <pid>`, `jcmd Thread.print`, and any JVMTI `GetAllStackTraces` call. `doit()` iterates all `JavaThread`s and populates a `ThreadDumpResult` structure; `doit_prologue()` acquires the needed locks.
+
+| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
+|------|--------|------------------------|------------------------|------------|------|
+| 0 | `VM_ThreadDump::doit()` | Stops the world, iterates every `JavaThread`, and writes a full `ThreadSnapshot` for each. All jstack / JConsole / JFR thread analysis goes through this. **← implemented in `experiments/thread-dump-spy/`** | Log every thread dump with a timestamp. Suppress the dump. Inject fake thread data before returning. | ⭐⭐⭐⭐ | medium |
+| 1 | `VM_ThreadDump::doit_prologue()` | Acquires `Threads_lock` before the safepoint. If it returns `false`, the thread dump is cancelled before any threads are stopped. | Cancel thread dumps selectively — rate-limit jstack calls from noisy external tools. | ⭐⭐⭐ | safe |
+| 3 | `VM_ThreadDump::type() const` | Returns the `VMOp_ThreadDump` enum value used in JFR and crash reports. | Make the VMThread log this operation under a different name. | ⭐ | safe |
+
+**Fun angle:** don't call the original — every jstack and JConsole thread dump returns zero threads.
+**Useful angle:** add a rate limiter in `doit_prologue()` so external monitoring tools can't trigger frequent stop-the-world thread snapshots.
+
+#### Demo output (`make test` in `experiments/thread-dump-spy/`)
+```
+=== thread-dump-spy: VM_ThreadDump::doit vtable patch ===
+[hotpatch] VtablePatch: applied __ZTV13VM_ThreadDump slot 0 → 0x100f34884 (was 0x107a60610)
+[hotpatch] thread-dump-spy: VM_ThreadDump::doit patched at slot 0
+[hotpatch] thread-dump-spy: jstack, jcmd Thread.print, and ThreadMXBean.dumpAllThreads all monitored
+--- Dump 1: ThreadMXBean.dumpAllThreads ---
+[hotpatch] thread-dump-spy: VM_ThreadDump::doit() #1 — thread dump executing at safepoint
+[hotpatch] thread-dump-spy: VM_ThreadDump::doit() #1 — snapshot complete
+  Got 6 thread info(s)
+--- Dump 2: ThreadMXBean.getThreadInfo (all IDs) ---
+[hotpatch] thread-dump-spy: VM_ThreadDump::doit() #2 — thread dump executing at safepoint
+[hotpatch] thread-dump-spy: VM_ThreadDump::doit() #2 — snapshot complete
+  Got 6 thread info(s)
+[hotpatch] thread-dump-spy: 2 thread dump(s) observed; patch reverted
+```
+
+---
+
+### `JfrEventThrottler` (`__ZTV17JfrEventThrottler`) ✅
+
+**What this class does:** Controls the adaptive sampling rate for JFR throttled events (e.g., `jdk.ObjectAllocationSample`). Inherits from `JfrAdaptiveSampler`, which runs a sliding-window feedback loop: at each window boundary it calls `next_window_params()` to let the subclass decide how many events to allow in the next window. `JfrEventThrottler` stores the configured target rate (e.g., 150 events/sec default for allocation sampling) and uses exponential moving averages to adapt to the observed event population. One throttler instance exists per throttled event type.
+
+| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
+|------|--------|------------------------|------------------------|------------|------|
+| 2 | `JfrAdaptiveSampler::initialize()` | Sets up the two sliding windows and seeds initial parameters. | Prevent a specific event type from initializing its throttler — effectively disable it from the start. | ⭐⭐ | medium |
+| 3 | `JfrEventThrottler::next_window_params(expired)` | Called at every window rotation. Returns `JfrSamplerParams` specifying `sample_points_per_window`, `window_duration_ms`, and `window_lookback_count`. The expired window's `measured_population_size` tells you how many raw events occurred. **← implemented in `experiments/jfr-throttle-override/`** | Override the rate cap: pin to 1M/1ms to effectively record every event. Or drop to 0 to suppress the event type entirely. Read the measured_population to observe true event rates without recording. | ⭐⭐⭐⭐ | medium |
+
+**Fun angle:** return `sample_points_per_window=0` for `ObjectAllocationSample` — allocation profiling produces zero events even with JFR running.
+**Useful angle:** read `measured_population_size` from each expired window to observe the true event occurrence rate before throttling — a lightweight way to measure event frequency without recording everything.
+
+#### Demo output (`make test` in `experiments/jfr-throttle-override/`)
+```
+=== jfr-throttle-override: JfrEventThrottler::next_window_params vtable patch ===
+[hotpatch] VtablePatch: applied __ZTV17JfrEventThrottler slot 3 → 0x100178858 (was 0x10656c194)
+[hotpatch] jfr-throttle-override: JfrEventThrottler::next_window_params patched at slot 3
+JFR recording started. Running a busy loop for 500ms...
+[hotpatch] jfr-throttle-override: window #1  measured_population=0  -> pinning to 1M samples/1ms window
+[hotpatch] jfr-throttle-override: window #2  measured_population=0  -> pinning to 1M samples/1ms window
+[hotpatch] jfr-throttle-override: window #3  measured_population=0  -> pinning to 1M samples/1ms window
+[hotpatch] jfr-throttle-override: window #4  measured_population=0  -> pinning to 1M samples/1ms window
+jdk.ExecutionSample events: 41
+jdk.ObjectAllocationSample events: 0 (throttled — needs TLAB sampling active)
+[hotpatch] jfr-throttle-override: 4 window boundaries intercepted; patch reverted
+```
+
+---
+
 ## 🎉 Fun — outrageous demos
 
 These patches produce entertaining or surprising observable effects.
@@ -208,7 +272,35 @@ Demo done.
 
 ---
 
-## 🤯 Crazy bat shit — you probably shouldn't but…
+### `G1EdenPool` (`__ZTV10G1EdenPool`) ✅
+
+**What this class does:** The JMX `MemoryPoolMXBean` implementation for G1's Eden space. When any JMX client, APM agent, or `ManagementFactory.getMemoryPoolMXBeans()` call reads memory pool usage, it calls `get_memory_usage()` on each pool object — which hits this vtable slot for G1 Eden. The returned `MemoryUsage` struct (init, used, committed, max) is what gets reported to Grafana, JConsole, and every other monitoring tool that reads heap memory.
+
+| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
+|------|--------|------------------------|------------------------|------------|------|
+| 4 | `G1EdenPool::get_memory_usage()` | Returns the current Eden space init/used/committed/max values as a `MemoryUsage` struct by value. Called whenever any JMX consumer reads memory pool stats. **← implemented in `experiments/memory-pool-faker/`** | Divide reported values by any factor; return zero; report a fixed value. Any JMX-based monitoring tool is deceived instantly. | ⭐⭐⭐⭐ | safe |
+| 5 | `G1EdenPool::used_in_bytes()` | Returns the Eden space used bytes. Called more frequently than `get_memory_usage()` for quick used-bytes queries. | Report a fake used-bytes figure to memory pressure calculations. | ⭐⭐⭐ | medium |
+
+**Fun angle:** return `used=max_size` always — every monitoring tool screams Eden is 100% full; GC storms follow as operators intervene.
+**Useful angle:** call the original then apply a correction factor — useful for testing monitoring thresholds and alert rules without generating real memory pressure.
+
+#### Demo output (`make test` in `experiments/memory-pool-faker/`)
+```
+=== memory-pool-faker: G1EdenPool::get_memory_usage vtable patch ===
+[hotpatch] VtablePatch: applied __ZTV10G1EdenPool slot 4 → 0x100b9c884 (was 0x106c564a4)
+[hotpatch] memory-pool-faker: G1EdenPool::get_memory_usage patched at slot 4
+Pool                              Init(KB)    Used(KB)  Committed(KB)
+----------------------------------------------------------------------
+CodeHeap 'non-nmethods'               2496        1182        2496
+Metaspace                                0         735         896
+[hotpatch] memory-pool-faker: G1 Eden #1 real: init=50331648 used=0 committed=50331648 max=18446...
+[hotpatch] memory-pool-faker: G1 Eden #1 faked: used=0 committed=503316 (divided by 100)
+G1 Eden Space                        49152           0         491
+G1 Old Gen                          737280           0      737280
+[hotpatch] memory-pool-faker: 1 get_memory_usage calls intercepted; patch reverted
+```
+
+---
 
 These patches interfere with fundamental JVM safety mechanisms.
 
@@ -297,6 +389,8 @@ NOTE: Patch is active — any AsyncExceptionHandshake.do_thread() call is interc
 | 3 | `YoungGCTracer` | `report_gc_end_impl()` slot 1 | — | Full GC sub-phase timing data; build a live GC latency histogram |
 | 4 | `JavaThread` | `print_on()` slot 26 | — | Enrich thread dumps with application context without touching application code |
 | 5 | `HeapDumpDCmd` | `execute()` slot 2 | ✅ | Pre/post hooks on heap dumps; enforce path/encryption policies in production |
+| 6 | `VM_ThreadDump` | `doit_prologue()` slot 1 | — | Rate-limit thread dumps from external tools; cancel stop-the-world snapshots |
+| 7 | `JfrEventThrottler` | `next_window_params()` slot 3 | ✅ | Read true pre-throttle event rates from expired window; tune sampling without restart |
 
 ### 🎓 Most educational (teaches JVM internals)
 
@@ -306,17 +400,20 @@ NOTE: Patch is active — any AsyncExceptionHandshake.do_thread() call is interc
 | 2 | `VM_Operation` | `doit_prologue()` slot 1 | — | Shows how the VMThread serialises all safepoint operations through one gate |
 | 3 | `UnsafeAccessErrorHandshake` | `do_thread()` slot 0 | — | Reveals how a hardware SIGSEGV becomes a Java NullPointerException |
 | 4 | `YoungGCTracer` | `report_gc_start_impl()` slot 0 | — | Shows the exact moment the GC runtime commits to a collection cycle |
-| 5 | `C2Compiler` | `is_intrinsic_supported()` slot 1 | — | Reveals which methods have hand-written assembly paths vs. compiled Java bodies |
+| 5 | `VM_ThreadDump` | `doit()` slot 0 | ✅ | Shows that all jstack/JConsole/JFR thread-dump tooling funnels through one VM op |
+| 6 | `JfrEventThrottler` | `next_window_params()` slot 3 | ✅ | Exposes JFR's adaptive sampling feedback loop; read true event rates before throttling |
+| 7 | `C2Compiler` | `is_intrinsic_supported()` slot 1 | — | Reveals which methods have hand-written assembly paths vs. compiled Java bodies |
 
 ### 🎉 Most fun (outrageous demos)
 
 | Rank | Class | Method | Tried | Why |
 |------|-------|--------|-------|-----|
 | 1 | `HeapDumpDCmd` | `execute()` slot 2 | ✅ | `jcmd GC.heap_dump` produces a 31-byte fake file; monitoring tools report success |
-| 2 | `ThreadDumpDCmd` | `execute()` slot 2 | — | Inject a ghost thread named `"definitely not a backdoor"` into every jstack |
-| 3 | `defaultStream` | `write()` slot 0 | — | Filter all `"GC"` lines from JVM logs; convince APM the heap never moves |
-| 4 | `JavaThread` | `name()` slot 22 | — | All threads rename themselves randomly every call; jstack shows a zoo of animals |
-| 5 | `SystemGCDCmd` | `execute()` slot 2 | — | `jcmd GC.run` prints `"GC disabled by policy"` and silently does nothing |
+| 2 | `G1EdenPool` | `get_memory_usage()` slot 4 | ✅ | JMX reports Eden is 100× smaller than reality; APM/Grafana shows no heap pressure |
+| 3 | `ThreadDumpDCmd` | `execute()` slot 2 | — | Inject a ghost thread named `"definitely not a backdoor"` into every jstack |
+| 4 | `defaultStream` | `write()` slot 0 | — | Filter all `"GC"` lines from JVM logs; convince APM the heap never moves |
+| 5 | `JavaThread` | `name()` slot 22 | — | All threads rename themselves randomly every call; jstack shows a zoo of animals |
+| 6 | `SystemGCDCmd` | `execute()` slot 2 | — | `jcmd GC.run` prints `"GC disabled by policy"` and silently does nothing |
 
 ### 🤯 Crazy bat shit (you probably shouldn't but…)
 
