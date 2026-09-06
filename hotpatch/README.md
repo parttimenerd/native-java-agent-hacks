@@ -157,78 +157,30 @@ The vtable is a contiguous array of 8-byte function pointers stored in
 `__DATA_CONST`. To see which method sits at which slot, read the array on
 disk and cross-reference each address against `nm`'s symbol table.
 
-The Python script below does this end-to-end. Save it as `dump_vtable.py`:
+The script `hotpatch/dump_vtable.py` does all of this. Set up a shell alias:
 
-```python
-#!/usr/bin/env python3
-"""dump_vtable.py  LIBJVM  VTABLE_SYM  [N_SLOTS]
-
-Example:
-  python3 dump_vtable.py /path/to/libjvm.dylib __ZTV12VM_Operation 12
-  python3 dump_vtable.py /path/to/libjvm.dylib __ZTV10JavaThread   30
-"""
-import sys, struct as st, subprocess
-
-LIBJVM   = sys.argv[1]
-VTV_SYM  = sys.argv[2]
-N_SLOTS  = int(sys.argv[3]) if len(sys.argv) > 3 else 30
-
-# ── 1. Build addr→mangled map from nm ──────────────────────────────────────
-raw_nm = subprocess.check_output(["nm", "-U", LIBJVM]).decode()
-addr_to_mangled = {}
-for line in raw_nm.splitlines():
-    parts = line.split()
-    if len(parts) == 3:
-        try: addr_to_mangled[int(parts[0], 16)] = parts[2]
-        except ValueError: pass
-
-# ── 2. Demangle method symbols only (avoids ARG_MAX) ───────────────────────
-targets = [v for v in addr_to_mangled.values()
-           if v.startswith("__ZN") or v.startswith("__ZNK")]
-demangled = subprocess.check_output("c++filt", input="\n".join(targets),
-                                    text=True).splitlines()
-mangled_to_dem = dict(zip(targets, demangled))
-
-# ── 3. Find vtable symbol address ──────────────────────────────────────────
-vtv_addr = next((int(l.split()[0], 16) for l in raw_nm.splitlines()
-                 if len(l.split()) == 3 and l.split()[2] == VTV_SYM), None)
-if vtv_addr is None:
-    sys.exit(f"symbol not found: {VTV_SYM}")
-
-# ── 4. Locate __DATA_CONST segment → convert vmaddr to file offset ─────────
-with open(LIBJVM, "rb") as f:
-    data = f.read()
-
-assert st.unpack_from("<I", data, 0)[0] == 0xFEEDFACF, "not a 64-bit Mach-O"
-ncmds = st.unpack_from("<I", data, 16)[0]
-off = 32  # sizeof(mach_header_64)
-seg_vmaddr = seg_fileoff = None
-for _ in range(ncmds):
-    cmd, cmdsize = st.unpack_from("<II", data, off)
-    if cmd == 0x19:  # LC_SEGMENT_64
-        segname = data[off+8:off+24].rstrip(b"\x00").decode()
-        if segname == "__DATA_CONST":
-            seg_vmaddr  = st.unpack_from("<Q", data, off+24)[0]
-            seg_fileoff = st.unpack_from("<Q", data, off+40)[0]
-    off += cmdsize
-
-# ── 5. Dump slots ──────────────────────────────────────────────────────────
-file_off  = vtv_addr - seg_vmaddr + seg_fileoff
-vptr_base = file_off + 16   # skip offset-to-top + RTTI ptr
-
-print(f"{VTV_SYM}  (vptr base = file offset 0x{vptr_base:x})\n")
-print(f"{'Slot':>4}  {'fn addr':>18}  Method")
-print("-" * 72)
-for slot in range(N_SLOTS):
-    foff = vptr_base + slot * 8
-    if foff + 8 > len(data): break
-    fn_addr = st.unpack_from("<Q", data, foff)[0]
-    mangled = addr_to_mangled.get(fn_addr, "")
-    label   = mangled_to_dem.get(mangled, mangled) if mangled else "(pure virtual)"
-    print(f"{slot:>4}  0x{fn_addr:016x}  {label}")
+```sh
+# Add to ~/.zshrc or ~/.bashrc
+LIBJVM=$(java -XshowSettings:all -version 2>&1 | grep java.home | awk '{print $3}')/lib/server/libjvm.dylib
+alias vtable="python3 /path/to/repo/hotpatch/dump_vtable.py $LIBJVM"
 ```
 
-Running it on SapMachine 25 aarch64 produces output like this:
+Then use it:
+
+```sh
+# Dump by plain class name (auto-encodes to __ZTV12VM_Operation)
+vtable VM_Operation 12
+
+# Dump by explicit mangled symbol
+vtable __ZTV10JavaThread 30
+
+# Search for classes whose name contains a substring
+vtable --search Thread
+vtable --search GC
+vtable --search Compile
+```
+
+Running `vtable VM_Operation 12` on SapMachine 25 aarch64 produces output like this:
 
 ```
 __ZTV12VM_Operation  (vptr base = file offset 0xddce98)
