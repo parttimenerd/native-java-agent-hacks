@@ -88,6 +88,12 @@ jobs:
       - name: Test jit-suppressor
         run: make -C jit-suppressor test
 
+      - name: Build heap-watermark-hooks
+        run: make -C heap-watermark-hooks all
+
+      - name: Test heap-watermark-hooks
+        run: make -C heap-watermark-hooks test
+
       - name: Build math-live
         run: make -C math-live all
 
