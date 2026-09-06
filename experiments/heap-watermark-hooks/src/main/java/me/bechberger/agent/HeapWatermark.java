@@ -48,8 +48,8 @@ public final class HeapWatermark {
     @FunctionalInterface
     public interface Listener {
         /**
-         * @param heapPct      current heap usage as a percentage (0–100)
-         * @param usedBytes    bytes currently in use
+         * @param heapPct       current heap usage as a percentage (0–100)
+         * @param usedBytes     bytes currently in use
          * @param capacityBytes total committed heap bytes
          */
         void onWatermark(double heapPct, long usedBytes, long capacityBytes);
@@ -57,13 +57,12 @@ public final class HeapWatermark {
 
     /**
      * Cancellable handle returned by {@link Builder#run} and {@link Builder#call}.
-     * Call {@link #cancel()} to remove the hook permanently.
      */
     public static final class HookToken {
         private final int id;
         HookToken(int id) { this.id = id; }
 
-        /** Remove this hook. Safe to call multiple times. */
+        /** Remove this hook permanently. Safe to call multiple times. */
         public void cancel() { HeapWatermark.cancel(id); }
 
         @Override public String toString() { return "HookToken#" + id; }
@@ -115,8 +114,7 @@ public final class HeapWatermark {
     // ── public API ────────────────────────────────────────────────────────────
 
     /**
-     * Begin building a hook that fires when heap usage exceeds {@code fraction}
-     * of max heap.
+     * Begin building a hook that fires when heap usage exceeds {@code fraction}.
      *
      * @param fraction  threshold in {@code (0, 1]}, e.g. {@code 0.8} for 80 %
      */
@@ -124,17 +122,12 @@ public final class HeapWatermark {
         return new Builder(fraction);
     }
 
-    /**
-     * Shorthand for {@code onHeapAbove(fraction).run(hook)}.
-     * Fires when heap exceeds {@code fraction}; cooldown 60 s, no full GC.
-     */
+    /** Shorthand: fire when heap exceeds {@code fraction}; cooldown 60 s, no full GC. */
     public static HookToken register(double fraction, Runnable hook) {
         return onHeapAbove(fraction).run(hook);
     }
 
-    /**
-     * Shorthand with explicit fullGcFirst flag.
-     */
+    /** Shorthand with explicit fullGcFirst flag. */
     public static HookToken register(double fraction, boolean fullGcFirst, Runnable hook) {
         Builder b = onHeapAbove(fraction);
         if (fullGcFirst) b.doFullGcFirst();
@@ -150,8 +143,8 @@ public final class HeapWatermark {
 
     // ── internal state ────────────────────────────────────────────────────────
 
-    private static final List<HookEntry>  hooks   = new ArrayList<>();
-    private static final AtomicInteger    nextId  = new AtomicInteger(0);
+    private static final List<HookEntry> hooks  = new ArrayList<>();
+    private static final AtomicInteger   nextId = new AtomicInteger(0);
 
     private static synchronized HookToken addHook(double fraction, boolean fullGc,
                                                     int cooldown, Listener listener) {
@@ -170,61 +163,80 @@ public final class HeapWatermark {
 
     /**
      * Called by the native agent after every GC.
-     * Returns indices of hooks whose threshold is met and cooldown has elapsed.
+     *
+     * Returns an array of hook IDs (not list indices) whose threshold is met
+     * and whose cooldown has elapsed. IDs are stable across list mutations.
      */
     static synchronized int[] checkWatermarks(double heapPct) {
-        long nowSec = System.currentTimeMillis() / 1000;
+        long nowNs = System.nanoTime();
         int[] buf = new int[hooks.size()];
         int n = 0;
-        for (int i = 0; i < hooks.size(); i++) {
-            HookEntry e = hooks.get(i);
-            if (!e.cancelled && heapPct >= e.thresholdPct
-                    && (nowSec - e.lastFireSec) >= e.cooldownSec)
-                buf[n++] = i;
+        for (HookEntry e : hooks) {
+            if (!e.cancelled
+                    && heapPct >= e.thresholdPct
+                    && (nowNs - e.lastFireNs) >= e.cooldownNs)
+                buf[n++] = e.id;
         }
         return n == buf.length ? buf : java.util.Arrays.copyOf(buf, n);
     }
 
-    /** Returns true if the hook at list index {@code index} wants a full GC first. */
-    static boolean wantsFullGc(int index) {
-        synchronized (HeapWatermark.class) {
-            return index < hooks.size() && hooks.get(index).fullGcFirst;
+    /**
+     * Returns true if the hook with the given ID wants a full GC first.
+     * Returns false if the hook is not found or was cancelled.
+     */
+    static synchronized boolean wantsFullGc(int hookId) {
+        for (HookEntry e : hooks) {
+            if (e.id == hookId) return !e.cancelled && e.fullGcFirst;
         }
+        return false;
     }
 
     /**
-     * Called by the native agent to fire hook at list index {@code index}.
-     * Passes actual heap stats to the listener.
+     * Called by the native agent to fire the hook with the given ID.
+     * Looks up by stable hook ID, not list index.
+     * Exceptions thrown by the listener are caught and logged to stderr.
      */
-    static void fire(int index, double heapPct, long usedBytes, long capacityBytes) {
+    static void fire(int hookId, double heapPct, long usedBytes, long capacityBytes) {
         Listener listener;
         synchronized (HeapWatermark.class) {
-            if (index >= hooks.size()) return;
-            HookEntry e = hooks.get(index);
-            if (e.cancelled) return;
-            e.lastFireSec = System.currentTimeMillis() / 1000;
-            listener = e.listener;
+            listener = null;
+            for (HookEntry e : hooks) {
+                if (e.id == hookId) {
+                    if (e.cancelled) return;
+                    e.lastFireNs = System.nanoTime();
+                    listener = e.listener;
+                    break;
+                }
+            }
         }
-        listener.onWatermark(heapPct, usedBytes, capacityBytes);
+        if (listener == null) return;
+        try {
+            listener.onWatermark(heapPct, usedBytes, capacityBytes);
+        } catch (Throwable t) {
+            System.err.println("[heap-watermark-hooks] listener for hook #" + hookId
+                + " threw: " + t);
+            t.printStackTrace(System.err);
+        }
     }
 
-    // ── entry ─────────────────────────────────────────────────────────────────
+    // ── hook entry ────────────────────────────────────────────────────────────
 
     private static final class HookEntry {
         final int      id;
         final double   thresholdPct;
         final boolean  fullGcFirst;
-        final int      cooldownSec;
+        final long     cooldownNs;    // stored as nanoseconds for nanoTime comparisons
         final Listener listener;
-        long           lastFireSec = 0;
-        boolean        cancelled   = false;
+        // Accessed only while holding HeapWatermark.class monitor:
+        long    lastFireNs = Long.MIN_VALUE / 2;  // ensures first check always passes
+        volatile boolean cancelled = false;        // volatile: read in fire() outside lock
 
         HookEntry(int id, double thresholdPct, boolean fullGcFirst,
                   int cooldownSec, Listener listener) {
             this.id           = id;
             this.thresholdPct = thresholdPct;
             this.fullGcFirst  = fullGcFirst;
-            this.cooldownSec  = cooldownSec;
+            this.cooldownNs   = (long) cooldownSec * 1_000_000_000L;
             this.listener     = listener;
         }
     }
