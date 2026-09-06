@@ -2,23 +2,36 @@
 
 You are working in the repo at `/Users/i560383_1/code/experiments/native-java-agent-hacks`.
 
-## What to produce
+## Be thorough
 
-Write `POSSIBILITIES.md` at the repo root. It must be a curated reference of
-interesting C++ vtable classes in HotSpot's `libjvm.dylib` that a JVMTI agent
-author could patch.  Skip pure compiler-IR noise (LIR nodes, C2 graph nodes,
-register allocator internals, etc.).  Focus on classes that control observable
-JVM behaviour.
+- For **every class**: read the relevant HotSpot source file before writing anything. Don't guess.
+- For **every method**: explain in 2–4 sentences what the method does in the JVM lifecycle, why patching it is interesting, and what could go wrong.
+- For the **top 5 most promising hacks** (your pick from the Top 20): actually implement them as minimal working agents in new subdirectories (following the pattern of existing agents in this repo), build them with `make`, and run them to verify they work. Document the result in POSSIBILITIES.md under each entry.
 
-For every class and method, you must **rate** hotpatch usefulness on two axes:
+## Source code
 
-- **Usefulness** (1–5): how much impact patching this has on observable JVM behaviour
-- **Risk** (crash / medium / safe): what happens if your replacement is buggy
+Full HotSpot source is at `/Users/i560383_1/code/experiments/jdk/src/hotspot/share/`.
+Use it to:
+- Confirm what each virtual method actually does
+- Find the exact C++ class hierarchy (inheritance, overrides)
+- Identify which slots are pure virtual and which concrete subclass fills them
+- Understand risk (does the method hold a lock? mutate GC state? called under safepoint?)
+- Spot interesting overrides not obvious from the symbol name alone
 
-Then produce:
-- A full class-level summary table (all categories)
-- Per-class method tables with slot, method, description, usefulness, risk
-- A **Top 20** section at the end, broken into four categories
+Key directories:
+- `runtime/`  — Thread, VMThread, VMOperation, Handshake, Safepoint, os
+- `gc/`       — G1, Serial, Shenandoah, Z, Epsilon heap implementations
+- `oops/`     — Klass, InstanceKlass, Method, ObjArrayKlass
+- `services/` — MemoryPool, DiagnosticCommand (DCmd), JMX
+- `jfr/`      — JFR recorder, sampler, event throttler
+- `compiler/` — AbstractCompiler, C2Compiler, CompilerThread
+- `prims/`    — JVMTI, JNI
+- `logging/`  — outputStream, defaultStream, fileStream
+
+When in doubt about what a vtable slot does, grep the source:
+```sh
+grep -rn "virtual.*methodName" /Users/i560383_1/code/experiments/jdk/src/hotspot/share/
+```
 
 ## Tool you have
 
@@ -30,6 +43,31 @@ python3 hotpatch/dump_vtable.py $LIBJVM <ClassName> [N_SLOTS]
 
 # Search for classes by substring
 python3 hotpatch/dump_vtable.py --search $LIBJVM <substring>
+```
+
+## Existing agent structure to follow
+
+Look at an existing agent (e.g. `thread-namer/`) to understand the pattern:
+- `<name>.cpp` — the agent source, includes `../hotpatch/hotpatch.h`
+- `Makefile` — includes `../common.mk`, builds a `.dylib`, has `test` target
+- Uses `hp::VtablePatch` or `hp::InstanceVtablePatch` from `hotpatch.h`
+- Test target runs: `java -agentpath:$(CURDIR)/lib<name>.dylib ...`
+
+Common Makefile pattern:
+```makefile
+include ../common.mk
+TARGETS = lib<name>.dylib
+all: $(TARGETS) Demo.class
+lib<name>.dylib: <name>.cpp
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+Demo.class: Demo.java
+	javac Demo.java
+test: lib<name>.dylib Demo.class
+	java -agentpath:$(CURDIR)/lib<name>.dylib -cp . Demo 2>&1
+check: test
+	@echo "PASS: <name>"
+clean:
+	rm -f $(TARGETS) Demo.class
 ```
 
 ## Categories to cover (run --search for each, then dump interesting ones)
@@ -48,7 +86,7 @@ python3 hotpatch/dump_vtable.py --search $LIBJVM <substring>
 | `Handshake` | HandshakeOperation, SuspendThreadHandshake, AsyncExceptionHandshake |
 | `Compiler` | C2Compiler, JVMCICompiler, AbstractCompiler |
 | `BarrierSet` | G1BarrierSet, CardTableBarrierSet, ShenandoahBarrierSet, ZBarrierSet |
-| `Jfr` | JFR recorder, sampler, thread, event throttler |
+| `Jfr` | JFR recorder, sampler, event throttler |
 
 ## POSSIBILITIES.md format
 
@@ -60,66 +98,68 @@ python3 hotpatch/dump_vtable.py --search $LIBJVM <substring>
 
 ## How to read this file
 - **Slot** — 0-based index relative to the vptr base (skip offset-to-top and RTTI header).
-- **Usefulness** — 1 (minor) to 5 (JVM-wide impact).
-- **Risk** — crash / safe / medium.
+- **Usefulness** — ⭐ (curiosity only) to ⭐⭐⭐⭐⭐ (JVM-wide observable impact).
+- **Risk** — `crash` / `medium` / `safe`.
+- **Tried** — ✅ if a working agent was built and tested for this entry.
 - Use `hp::VtablePatch` for shared vtables, `hp::InstanceVtablePatch` for per-object.
 
 ---
 
 ## Class summary table
 
-| Class | Category | Usefulness | Notes |
-|-------|----------|------------|-------|
-| `VM_GC_Operation` | VM ops | ⭐⭐⭐⭐⭐ | … |
-| … | … | … | … |
+| Class | Category | Usefulness | Tried | Notes |
+|-------|----------|------------|-------|-------|
+| `VM_GC_Operation` | VM ops | ⭐⭐⭐⭐⭐ | | base of all GC safepoint ops |
+| … | … | … | … | … |
 
 ---
 
 ## <Category name>
 
-### `ClassName` (`__ZTVNNClassName`)
+### `ClassName` (`__ZTV<N>ClassName`)
 
-One sentence: what this class is and why it matters.
+**What this class does:** 2–3 sentences explaining the class's role in the JVM, when instances are created, and what lifecycle they participate in.
 
-| Slot | Method | What patching it does | Usefulness | Risk |
-|------|--------|----------------------|------------|------|
-| N | `Method::name()` | … | ⭐⭐⭐ | safe |
+| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
+|------|--------|------------------------|------------------------|------------|------|
+| N | `ClassName::method()` | 1–2 sentences: what this method does, when it's called, what state it reads/writes | 1 sentence: what your replacement can do | ⭐⭐⭐ | safe |
 
-**Fun angle:** one sentence on the outrageous thing you could do.
-**Useful angle:** one sentence on the legitimate use case.
+**Fun angle:** one concrete outrageous thing you could do (specific, not vague).
+**Useful angle:** one concrete legitimate use case (specific tool or observability goal).
 
 ---
 
 ## Top 20 contenders
 
 ### 🏆 Most useful (legitimate tooling / observability)
-| Rank | Class | Method | Why |
-|------|-------|--------|-----|
-| 1 | … | … | … |
+| Rank | Class | Method | Tried | Why |
+|------|-------|--------|-------|-----|
+| 1 | … | … | ✅/— | … |
 
 ### 🎓 Most educational (teaches JVM internals)
-| Rank | Class | Method | Why |
-|------|-------|--------|-----|
+| Rank | Class | Method | Tried | Why |
+|------|-------|--------|-------|-----|
 
 ### 🎉 Most fun (outrageous demos)
-| Rank | Class | Method | Why |
-|------|-------|--------|-----|
+| Rank | Class | Method | Tried | Why |
+|------|-------|--------|-------|-----|
 
 ### 🤯 Crazy bat shit (you probably shouldn't but…)
-| Rank | Class | Method | Why |
-|------|-------|--------|-----|
+| Rank | Class | Method | Tried | Why |
+|------|-------|--------|-------|-----|
 ```
 
 ## What makes a method interesting to list
 
 Only list slots where patching would *change observable behaviour*.  Skip:
 - Pure destructor slots (unless they're the only slots)
-- Slots already used by an existing agent (mark those with `← already used by <agent>`)
-- Slots that just delegate to a superclass with no override (same address as parent)
+- Slots that just delegate to a superclass with no override (same address as parent slot)
+- `is_VM_thread()`, `is_Java_thread()` identity predicates on non-relevant classes
 
+Mark slots used by existing agents with `← already used by <agent>`.
 For `(pure virtual)` slots: note which concrete subclass provides the implementation.
 
-## Agents already in this repo (do not re-invent)
+## Agents already in this repo
 
 | Agent | What it patches |
 |---|---|
@@ -133,14 +173,19 @@ For `(pure virtual)` slots: note which concrete subclass provides the implementa
 
 ## Quality bar
 
-- Usefulness stars: ⭐ = curiosity only, ⭐⭐⭐ = useful for tooling, ⭐⭐⭐⭐⭐ = JVM-wide observable impact
-- Fun/useful angles must be concrete and specific — not "you could change behaviour".
-- Risk column: `crash` if wrong implementation will SIGSEGV/corrupt state; `medium` if it may cause hangs or OOM; `safe` if it only affects logging/observability.
-- Keep descriptions short — this file is a reference, not a tutorial.
-- Total length: aim for 500–900 lines.
+- **Depth**: each method entry must explain the JVM lifecycle context, not just say "this method does X". A reader who doesn't know HotSpot internals should learn something.
+- **Specificity**: fun/useful angles must name the concrete behaviour — "intercept every heap dump and insert a fake object" not "you could change the output".
+- **Verified**: for the top 5 entries you implement, include the actual output from `make test` as a code block.
+- Usefulness: ⭐ = curiosity, ⭐⭐⭐ = useful for tooling, ⭐⭐⭐⭐⭐ = JVM-wide impact.
+- Risk: `crash` = SIGSEGV/state corruption; `medium` = hangs/OOM/silent data loss; `safe` = logging/observability only.
+- Total length: aim for 800–1400 lines (depth over brevity here).
 
 ## Commit when done
 
 ```sh
-git add POSSIBILITIES.md && git commit -m "docs: add POSSIBILITIES.md — curated patchable vtable reference with ratings and top 20" && git push
+git add POSSIBILITIES.md
+# also add any new agent directories you created
+git add -A
+git commit -m "docs: add POSSIBILITIES.md — deep vtable reference with ratings, explanations, and 5 working demos"
+git push
 ```
