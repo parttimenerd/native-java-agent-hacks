@@ -118,54 +118,205 @@ nm -U "$LIBJVM" | grep '__ZTV' | awk '{print $3}' | c++filt | grep -v '^_ZTV'
 `-v '__ZTVN'` filters out *construction vtables* (used during base-class
 constructor calls) — you almost never want those.
 
-### Counting slots to find the right index
+### Decoding the mangled class name length
 
-Once you have the vtable address from `nm`, the function pointer at slot N is
-8 bytes × N past `vptr_base_of(vtable_sym)`. The easiest way to see which
-method lives at which slot is to compare the vtable entries against `nm`
-output for the individual method symbols:
+The digit(s) after `_ZTV` are the byte-length of the class name that follows:
 
-```sh
-# Print the mangled symbol at each vtable slot (Python one-liner)
-python3 - "$LIBJVM" "__ZTV10JavaThread" <<'EOF'
-import sys, struct, subprocess, ctypes, ctypes.util
-
-lib = sys.argv[1]
-sym_name = sys.argv[2]
-
-# Get all symbol addresses
-raw = subprocess.check_output(["nm", "-U", lib]).decode()
-syms = {}
-for line in raw.splitlines():
-    parts = line.split()
-    if len(parts) == 3:
-        syms[int(parts[0], 16)] = parts[2]
-
-# Find vtable symbol address
-vtable_addr = next(int(l.split()[0], 16) for l in raw.splitlines()
-                   if sym_name in l and l.split()[-1] == sym_name)
-
-# Two words past vtable symbol = vptr base; dump 40 slots
-import mmap, os
-with open(lib, "rb") as f:
-    data = f.read()
-# ... (this approach works for on-disk offsets; for live process use lldb)
-print("Use lldb for live slot inspection:")
-print(f"  lldb -- /path/to/java")
-print(f"  (lldb) image lookup -s '{sym_name}'")
-print(f"  (lldb) memory read -f p <addr+16>")
-EOF
-
-# In practice: use lldb to dump live slots
-lldb -- $(which java) -version
-# (lldb) run
-# (lldb) x/40a  (vtable_addr + 16)   # 40 slots from vptr base
+```
+__ZTV12VM_Operation   →  12 chars → "VM_Operation"
+__ZTV10JavaThread     →  10 chars → "JavaThread"
+__ZTV15G1CollectedHeap →  15 chars → "G1CollectedHeap"
 ```
 
-The `find_vtable_slot()` function in `hotpatch.h` does this programmatically
-at agent startup: it locates the vtable symbol, finds the method symbol, and
-scans slots 0..128 until they match — auto-recovering if the slot has moved
-between JVM builds.
+Namespaced classes use `N…E` wrapping: `__ZTVN2os4TimsE` means
+`os::Tims` (namespace `os`, class `Tims`).  Construction vtables start with
+`__ZTVN` — filter them out with `grep -v __ZTVN`.
+
+To find the vtable for a class you know the name of:
+
+```sh
+LIBJVM=$(java -XshowSettings:all -version 2>&1 | grep java.home | awk '{print $3}')/lib/server/libjvm.dylib
+
+# Option A: let the shell do the length arithmetic
+CLASS=VM_Operation
+nm -U "$LIBJVM" | grep "__ZTV${#CLASS}${CLASS}$"
+
+# Option B: grep for the readable name, ignore the length prefix
+nm -U "$LIBJVM" | grep '__ZTV' | grep -v '__ZTVN' | awk '{print $3}' | c++filt | grep 'VM_Operation'
+
+# Option C: demangle everything and grep
+nm -U "$LIBJVM" | grep '__ZTV' | grep -v '__ZTVN' \
+  | awk '{print $1, $3}' \
+  | while read addr sym; do echo "$addr $(c++filt $sym)"; done \
+  | grep 'VM_Operation'
+```
+
+### Mapping slot numbers to methods
+
+The vtable is a contiguous array of 8-byte function pointers stored in
+`__DATA_CONST`. To see which method sits at which slot, read the array on
+disk and cross-reference each address against `nm`'s symbol table.
+
+The Python script below does this end-to-end. Save it as `dump_vtable.py`:
+
+```python
+#!/usr/bin/env python3
+"""dump_vtable.py  LIBJVM  VTABLE_SYM  [N_SLOTS]
+
+Example:
+  python3 dump_vtable.py /path/to/libjvm.dylib __ZTV12VM_Operation 12
+  python3 dump_vtable.py /path/to/libjvm.dylib __ZTV10JavaThread   30
+"""
+import sys, struct as st, subprocess
+
+LIBJVM   = sys.argv[1]
+VTV_SYM  = sys.argv[2]
+N_SLOTS  = int(sys.argv[3]) if len(sys.argv) > 3 else 30
+
+# ── 1. Build addr→mangled map from nm ──────────────────────────────────────
+raw_nm = subprocess.check_output(["nm", "-U", LIBJVM]).decode()
+addr_to_mangled = {}
+for line in raw_nm.splitlines():
+    parts = line.split()
+    if len(parts) == 3:
+        try: addr_to_mangled[int(parts[0], 16)] = parts[2]
+        except ValueError: pass
+
+# ── 2. Demangle method symbols only (avoids ARG_MAX) ───────────────────────
+targets = [v for v in addr_to_mangled.values()
+           if v.startswith("__ZN") or v.startswith("__ZNK")]
+demangled = subprocess.check_output("c++filt", input="\n".join(targets),
+                                    text=True).splitlines()
+mangled_to_dem = dict(zip(targets, demangled))
+
+# ── 3. Find vtable symbol address ──────────────────────────────────────────
+vtv_addr = next((int(l.split()[0], 16) for l in raw_nm.splitlines()
+                 if len(l.split()) == 3 and l.split()[2] == VTV_SYM), None)
+if vtv_addr is None:
+    sys.exit(f"symbol not found: {VTV_SYM}")
+
+# ── 4. Locate __DATA_CONST segment → convert vmaddr to file offset ─────────
+with open(LIBJVM, "rb") as f:
+    data = f.read()
+
+assert st.unpack_from("<I", data, 0)[0] == 0xFEEDFACF, "not a 64-bit Mach-O"
+ncmds = st.unpack_from("<I", data, 16)[0]
+off = 32  # sizeof(mach_header_64)
+seg_vmaddr = seg_fileoff = None
+for _ in range(ncmds):
+    cmd, cmdsize = st.unpack_from("<II", data, off)
+    if cmd == 0x19:  # LC_SEGMENT_64
+        segname = data[off+8:off+24].rstrip(b"\x00").decode()
+        if segname == "__DATA_CONST":
+            seg_vmaddr  = st.unpack_from("<Q", data, off+24)[0]
+            seg_fileoff = st.unpack_from("<Q", data, off+40)[0]
+    off += cmdsize
+
+# ── 5. Dump slots ──────────────────────────────────────────────────────────
+file_off  = vtv_addr - seg_vmaddr + seg_fileoff
+vptr_base = file_off + 16   # skip offset-to-top + RTTI ptr
+
+print(f"{VTV_SYM}  (vptr base = file offset 0x{vptr_base:x})\n")
+print(f"{'Slot':>4}  {'fn addr':>18}  Method")
+print("-" * 72)
+for slot in range(N_SLOTS):
+    foff = vptr_base + slot * 8
+    if foff + 8 > len(data): break
+    fn_addr = st.unpack_from("<Q", data, foff)[0]
+    mangled = addr_to_mangled.get(fn_addr, "")
+    label   = mangled_to_dem.get(mangled, mangled) if mangled else "(pure virtual)"
+    print(f"{slot:>4}  0x{fn_addr:016x}  {label}")
+```
+
+Running it on SapMachine 25 aarch64 produces output like this:
+
+```
+__ZTV12VM_Operation  (vptr base = file offset 0xddce98)
+
+Slot             fn addr  Method
+------------------------------------------------------------------------
+   0  0x0000000000000000  (pure virtual)        ← doit() — must override
+   1  0x0000000000287610  VM_Operation::doit_prologue()
+   2  0x0000000000287624  VM_Operation::doit_epilogue()
+   3  0x0000000000000000  (pure virtual)        ← evaluate() — implemented by VMThread
+   4  0x0000000000287648  VM_Operation::allow_nested_vm_operations() const
+   5  0x000000000028765c  VM_Operation::skip_thread_oop_barriers() const
+   6  0x0000000000287670  VM_Operation::evaluate_at_safepoint() const
+   7  0x0000000000b88148  VM_Operation::print_on_error(outputStream*) const
+   8  0x0000000000287684  VM_Operation::name() const
+   9  0x00000000002876ac  VM_Operation::cause() const
+```
+
+```
+__ZTV10JavaThread  (vptr base = file offset 0x...)
+
+Slot             fn addr  Method
+------------------------------------------------------------------------
+   0  0x...  ThreadShadow::unused_initial_virtual()
+   3  0x...  JavaThread::run()
+   4  0x...  JavaThread::pre_run()
+   5  0x...  JavaThread::post_run()
+   6  0x...  Thread::is_VM_thread() const
+   7  0x...  JavaThread::is_Java_thread() const
+  10  0x...  Thread::is_hidden_from_external_view() const   ← slot used by thread-hider
+  22  0x...  JavaThread::name() const                       ← slot used by thread-namer
+  26  0x...  JavaThread::print_on(outputStream*) const
+  27  0x...  JavaThread::print_on_error(outputStream*, char*, int) const
+```
+
+The slot numbers in the output are exactly the `expected_slot` values you put
+in `slot_descriptors.h`.
+
+### Alternative: `lldb` for live slot inspection
+
+If you need to verify slots in a **running** process (useful when the dylib
+uses ASLR and on-disk offsets don't match):
+
+```sh
+lldb -- $(which java) -version
+(lldb) run
+# once stopped at entry or a breakpoint:
+(lldb) image lookup -s __ZTV12VM_Operation
+# note the "Address:" value, e.g. 0x00000001068da888
+(lldb) memory read -f A -c 14 '(void**)0x00000001068da888 + 2'
+# -f A = print as addresses   +2 skips offset-to-top + RTTI
+# output:
+# 0x...: 0x0000000000000000   ← slot 0 (pure virtual doit)
+# 0x...: 0x000000010462d610   ← slot 1 (doit_prologue)
+# ...
+```
+
+`image lookup -s SYM` gives the runtime (ASLR-slid) address; adding 16 bytes
+(2 × 8) steps over the two-word header to reach `vfunc[0]`.
+
+### How `find_vtable_slot()` automates this
+
+`hotpatch.h` does all of the above at agent startup:
+
+1. `find_symbol("libjvm", vtable_sym)` → runtime address of the `_ZTV…` symbol
+2. `find_symbol("libjvm", method_sym)` → runtime address of the method itself
+3. `vptr_base_of(vtable_addr)[expected_slot] == method_addr?`
+   - Yes → return `expected_slot` immediately (fast path, zero scanning)
+   - No → scan slots 0..128 for `method_addr`, log a warning if found elsewhere,
+     return the actual slot (auto-recovery for JVM version drift)
+   - Not found → return -1 and log an error
+
+The `VtableSlot` descriptor in `slot_descriptors.h` carries both pieces of
+information needed for this check:
+
+```cpp
+inline const VtableSlot JAVATHREAD_IS_HIDDEN = {
+    "libjvm",                                   // library
+    "__ZTV10JavaThread",                         // vtable symbol  (for vptr_base_of)
+    10,                                          // expected_slot  (fast-path hint)
+    "__ZNK6Thread28is_hidden_from_external_viewEv", // method symbol  (ground truth)
+    "JavaThread::is_hidden_from_external_view()"    // description
+};
+```
+
+The slot number 10 is the cached hint; the method symbol is the ground truth.
+If a new JVM build moves the method to slot 11, the agent still works — it
+just logs a warning once at startup.
 
 ## Usage
 
