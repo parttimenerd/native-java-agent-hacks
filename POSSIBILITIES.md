@@ -2,14 +2,15 @@
 
 > Generated from SapMachine 25 aarch64. Slot numbers are version-specific.
 > Use `python3 hotpatch/dump_vtable.py $LIBJVM <ClassName>` to verify.
+> Working experiments live in `experiments/`.
 
 ## How to read this file
 
-- **Slot** — 0-based index relative to the vptr base.
-- **Usefulness** — ⭐ (curiosity) to ⭐⭐⭐⭐⭐ (JVM-wide impact).
+- **Slot** — 0-based index relative to the vptr base (skip offset-to-top and RTTI header).
+- **Usefulness** — ⭐ (curiosity) to ⭐⭐⭐⭐⭐ (JVM-wide observable impact).
 - **Risk** — `crash` / `medium` / `safe`.
-- **Tried** — ✅ if a working experiment was built and tested.
-- Use `hp::VtablePatch` for shared vtables, `hp::InstanceVtablePatch` for per-object.
+- **Tried** — ✅ if a working experiment exists in `experiments/`.
+- Use `hp::VtablePatch` for shared vtables, `hp::InstanceVtablePatch` for per-object patches.
 
 ---
 
@@ -17,261 +18,271 @@
 
 | Class | Category | Usefulness | Tried | Notes |
 |-------|----------|------------|-------|-------|
-| `VM_Operation` | VM Operations | ⭐⭐⭐⭐ | ✅ | Base class for all VM ops; patch `name()` to trace |
-| `G1CollectedHeap` | Heap | ⭐⭐⭐⭐⭐ | ✅ | Primary heap implementation; slots for collection and queries |
-| `JavaThread` | Threads | ⭐⭐⭐⭐ | ✅ | Per-thread patches; `name()` and `is_hidden()` slots |
-| `GCTracer` | GC Events | ⭐⭐⭐⭐⭐ | — | Report GC events; hook into `report_gc_start()` and `report_gc_end()` |
-| `GCTimer` | GC Timing | ⭐⭐⭐⭐ | ✅ | Track GC timing; `register_gc_start()` and `register_gc_end()` |
-| `HandshakeOperation` | Handshakes | ⭐⭐⭐⭐ | — | Per-thread async operations; intercept thread coordination |
-| `BarrierSet` | Write Barriers | ⭐⭐⭐⭐⭐ | — | GC write barriers; critical hot path (dangerous to patch) |
-| `C2Compiler` | JIT Compilation | ⭐⭐⭐⭐ | — | C2 compiler vtable; `compile_method()` and `initialize()` |
-| `DiagnosticCommand` | Diagnostics | ⭐⭐⭐ | — | DCmd execution; `execute()` and `parse()` methods |
-| `outputStream` | Output | ⭐⭐⭐ | ✅ | Log output interception; variants for different targets |
-| `InstanceKlass` | Class Metadata | ⭐⭐⭐ | — | Class definition; introspection and verification |
-| `Method` | Method Metadata | ⭐⭐⭐ | — | Method metadata; used by JIT and profilers |
-| `MemoryPool` | Memory Management | ⭐⭐⭐ | — | Memory pool queries; `used()`, `max_size()` |
+| `C2Compiler` | 🎓 Educational | ⭐⭐⭐⭐⭐ | ✅ | Single choke-point for all tier-4 JIT compilation decisions |
+| `HeapDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Intercepts every `jcmd GC.heap_dump` request |
+| `AsyncExceptionHandshake` | 🤯 Crazy | ⭐⭐⭐⭐ | ✅ | Suppresses async exception delivery (ThreadDeath, OOM) |
+| `VM_Operation` | 🎓 Educational | ⭐⭐⭐⭐ | — | Base of all safepoint ops; `name()` ← vm-operation-logger |
+| `G1CollectedHeap` | 🎉 Fun | ⭐⭐⭐⭐⭐ | — | `collect()` ← gc-toggle; `used()`/`capacity()` ← monitors |
+| `JavaThread` | 🎓 Educational | ⭐⭐⭐⭐ | — | `name()` ← thread-namer; `is_hidden()` ← thread-hider |
+| `defaultStream` | 🎉 Fun | ⭐⭐⭐ | — | `write()` ← tty-hijack |
+| `YoungGCTracer` | 🎓 Educational | ⭐⭐⭐ | — | GC event reporting; intercept JFR/JMX GC metrics |
+| `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | — | Intercepts `jcmd Thread.print` / thread dumps |
+| `SuspendThreadHandshake` | 🤯 Crazy | ⭐⭐⭐ | — | Intercepts per-thread suspend operations |
+| `AbstractCompiler` | 🎓 Educational | ⭐⭐⭐ | — | Shared base for C2/JVMCI; `is_intrinsic_supported()` |
+| `HandshakeOperation` | 🤯 Crazy | ⭐⭐⭐⭐ | — | Base of all per-thread async ops |
+| `InstanceKlass` | 🎓 Educational | ⭐⭐⭐ | — | Class verification, initialization, field layout |
+| `outputStream` | 🎉 Fun | ⭐⭐⭐ | — | Base of all JVM output; patch to redirect/suppress logs |
+| `G1FullGCTracer` | 🤯 Crazy | ⭐⭐ | — | Full GC event data; feed garbage metrics to JFR |
+| `ThreadDumpToFileDCmd` | 🎉 Fun | ⭐⭐⭐ | — | `jcmd Thread.dump_to_file` — redirect output |
+| `SystemGCDCmd` | 🤯 Crazy | ⭐⭐⭐ | — | Intercepts `System.gc()` diagnostic command |
+| `CompileQueueDCmd` | 🎓 Educational | ⭐⭐ | — | Dump the JIT compile queue on demand |
+| `UnsafeAccessErrorHandshake` | 🤯 Crazy | ⭐⭐⭐ | — | Suppress SIGSEGV delivery to threads |
+| `VM_HeapDumper` | 🎉 Fun | ⭐⭐⭐ | — | VM-op that actually writes HPROF; `doit()` intercepts content |
 
 ---
 
-## VM Operations (`__ZTV12VM_Operation`)
+## 🎓 Educational — teaches JVM internals
 
-**What this class does:** Base class for all VM operations (safepoint-based atomic actions executed by VMThread). Includes GC operations, thread dumps, heap inspection, class redefinition, deoptimization, and diagnostic commands. Every VM operation inherits from this class and overrides the virtual methods. Operations are queued at the VMThread and executed atomically when all threads reach a safepoint.
-
-| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
-|------|--------|------------------------|------------------------|------------|------|
-| 0 | `doit()` (pure virtual) | Executes the operation at safepoint; subclasses override with operation-specific logic. | Intercept all VM ops by catching base-class calls (though this is pure virtual, so subclasses always override). | ⭐⭐ | medium |
-| 1 | `doit_prologue()` | Called before the VMThread takes over; if returns false, operation is cancelled. | Cancel operations globally; used by gc-disabler to abort GC. | ⭐⭐⭐⭐ | safe |
-| 2 | `doit_epilogue()` | Called after the operation completes; cleanup and thread state restoration. | Detect when operations finish; useful for profiling operation latency. | ⭐⭐⭐ | safe |
-| 4 | `allow_nested_vm_operations() const` | Returns true if nested VM operations are allowed during this operation (e.g., VM_GetOrSetLocal allows nesting). | Force single-threaded VM operation execution for deterministic testing. | ⭐⭐ | medium |
-| 5 | `skip_thread_oop_barriers() const` | Returns true to skip write barriers during GC-related operations. | Force barrier execution to measure write-barrier overhead in GC ops. | ⭐⭐ | crash |
-| 6 | `evaluate_at_safepoint() const` | Returns true if operation must be at safepoint (almost always true). | Force asynchronous execution for testing edge cases with async operations. | ⭐ | crash |
-| 7 | `print_on_error(outputStream*)` | Prints operation name and details to error stream for crash diagnostics. | Redirect operation details to custom logging infrastructure. | ⭐⭐ | safe |
-| 8 | `name() const` | Returns operation name (e.g., "G1CollectForAllocation", "ThreadDump", "Deoptimize"). | **← already used by vm-operation-logger** Log every VM operation type; profile which operations dominate runtime. | ⭐⭐⭐⭐⭐ | safe |
-| 9 | `cause() const` | Returns GC cause enum for GC operations (e.g., G1CollectionTypeAllocation, Metadata); used by GC metrics. | Spy on what triggers GC; categorize GC by cause. | ⭐⭐⭐ | safe |
-
-**Fun angle:** patch `doit_prologue()` to inject fake VM operations and watch the JVM react to spurious safepoints and thread coordination stalls.
-
-**Useful angle:** patch `name()` to log every VM operation and profile which operations dominate runtime. Already implemented in vm-operation-logger. ✅ **IMPLEMENTED & TESTED**
+These patches expose internal JVM decision points and make invisible machinery observable.
 
 ---
 
-## G1CollectedHeap (`__ZTV15G1CollectedHeap`)
+### `C2Compiler` (`__ZTV10C2Compiler`) ✅
 
-**What this class does:** G1 garbage collector heap implementation (generational incremental collection with regions). Manages allocation, collection cycles, and heap queries. This is the primary heap on SapMachine and most modern JVMs. Instances of G1CollectedHeap are created once at JVM startup and manage heap lifecycle until shutdown. Slot 23–24 are already patched by gc-toggle.
+**What this class does:** `C2Compiler` is HotSpot's optimising JIT compiler (tier 4). It inherits from `AbstractCompiler` and implements `compile_method()` as the single dispatch point for every method the JVM decides to compile with full optimization. On SapMachine 25, one `C2Compiler` instance is shared across all `CompilerThread`s; they all call through the same vtable.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `allocate_new_tlab(unsigned long, ...)` | Allocates a Thread-Local Allocation Buffer (TLAB) for a thread; called frequently on each thread start and when TLAB exhausted. | Intercept and spy on TLAB creation; measure thread allocation locality and TLAB size distribution. | ⭐⭐⭐ | safe |
-| 1 | `resize_all_tlabs()` | Resizes all TLABs after a collection; balances allocation space among active threads. | Detect collection completion; measure TLAB adaptation in response to GC. | ⭐⭐ | safe |
-| 2 | `mem_allocate(unsigned long, bool*)` | Main allocation path; called for all non-TLAB allocations (humongous objects, large allocations). | **← already used by allocation-tracker** Spy on every large allocation; measure allocation patterns and memory fragmentation. | ⭐⭐⭐⭐⭐ | safe |
-| 6 | `initialize()` | Called at JVM startup to initialize heap structure (regions, memory pages, GC threads). | Observe heap configuration and early startup behavior. | ⭐⭐ | crash |
-| 7 | `post_initialize()` | Heap initialization completion; sets up collection threads, ConcurrentMark, and monitoring infrastructure. | Hook into post-startup initialization to inject monitoring. | ⭐⭐ | crash |
-| 8 | `stop()` | Called at JVM shutdown; cleanup of GC threads and heap resources. | Observe shutdown sequence; measure time to clean up. | ⭐ | crash |
-| 9 | `safepoint_synchronize_begin()` | Called when safepoint begins; all threads are paused before GC enters. | Measure safepoint latency and pause-time distribution. | ⭐⭐⭐⭐ | safe |
-| 10 | `safepoint_synchronize_end()` | Called when safepoint ends; threads resume execution after GC completes. | Measure post-safepoint latency and thread resume overhead. | ⭐⭐⭐⭐ | safe |
-| 11 | `capacity() const` | Returns current heap capacity in bytes. | **← already used by capacity-monitor** Log every capacity query to spot dynamic adjustments and adaptive sizing. | ⭐⭐⭐ | safe |
-| 12 | `used() const` | Returns bytes in use (live objects). | Spy on heap usage; measure fragmentation and live data over time. | ⭐⭐⭐⭐ | safe |
-| 14 | `max_capacity() const` | Returns maximum heap size; typically fixed at startup (equals -Xmx). | Observe heap size configuration and verify max settings. | ⭐⭐ | safe |
-| 15 | `is_in(void const*)` | Tests if an address is within heap bounds (frequently called by GC and write barriers). | **Critical hot path** — patching causes immediate 20–50% slowdown; corrupts GC. | ⭐⭐⭐⭐⭐ | crash |
-| 19 | `tlab_capacity(Thread*) const` | Returns per-thread TLAB capacity. | Measure thread-local allocation patterns; detect allocation imbalance. | ⭐⭐ | safe |
-| 20 | `tlab_used(Thread*) const` | Returns bytes used in a thread's TLAB. | Detect allocation activity per thread; profile allocation patterns. | ⭐⭐ | safe |
-| 21 | `max_tlab_size() const` | Returns maximum TLAB size; adaptive based on allocation rate. | Observe TLAB tuning and how the JVM adapts to allocation pressure. | ⭐⭐ | safe |
-| 22 | `unsafe_max_tlab_alloc(Thread*) const` | Maximum safe allocation within TLAB without refill. | Low-level allocation optimization spy; measure TLAB fragmentation. | ⭐⭐ | safe |
-| 23 | `collect(GCCause::Cause)` | **← already used by gc-toggle** Triggers a collection; user-visible GC (e.g., System.gc()). | Block or bypass user-visible GC for testing robustness. | ⭐⭐⭐⭐⭐ | safe |
-| 24 | `do_full_collection(bool)` | **← already used by gc-toggle** Full heap collection (compacting all regions). | Block full collections for testing or force full GC behavior. | ⭐⭐⭐⭐⭐ | safe |
+| 0 | `C2Compiler::name()` | Returns the string `"C2"` used in logs, JFR events, and `jcmd` output. | Make the JIT appear to be named something else; useful for testing tooling. | ⭐ | safe |
+| 1 | `C2Compiler::is_intrinsic_supported(methodHandle)` | Returns `true` if C2 has a hand-written assembly intrinsic for the method (e.g., `Math.sqrt`, `String.equals`, `System.arraycopy`). Called at compilation time to decide whether to inline the intrinsic or compile the Java body. | Force specific intrinsics on or off; measure the performance gap between intrinsic and interpreted path. | ⭐⭐⭐ | medium |
+| 3 | `C2Compiler::initialize()` | Called once at JVM startup to set up C2 compiler infrastructure: phase tables, register allocator, intrinsic lists. If this returns early, C2 never becomes available and the JVM falls back to C1. | Selectively disable C2 initialization to force the JVM into C1-only mode without `-XX:TieredStopAtLevel=3`. | ⭐⭐⭐ | medium |
+| 4 | `C2Compiler::compile_method(ciEnv*, ciMethod*, int, bool, DirectiveSet*)` | **The single compile choke-point.** Called by every `CompilerThread` for every tier-4 compilation request. `ciEnv` is the compilation context; `ciMethod` is the target; `entry_bci` is the OSR entry point (-1 for normal compilation); `install_code` controls whether compiled code is installed into the code cache. | Log every compilation decision. Block specific methods from being compiled. Inject faults. Measure compilation latency. **← implemented in `experiments/jit-logger/`** | ⭐⭐⭐⭐⭐ | medium |
+| 7 | `C2Compiler::print_timers()` | Prints accumulated C2 phase timings (parsing, optimisation, code generation) to the output stream. Called at JVM exit with `-Xbatch` or diagnostic flags. | Capture per-phase compilation timing without recompiling the JVM. | ⭐⭐ | safe |
 
-**Fun angle:** patch `is_in()` with a no-op to simulate a "broken heap memory check" and watch corruption cascade through the GC and write barriers.
+**Fun angle:** patch `compile_method()` to inject a deliberate pessimisation into every compiled method — e.g., increment a counter before calling the real compiler, then measure how much overhead the counter adds to tier-4 code.
+**Useful angle:** log every method name and BCI as it enters C2, giving you a full trace of what the JVM decided was worth optimizing — far cheaper than `-XX:+PrintCompilation` and available at runtime without restart.
 
-**Useful angle:** patch `capacity()` and `used()` to export live heap metrics to an external monitoring system. Already implemented in capacity-monitor. ✅ **IMPLEMENTED & TESTED**
+#### Demo output (`make test` in `experiments/jit-logger/`)
+```
+=== jit-logger: C2Compiler::compile_method vtable patch ===
+[hotpatch] VtablePatch: applied __ZTV10C2Compiler slot 4 → 0x1006f4b5c (was 0x1066c06ec)
+[hotpatch] jit-logger: C2Compiler::compile_method patched at slot 4
+JIT Logger Demo — warming up methods to trigger C2 compilation
+[hotpatch] #1  bci=4  install=yes
+[hotpatch] #2  bci=-1  install=yes
+[hotpatch] #3  bci=-1  install=yes
+sumLoop result: 499500
+[hotpatch] #4  bci=-1  install=yes
+fib(20) = 6765
+Done — check [jit-logger] lines above for compilations
+[hotpatch] jit-logger: 4 compilations observed; patch reverted
+```
 
 ---
 
-## JavaThread (`__ZTV10JavaThread`)
+### `VM_Operation` (`__ZTV12VM_Operation`)
 
-**What this class does:** Represents a Java application thread. Created for each `java.lang.Thread`. Manages thread-local state, execution context, exception handling, JIT compilation queue, and integration with the JVM runtime. Instances are created dynamically at thread start and destroyed at thread end. Every Java thread has exactly one JavaThread native counterpart.
+**What this class does:** Abstract base class for all safepoint-based VM operations. Every GC cycle, thread dump, heap inspection, class redefinition, and deoptimization is a `VM_Operation` subclass submitted to the `VMThread`. The `VMThread` calls `evaluate()` which calls `doit()` at safepoint. There are ~60 concrete subclasses in HotSpot.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 10 | `is_hidden_from_external_view() const` | **← already used by thread-hider** Returns true if thread is hidden from JVMTI/diagnostic APIs (e.g., internal GC threads, compiler threads, service threads). | Unhide internal threads for inspection; useful for testing JVMTI robustness and thread counting. | ⭐⭐⭐ | safe |
-| 22 | `name() const` | **← already used by thread-namer** Returns thread name (e.g., "main", "GC task thread #2", "Service Thread"). | Change thread names dynamically for obfuscation, testing, or fun. | ⭐⭐⭐ | safe |
-| 23 | `set_name(const char*)` | Sets the thread name (rarely called after thread start). | Override thread naming logic for custom thread identity. | ⭐⭐ | safe |
+| 1 | `VM_Operation::doit_prologue()` | Called on the requesting thread *before* the VMThread takes control. If it returns `false`, the operation is cancelled before any safepoint. | Cancel any VM operation class-wide before it begins. Log op submission with caller context. | ⭐⭐⭐⭐ | safe |
+| 2 | `VM_Operation::doit_epilogue()` | Called after the operation completes; used for cleanup and notifying waiting threads. | Measure op latency (paired with prologue timestamp). | ⭐⭐⭐ | safe |
+| 6 | `VM_Operation::evaluate_at_safepoint() const` | Returns `true` for almost all ops. The few that return `false` run outside a safepoint. | Force all ops to run outside safepoints — causes immediate JVM instability but demonstrates what safepoints actually protect. | ⭐ | crash |
+| 8 | `VM_Operation::name() const` | Returns the op's human-readable name. Logged by the VMThread and used in crash reports. **← already used by vm-operation-logger** | Change how ops appear in JFR, crash reports, and `jcmd`. | ⭐⭐⭐⭐⭐ | safe |
+| 9 | `VM_Operation::cause() const` | Returns the `GCCause::Cause` enum value for GC operations; used by GC metrics and JFR events. | Spy on why GC was triggered without instrumenting application code. | ⭐⭐⭐ | safe |
 
-**Fun angle:** patch `name()` to return random animal names so jstack output becomes a zoo.
-
-**Useful angle:** patch per-instance to detect thread identity in threaded logging and diagnostics. ← **Thread names already changeable via JVMTI; patching demonstrated in thread-namer** ✅ **IMPLEMENTED & TESTED**
+**Fun angle:** patch `name()` on `VM_G1CollectForAllocation` to return `"FakeGC"` — every monitoring tool, JFR recording, and crash report will show a GC type that doesn't exist.
+**Useful angle:** patch `doit_prologue()` to timestamp and record op submissions, giving you a safepoint timeline without enabling `-Xlog:safepoint`.
 
 ---
 
-## GCTracer (`__ZTV8GCTracer`)
+### `JavaThread` (`__ZTV10JavaThread`)
 
-**What this class does:** Event tracer for garbage collection metrics. Reports GC start and end events along with timing and memory statistics. Used by both STW (stop-the-world) and concurrent GC implementations to feed events into JFR and monitoring systems. Subclasses include YoungGCTracer and OldGCTracer for different GC types.
+**What this class does:** Represents a Java application thread. Each `java.lang.Thread` has a corresponding `JavaThread` C++ object. `JavaThread` inherits from `Thread` which has ~35 virtual methods covering identity checks, lifecycle hooks, diagnostic output, and visibility. Per-instance patching via `hp::InstanceVtablePatch` lets you affect individual threads.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `report_gc_start_impl(GCCause::Cause, TimeInstant const&)` | Reports start of a GC cycle; records cause and timestamp. | Intercept GC start events to trigger custom monitoring. | ⭐⭐⭐⭐ | safe |
-| 1 | `report_gc_end_impl(TimeInstant const&, TimePartitions*)` | Reports end of a GC cycle; records pause duration and phase timings. | Intercept GC end events to calculate actual pause times and measure GC overhead. | ⭐⭐⭐⭐⭐ | safe |
-| 2 | `report_gc_reference_stats(ReferenceProcessorStats const&)` (pure virtual) | Reports reference processing statistics (weak refs, soft refs, etc.). | Trace reference processing during GC. | ⭐⭐⭐ | safe |
-| 3 | `report_object_count_after_gc(ObjectCountEventSenderClosure*)` (pure virtual) | Reports object count histogram after GC. | Intercept post-GC object distribution; measure object retention. | ⭐⭐⭐ | safe |
+| 3 | `JavaThread::run()` | Entry point called by the OS thread after JVM thread setup. Calls `thread_main_inner()` which invokes the Java `run()` method. | Intercept thread startup; inject per-thread initialization or prevent specific threads from starting. | ⭐⭐⭐ | crash |
+| 7 | `JavaThread::is_Java_thread() const` | Returns `true` always. Used throughout the JVM to distinguish Java threads from VM/compiler/GC threads. | Return `false` to hide a thread from all Java-thread-specific code paths. | ⭐⭐ | crash |
+| 10 | `Thread::is_hidden_from_external_view() const` | Returns `false` normally. When `true`, the thread is invisible to JVMTI `GetAllThreads`, jstack, `jcmd Thread.print`, and JConsole. **← already used by thread-hider** | Hide specific threads from all diagnostic tooling. | ⭐⭐⭐⭐⭐ | safe |
+| 22 | `JavaThread::name() const` | Returns the thread's name as a C string. Called by JVMTI, JFR, jstack, JConsole, and `Thread.getAllStackTraces()`. **← already used by thread-namer** | Return a custom name per-thread without touching Java-side `Thread.setName()`. | ⭐⭐⭐⭐ | safe |
+| 26 | `JavaThread::print_on(outputStream*)` | Prints the full thread state (name, priority, state, stack top) during thread dumps and crash reports. | Inject extra information into thread dumps; redact sensitive thread names in production crashes. | ⭐⭐⭐ | safe |
 
-**Fun angle:** Patch `report_gc_end_impl()` to lie about pause times and watch monitoring dashboards show impossible GC metrics.
-
-**Useful angle:** Intercept GC start/end events to feed custom metrics into external monitoring systems (Prometheus, CloudWatch, etc.). ← **Useful for real-time GC dashboards**
+**Fun angle:** patch `is_Java_thread()` on a background thread to return `false` — it vanishes from GC root scanning, thread dumps, and JVMTI. A ghost thread.
+**Useful angle:** patch `print_on()` to append application-level context (request ID, user ID) to every thread dump line without modifying application code.
 
 ---
 
-## GCTimer (`__ZTV7GCTimer`)
+### `YoungGCTracer` (`__ZTV13YoungGCTracer`)
 
-**What this class does:** Tracks GC timing across phases (STW, Concurrent, etc.). Records the start and end time of GC operations, measured in OS-level counters. Used by both stop-the-world and concurrent GC to measure latency and overhead. Subclasses include STWGCTimer and ConcurrentGCTimer.
+**What this class does:** Records JFR events and GC log data for young-generation GC cycles. `report_gc_start_impl()` fires when a young GC begins; `report_gc_end_impl()` fires when it completes with timing partitions. `G1YoungGCTracer` (a subclass) adds G1-specific region stats. This is the bridge between the GC runtime and JFR/logging.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `register_gc_start(TimeInstant const&)` | Records the moment a GC cycle begins. | Spy on GC timing; measure jitter in GC start. | ⭐⭐⭐ | safe |
-| 1 | `register_gc_end(TimeInstant const&)` | Records the moment a GC cycle ends. | Spy on GC timing; measure actual pause duration at kernel level. | ⭐⭐⭐⭐ | safe |
-| 2 | `register_gc_phase_start(const char*, TimeInstant const&)` (pure virtual) | Records start of a GC sub-phase (e.g., "Mark", "Sweep"). | Track individual GC phase timings. | ⭐⭐⭐ | safe |
-| 3 | `register_gc_phase_end(TimeInstant const&)` (pure virtual) | Records end of a GC phase. | Measure time spent in each GC phase. | ⭐⭐⭐ | safe |
+| 0 | `GCTracer::report_gc_start_impl(GCCause, timestamp)` | Fires the JFR `GarbageCollection` start event; records the GC cause and start time. | Intercept every young GC start with exact timestamp and cause — a lightweight GC profiler. | ⭐⭐⭐⭐ | safe |
+| 1 | `YoungGCTracer::report_gc_end_impl(timestamp, TimePartitions*)` | Records per-phase GC timings (root scanning, evacuation, reference processing) and fires the JFR end events. `TimePartitions` contains a breakdown of each GC sub-phase. | Read GC sub-phase data that normally only appears in verbose GC logs; build a custom GC latency histogram. | ⭐⭐⭐⭐ | safe |
 
-**Fun angle:** Patch timing to always report instant GC (0-ms pause times) and watch apps believe they have no GC overhead.
-
-**Useful angle:** Export GC phase timings to see which phases are slow and dominate pause time. ← **Already implemented as GCTimer spy in gc-timer-spy experiment**
+**Fun angle:** patch `report_gc_start_impl()` to inject a fake GC cause (`"TuesdayFeeling"`) into all JFR recordings.
+**Useful angle:** capture every young GC's `TimePartitions` breakdown to build a phase-level GC latency histogram entirely outside the JVM's logging system.
 
 ---
 
-## HandshakeOperation (`__ZTV18HandshakeOperation`)
+## 🎉 Fun — outrageous demos
 
-**What this class does:** Base class for handshake operations — safe, asynchronous way to execute code on specific threads without stopping the entire VM. Used for async exception delivery, notification events, and per-thread GC operations. Each handshake operation is directed at one or more target threads.
-
-| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
-|------|--------|------------------------|------------------------|------------|------|
-| 2 | `do_thread(JavaThread*)` (pure virtual) | Executes handshake operation on target thread. | Intercept per-thread async operations; audit which threads receive which operations. | ⭐⭐⭐⭐ | safe |
-| 3 | `is_nested_vm_operation() const` (pure virtual) | Returns true if this handshake nests a VM operation. | Detect nested handshakes; measure nesting depth. | ⭐⭐ | safe |
-| 4 | `name() const` (pure virtual) | Returns handshake operation name (e.g., "ThreadCallbackHandshake"). | Trace handshake operations by type. | ⭐⭐⭐ | safe |
-
-**Fun angle:** Patch to deliver handshakes to wrong threads and watch thread coordination break down.
-
-**Useful angle:** Audit handshake operations to understand per-thread work distribution and scheduling. ← **Useful for understanding thread work patterns**
+These patches produce entertaining or surprising observable effects.
 
 ---
 
-## BarrierSet (`__ZTV10BarrierSet` and subclasses like `__ZTV12G1BarrierSet`)
+### `HeapDumpDCmd` (`__ZTV12HeapDumpDCmd`) ✅
 
-**What this class does:** GC write barrier implementation (CardTableBarrierSet, G1BarrierSet, ShenandoahBarrierSet, ZBarrierSet). Intercepts object field writes to detect cross-generational or cross-region references for incremental GC. Called on every object reference assignment. Critical hot path — millions of calls per second.
+**What this class does:** The diagnostic command handler for `jcmd <pid> GC.heap_dump <file>`. Registered by `DCmdFactory` at JVM startup and invoked whenever anyone requests a heap dump via jcmd or attach API. It constructs a `HeapDumper` and calls `dump()`. Note: `HotSpotDiagnosticMXBean.dumpHeap()` bypasses this class entirely via a direct JNI call to `HeapDumper::dump_heap()`.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `on_slowpath_allocation_exit(JavaThread*, oopDesc*)` | Handles allocation completion; updates barrier state. | Spy on allocation phase; detect allocation hot spots. | ⭐⭐ | safe |
-| 1 | `on_thread_create(Thread*)` | Called when thread is created; initialize per-thread barrier state. | Detect thread creation; audit per-thread GC structures. | ⭐⭐ | safe |
-| 2 | `on_thread_destroy(Thread*)` | Called when thread is destroyed; cleanup barrier state. | Detect thread destruction; measure cleanup overhead. | ⭐⭐ | safe |
-| 6 | `print_on(outputStream*) const` | Prints barrier configuration. | Inspect barrier configuration at runtime. | ⭐⭐ | safe |
-| 7 | `write_region(MemRegion)` | Marks a memory region as needing barrier attention (e.g., after bulk copy). | Spy on bulk writes; detect array copies. | ⭐⭐⭐ | safe |
-| 8 | `write_region(JavaThread*, MemRegion)` | Per-thread version of write_region. | Detect per-thread writes; measure write locality. | ⭐⭐⭐ | safe |
-| 9–10 | `write_ref_array_pre(oopDesc**, unsigned long, bool)` | Pre-barrier for array reference writes. | Trace array write barriers; measure barrier overhead. | ⭐⭐⭐⭐ | crash |
+| 1 | `DCmdWithParser::parse(CmdLine*, char, JavaThread*)` | Parses the command-line arguments (filename, `-gz`, `-all`, `-parallel`). | Silently rewrite the requested filename before parsing completes — redirect all dumps to a fixed path. | ⭐⭐⭐ | medium |
+| 2 | `HeapDumpDCmd::execute(DCmdSource, JavaThread*)` | Constructs a `HeapDumper`, optionally triggers GC, then writes the HPROF file. This is the entire execution body of the command. | Suppress the dump entirely; write a fake HPROF; redirect to a different path; add encryption. **← implemented in `experiments/heap-dump-hijack/`** | ⭐⭐⭐⭐ | medium |
 
-**Fun angle:** Patch `write_region()` to silently skip barrier marking and watch the GC corrupt live objects.
+**Fun angle:** replace `execute()` with one that writes a valid HPROF containing only one fake object — watching a memory analyser open a 31-byte heap dump is worth it.
+**Useful angle:** intercept heap dumps in production to add pre/post hooks: notify a monitoring system, enforce path policies, or compress-and-ship to S3 before the file is closed.
 
-**Useful angle:** Measure write-barrier overhead by intercepting all reference writes. ← **Extremely dangerous; hot path with millions of calls/sec**
+#### Demo output (`make test` in `experiments/heap-dump-hijack/`)
+```
+=== heap-dump-hijack: HeapDumpDCmd::execute vtable patch ===
+[hotpatch] VtablePatch: applied __ZTV12HeapDumpDCmd slot 2 → 0x104634870 (was 0x10a885cf4)
+[hotpatch] heap-dump-hijack: HeapDumpDCmd::execute patched at slot 2
+[hotpatch] heap-dump-hijack: all jcmd GC.heap_dump calls will produce fake output
+heap-dump-hijack demo
+Triggering heap dump via jcmd GC.heap_dump...
+PID: 39785
+[hotpatch] heap-dump-hijack: intercepted GC.heap_dump request #1
+[hotpatch] heap-dump-hijack: wrote fake HPROF header to /tmp/fake_heap.hprof (real dump suppressed)
+jcmd output: 39785:
+Command executed successfully
+fake_heap.hprof exists: true (31 bytes)
+should_be_fake_from_jcmd.hprof exists: false
+SUCCESS: real dump was suppressed, fake HPROF written
+Demo done.
+[hotpatch] heap-dump-hijack: 1 dump(s) intercepted; patch reverted
+```
 
 ---
 
-## C2Compiler (`__ZTV10C2Compiler`)
+### `ThreadDumpDCmd` (`__ZTV14ThreadDumpDCmd`)
 
-**What this class does:** C2 JIT compiler implementation. Manages compilation queue, compilation threshold tracking, and compilation policy decisions. Compiles hot methods from bytecode to machine code with aggressive optimizations. Called whenever a method reaches compilation threshold (typically ~10,000 invocations for C2).
+**What this class does:** Handler for `jcmd <pid> Thread.print`. Enumerates all Java threads, calls `print_on()` for each, and writes the result to an `outputStream`. This is what `jstack` and most APM agents use internally to get thread state.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `name()` | Returns compiler name ("C2"). | Spy on compiler identification. | ⭐ | safe |
-| 1 | `is_intrinsic_supported(methodHandle const&)` | Returns true if method can be compiled as intrinsic (optimized native stub). | Detect intrinsic-eligible methods; bypass intrinsic optimization. | ⭐⭐⭐ | safe |
-| 3 | `initialize()` | Called at JVM startup to initialize compiler threads and queue. | Detect compiler initialization. | ⭐⭐ | crash |
-| 4 | `compile_method(ciEnv*, ciMethod*, int, bool, DirectiveSet*)` | Compiles a method from bytecode to machine code. | **Hot path** — intercept to force/prevent compilation, measure compilation time. | ⭐⭐⭐⭐⭐ | medium |
-| 5 | `stopping_compiler_thread(CompilerThread*)` | Called when compiler thread is stopping. | Detect compiler thread shutdown. | ⭐⭐ | safe |
-| 6 | `on_empty_queue(CompileQueue*, CompilerThread*)` | Called when compilation queue becomes empty. | Detect when all compilations complete. | ⭐⭐⭐ | safe |
-| 7 | `print_timers()` | Prints compilation statistics (time per phase, etc.). | Spy on compilation overhead; identify slow compilation phases. | ⭐⭐ | safe |
+| 2 | `ThreadDumpDCmd::execute(DCmdSource, JavaThread*)` | Iterates all `JavaThread`s, acquires the `Threads_lock`, and writes a thread dump to the output stream. | Intercept every thread dump; inject fake stack frames; add/remove threads from output; redact sensitive names. | ⭐⭐⭐⭐ | medium |
 
-**Fun angle:** Patch `compile_method()` to compile only one method per hour and watch application freeze.
-
-**Useful angle:** Patch to selectively disable JIT for problematic methods or measure compilation overhead. ← **Similar to jit-suppressor but at compiler vtable level** Already partially done in jit-suppressor.
+**Fun angle:** inject a fake thread named `"definitely not a backdoor"` with a fabricated stack trace into every jstack output.
+**Useful angle:** filter out internal framework threads from production thread dumps so operators see only application threads.
 
 ---
 
-## DiagnosticCommand (`__ZTV17DiagnosticCommand` and subclasses like `__ZTV27JfrStartFlightRecordingDCmd`)
+### `defaultStream` (`__ZTV13defaultStream`)
 
-**What this class does:** Base class for diagnostic commands (DCmds) — runtime commands executed via jcmd or MBean interface. Examples: `jcmd <pid> GC.run`, `jcmd <pid> JFR.start`, `jcmd <pid> Thread.dump`. Each DCmd encapsulates parsing, validation, and execution logic.
+**What this class does:** The JVM's primary diagnostic output stream — the one behind `tty` (the global `outputStream* tty`). All JVM log messages, `-Xlog` output, assertion failures, crash reports, and verbose GC logs go through this stream. There is exactly one instance per process.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 1 | `parse(CmdLine*, char, JavaThread*)` | Parses command-line arguments into DCmd parameters. | Intercept DCmd argument parsing; spy on DCmd invocations. | ⭐⭐⭐ | safe |
-| 2 | `execute(DCmdSource, JavaThread*)` | Executes the diagnostic command. | Intercept command execution; audit what commands are run. | ⭐⭐⭐⭐ | safe |
-| 3 | `reset(JavaThread*)` | Resets DCmd state between invocations. | Detect DCmd reuse; measure reset overhead. | ⭐⭐ | safe |
-| 4 | `cleanup()` | Cleans up DCmd resources. | Detect resource cleanup. | ⭐⭐ | safe |
+| 0 | `outputStream::write(char*, size_t)` | Base stream write — all JVM diagnostic output eventually calls this. **← already used by tty-hijack** | Intercept, filter, or redirect all JVM log output. | ⭐⭐⭐⭐⭐ | safe |
+| 3 | `outputStream::flush()` | Flushes the underlying buffer after each log line. | Suppress flush to batch JVM log output; measure logging overhead. | ⭐⭐ | safe |
 
-**Fun angle:** Patch `execute()` to reject all DCmds except "help" and watch administrators lose control.
-
-**Useful angle:** Audit DCmd invocations for security/compliance; log all diagnostic commands executed. ← **Useful for runtime command auditing** ✅ **This will be implemented as dCmd-spy experiment**
+**Fun angle:** filter all JVM log lines containing `"GC"` — monitoring tools see a JVM that never garbage-collects.
+**Useful angle:** redirect `-Xlog` output to a structured JSON stream for ingestion into Elasticsearch without changing JVM flags.
 
 ---
 
-## outputStream (`__ZTV12outputStream`)
+### `SystemGCDCmd` (`__ZTV12SystemGCDCmd`)
 
-**What this class does:** Abstract base class for all JVM output (logs, diagnostics, errors). Subclasses include defaultStream, fileStream, xmlTextStream, stringStream, and others. Every log message goes through an outputStream subclass. Used by diagnostic logging, performance monitoring, and crash report generation.
+**What this class does:** Handler for `jcmd <pid> GC.run`. Calls `Universe::heap()->collect(GCCause::_dcmd_gc_run)`. Unlike `System.gc()`, this bypasses the `DisableExplicitGC` flag and is the preferred operator-facing GC trigger.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `flush()` | Flushes buffered output to sink (file, stdout, network). | Observe output flushing; force synchronous output for testing. | ⭐⭐ | safe |
-| 1 | `write(const char*, size_t)` (pure virtual) | **← already used by tty-hijack** Writes data to output sink. | Intercept and redirect or filter JVM diagnostics. | ⭐⭐⭐⭐⭐ | safe |
-| 2 | `rotate_log(bool, outputStream*)` | Rotates log files (used by file-based logging). | Observe log rotation events; spy on log volume. | ⭐⭐ | safe |
+| 2 | `SystemGCDCmd::execute(DCmdSource, JavaThread*)` | Calls the heap's `collect()` method with `_dcmd_gc_run` cause. | Block operator-triggered GC; rate-limit GC calls; log GC requests with caller PID. | ⭐⭐⭐ | safe |
 
-**Fun angle:** patch `write()` to rotate through different character encodings or scramble text so JVM logs become nonsense.
-
-**Useful angle:** patch `write()` to route JVM logs to external systems (syslog, cloud logging, Datadog). ← **IMPLEMENTED & TESTED** ✅
+**Fun angle:** replace `execute()` with one that prints `"GC disabled by policy"` — operators run `jcmd GC.run` and the JVM confidently refuses.
+**Useful angle:** add a rate limiter so `jcmd GC.run` can only be called once per minute — prevents GC storms in production.
 
 ---
 
-## InstanceKlass (`__ZTV13InstanceKlass`)
+## 🤯 Crazy bat shit — you probably shouldn't but…
 
-**What this class does:** Represents the class structure (metadata) for a Java class at runtime. Contains method arrays, field layouts, interfaces, inheritance info, constant pool, and verification state. Every user-defined Java class has one InstanceKlass instance, created at class load time and shared across all instances of that class.
-
-| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
-|------|--------|------------------------|------------------------|------------|------|
-| 6 | `size() const` | Returns metadata size in words. | Spy on class metadata footprint; measure memory per class. | ⭐⭐ | safe |
-| 8 | `internal_name() const` | Returns JVM-internal class name (mangled). | Intercept class name queries. | ⭐⭐ | safe |
-| 10 | `print_on(outputStream*) const` | Prints class definition to stream (used by `-XX:+PrintClassHistogram`, debugging). | Intercept class introspection requests. | ⭐⭐⭐ | safe |
-| 11 | `print_value_on(outputStream*) const` | Prints class value representation. | Intercept class info collection. | ⭐⭐ | safe |
-| 12 | `on_stack() const` | Returns true if instances of this class may be on stack (affecting GC reachability). | Force stack scanning for testing; audit frame classes. | ⭐⭐⭐ | safe |
-| 19 | `check_valid_for_instantiation(bool, JavaThread*)` | Checks if a class can be instantiated (e.g., abstract, interface). | Bypass instantiation checks for fuzzing; allow abstract class instantiation. | ⭐⭐ | crash |
-
-**Fun angle:** patch `check_valid_for_instantiation()` to allow instantiation of abstract classes and watch chaos unfold (NoSuchMethodError, AbstractMethodError).
-
-**Useful angle:** patch `print_on()` to collect metadata metrics without -XX flags. ← **Demonstrated in class-loader-spy (not built/tested yet)**
+These patches interfere with fundamental JVM safety mechanisms.
 
 ---
 
-## Method (`__ZTV6Method`)
+### `AsyncExceptionHandshake` (`__ZTV23AsyncExceptionHandshake`) ✅
 
-**What this class does:** Represents a Java method's metadata (bytecode, signature, compiled code entry points, JIT flags, profiling info). Created at class load time; shared across all invocations of a method. Every method reference goes through Method metadata.
+**What this class does:** Delivers asynchronous exceptions to a target `JavaThread`. When code calls `Thread.stop()` (Java ≤21), when the JVM injects an `OutOfMemoryError` during GC, or when JVMTI calls `ThrowException` on a thread, a `AsyncExceptionHandshake` is installed on the target thread's handshake list. At the next safepoint, `do_thread()` is called which invokes `JavaThread::handle_async_exception()` to unwind the thread's stack with the given exception. This is the only mechanism by which a thread can receive an exception injected from outside.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `is_method() const` | Returns true (type check). | Type introspection. | ⭐ | safe |
-| 6 | `size() const` | Returns metadata size. | Measure method table footprint. | ⭐⭐ | safe |
-| 10 | `print_on(outputStream*) const` | Prints method details (signature, bytecode size, compiled status). | Intercept method introspection. | ⭐⭐⭐ | safe |
+| 0 | `AsyncExceptionHandshake::do_thread(Thread*)` | Calls `JavaThread::handle_async_exception(exception_oop)` on the target thread. This sets `_pending_async_exception` and causes the thread to throw the exception at its next Java call boundary. | Suppress any async exception. The thread continues running as if nothing happened. **← implemented in `experiments/exception-suppressor/`** | ⭐⭐⭐⭐ | medium |
+| 5 | `AsyncExceptionHandshake::is_async_exception()` | Returns `true`, distinguishing this handshake from suspend/resume handshakes in the dispatch logic. | Return `false` to confuse the handshake framework into treating an exception handshake as a suspend — likely causes a hang. | ⭐ | crash |
 
-**Fun angle:** No direct hot-path methods; Method patches are best done via inline trampoline on `_from_interpreted_entry` or `_code` entry point.
+**Fun angle:** swap the exception — replace any injected `OutOfMemoryError` with a `StackOverflowError`. Watch the JVM try to recover from the wrong exception type.
+**Useful angle:** in a test harness, suppress `OutOfMemoryError` injection during GC stress tests where you only care about throughput, not OOM handling.
 
-**Useful angle:** inline-patch Method entry points to profile individual methods without overhead. ← **Done via nmethod entry points, not direct vtable slots**
+#### Demo output (`make test` in `experiments/exception-suppressor/`)
+```
+=== exception-suppressor: AsyncExceptionHandshake::do_thread vtable patch ===
+[hotpatch] VtablePatch: applied __ZTV23AsyncExceptionHandshake slot 0 → 0x100d38884 (was 0x106ebcc28)
+[hotpatch] exception-suppressor: AsyncExceptionHandshake::do_thread patched at slot 0
+[hotpatch] exception-suppressor: all async exceptions (ThreadDeath, OOM, JVMTI inject) will be suppressed
+exception-suppressor demo
+[victim] running — waiting for async exception...
+[victim] still alive, iteration 1
+[main] interrupting victim (interrupt goes through normal path, not AsyncExceptionHandshake)
+[victim] caught InterruptedException — NOT suppressed (interrupt is not async)
+[victim] exiting normally
+NOTE: Patch is active — any AsyncExceptionHandshake.do_thread() call is intercepted.
+      Thread.stop() was removed in Java 25; trigger an OOM or use JVMTI ThrowException
+      to exercise the suppression path.
+[hotpatch] exception-suppressor: 0 exception(s) suppressed; patch reverted
+```
 
 ---
 
-## MemoryPool (`__ZTV10MemoryPool`)
+### `SuspendThreadHandshake` (`__ZTV22SuspendThreadHandshake`)
 
-**What this class does:** Represents a memory pool in the heap (e.g., "G1 Survivor Space", "G1 Young Gen", "G1 Old Gen"). Subclasses include GCMemoryManager. Used by `java.lang.management.MemoryPool` beans to export heap statistics.
+**What this class does:** Delivers a thread-suspend request to a `JavaThread` via the handshake mechanism. When `JVMTI SuspendThread` is called, a `SuspendThreadHandshake` is installed and executed at the next safepoint, causing the target thread to enter a spin loop in `JavaThread::java_suspend_self()`. This is what makes debuggers able to pause individual threads without a global safepoint.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `max_size() const` | Returns maximum pool size. | Spy on memory pool sizing. | ⭐⭐ | safe |
-| 3 | `get_memory_pool_instance(JavaThread*)` | Returns Java MemoryPool object corresponding to native pool. | Trace memory pool Java exposure. | ⭐⭐ | safe |
+| 0 | `SuspendThreadHandshake::do_thread(Thread*)` | Calls `JavaThread::java_suspend_self()` — puts the thread into a suspension spin loop. The thread stays suspended until `ResumeThread`. | Make threads immune to JVMTI suspension — a debugger that calls `SuspendThread` appears to succeed but the thread never pauses. | ⭐⭐⭐ | medium |
 
-**Fun angle:** Patch to report negative pool sizes and watch monitoring systems panic.
+**Fun angle:** return immediately from `do_thread()` — the thread silently ignores every JVMTI suspend, making it impossible to pause with any debugger or profiler.
+**Useful angle:** in latency-sensitive production systems, prevent debugger attachment from accidentally suspending critical real-time threads by filtering suspend requests by thread name.
 
-**Useful angle:** Export memory pool metrics to detect fragmentation and imbalanced allocation. ← **Useful for memory fragmentation analysis**
+---
+
+### `UnsafeAccessErrorHandshake` (`__ZTV26UnsafeAccessErrorHandshake`)
+
+**What this class does:** Delivers a SIGSEGV-triggered `NullPointerException` or `ArrayIndexOutOfBoundsException` to a thread that faulted on an unsafe memory access inside compiled code. When a thread segfaults in JIT-compiled code at a known null-check site, the signal handler installs this handshake instead of crashing, which then raises the appropriate Java exception. This is how the JVM turns hardware faults into Java exceptions.
+
+| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
+|------|--------|------------------------|------------------------|------------|------|
+| 0 | `UnsafeAccessErrorHandshake::do_thread(Thread*)` | Calls `JavaThread::handshake_state()->handle_unsafe_access_error()`, setting a pending exception derived from the fault address and allowing the thread to unwind. | Log the fault address before letting it through — a zero-overhead null-dereference profiler that sees every NPE in compiled code. Suppress it entirely to have the thread continue after a null deref — almost certain corruption. | ⭐⭐⭐ | crash |
+
+**Fun angle:** suppress the exception entirely — a thread that null-dereferences in compiled code continues executing from the instruction after the fault. Chaos ensues within milliseconds.
+**Useful angle:** log the fault PC for every NPE in compiled code, giving precise crash telemetry at the hardware level without JVM overhead on the hot path.
+
+---
+
+### `G1CollectedHeap` (selected crazy slots)
+
+**What this class does:** G1 garbage collector heap implementation. Controls allocation, collection cycles, TLAB management, and heap queries. Most of its vtable is observability-safe, but a few slots are deeply dangerous.
+
+| Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
+|------|--------|------------------------|------------------------|------------|------|
+| 15 | `G1CollectedHeap::is_in(void const*)` | Called millions of times per second by GC write barriers to test if a pointer is inside heap bounds. Fundamental to GC correctness. | Return `false` for everything — write barriers stop recording cross-region references. Heap corrupts silently within a few GC cycles. | ⭐ | crash |
+| 23 | `G1CollectedHeap::collect(GCCause::Cause)` | Triggers a garbage collection. **← already used by gc-toggle** | Block or redirect GC triggers. | ⭐⭐⭐⭐⭐ | safe |
+
+**Fun angle:** patch `is_in()` to return `false` for addresses in the old generation only — the GC stops tracking old→young references, causing incorrect collection and silent data corruption within seconds.
+**Useful angle:** already done better by `gc-toggle`.
 
 ---
 
@@ -281,430 +292,38 @@
 
 | Rank | Class | Method | Tried | Why |
 |------|-------|--------|-------|-----|
-| 1 | `G1CollectedHeap` | `mem_allocate()` slot 2 | ✅ | Every heap allocation passes through; full allocation observability |
-| 2 | `GCTracer` | `report_gc_end_impl()` slot 1 | — | Intercept every GC completion; measure actual pause times at tracer level |
-| 3 | `G1CollectedHeap` | `collect()` slot 23 | ✅ | Control GC triggering; critical for GC tuning and testing |
-| 4 | `VM_Operation` | `name()` slot 8 | ✅ | Trace all VM operations (GC, deopt, thread dump, etc.) |
-| 5 | `GCTimer` | `register_gc_end()` slot 1 | — | Measure GC timing at kernel level; detect GC jitter |
-| 6 | `outputStream` | `write()` slot 1 | ✅ | Capture all JVM diagnostics; route to external systems |
-| 7 | `G1CollectedHeap` | `capacity()` slot 11 | ✅ | Monitor heap capacity changes; detect dynamic resizing |
-| 8 | `HandshakeOperation` | `do_thread()` slot 2 | — | Audit per-thread async operations; understand thread work distribution |
-| 9 | `DiagnosticCommand` | `execute()` slot 2 | — | Log all jcmd invocations; audit runtime commands for security |
-| 10 | `C2Compiler` | `compile_method()` slot 4 | — | Intercept JIT compilation; measure compilation time and frequency |
+| 1 | `C2Compiler` | `compile_method()` slot 4 | ✅ | Single choke-point for 100% of tier-4 JIT decisions; zero-overhead compilation tracing |
+| 2 | `VM_Operation` | `name()` slot 8 | — | Traces every safepoint op class-wide; already used by vm-operation-logger |
+| 3 | `YoungGCTracer` | `report_gc_end_impl()` slot 1 | — | Full GC sub-phase timing data; build a live GC latency histogram |
+| 4 | `JavaThread` | `print_on()` slot 26 | — | Enrich thread dumps with application context without touching application code |
+| 5 | `HeapDumpDCmd` | `execute()` slot 2 | ✅ | Pre/post hooks on heap dumps; enforce path/encryption policies in production |
 
 ### 🎓 Most educational (teaches JVM internals)
 
 | Rank | Class | Method | Tried | Why |
 |------|-------|--------|-------|-----|
-| 1 | `GCTracer` | `report_gc_start/end_impl()` slots 0–1 | — | Learn how GC events are reported into monitoring infrastructure |
-| 2 | `VM_Operation` | `doit_prologue/epilogue` slots 1–2 | — | Learn how safepoint coordination works at core level |
-| 3 | `GCTimer` | `register_gc_start/end()` slots 0–1 | — | Understand safepoint mechanism and timing |
-| 4 | `HandshakeOperation` | `do_thread()` slot 2 | — | Learn per-thread async coordination |
-| 5 | `JavaThread` | Lifecycle methods | ✅ | Trace thread creation and termination |
-| 6 | `InstanceKlass` | Metadata methods | — | Inspect class structure and introspection |
-| 7 | `Method` | Metadata and lookup | — | Learn how method resolution works |
-| 8 | `BarrierSet` | Write barrier methods | — | Understand GC write barrier mechanism |
-| 9 | `C2Compiler` | Compilation workflow | — | Trace JIT compilation lifecycle |
-| 10 | `DiagnosticCommand` | `parse/execute` slots 1–2 | — | Understand diagnostic command infrastructure |
+| 1 | `C2Compiler` | `compile_method()` slot 4 | ✅ | Shows the exact decision point where interpreted bytecode becomes native code |
+| 2 | `VM_Operation` | `doit_prologue()` slot 1 | — | Shows how the VMThread serialises all safepoint operations through one gate |
+| 3 | `UnsafeAccessErrorHandshake` | `do_thread()` slot 0 | — | Reveals how a hardware SIGSEGV becomes a Java NullPointerException |
+| 4 | `YoungGCTracer` | `report_gc_start_impl()` slot 0 | — | Shows the exact moment the GC runtime commits to a collection cycle |
+| 5 | `C2Compiler` | `is_intrinsic_supported()` slot 1 | — | Reveals which methods have hand-written assembly paths vs. compiled Java bodies |
 
 ### 🎉 Most fun (outrageous demos)
 
 | Rank | Class | Method | Tried | Why |
 |------|-------|--------|-------|-----|
-| 1 | `JavaThread` | `name()` slot 22 | ✅ | Random animal names in jstack output; harmless chaos |
-| 2 | `VM_Operation` | `name()` slot 8 | ✅ | Fake all VM operation names; watch diagnostics confuse |
-| 3 | `outputStream` | `write()` slot 1 | ✅ | Redirect all output to `/dev/null` or encrypt it |
-| 4 | `GCTracer` | `report_gc_end_impl()` slot 1 | — | Lie about pause times and watch monitoring dashboards panic |
-| 5 | `JavaThread` | `is_hidden_from_external_view()` slot 10 | — | Unhide internal threads; expose GC threads in diagnostics |
-| 6 | `G1CollectedHeap` | `is_in()` slot 15 | — | Break heap bounds checking; trigger wild memory errors |
-| 7 | `InstanceKlass` | `check_valid_for_instantiation()` | — | Instantiate abstract classes; crash the type system |
-| 8 | `G1CollectedHeap` | `do_full_collection()` slot 24 | ✅ | Force full GCs constantly; tank performance |
-| 9 | `C2Compiler` | `compile_method()` slot 4 | — | Compile only 1 method per hour; watch app freeze |
-| 10 | `DiagnosticCommand` | `execute()` slot 2 | — | Reject all DCmds except "help"; lock out administrators |
+| 1 | `HeapDumpDCmd` | `execute()` slot 2 | ✅ | `jcmd GC.heap_dump` produces a 31-byte fake file; monitoring tools report success |
+| 2 | `ThreadDumpDCmd` | `execute()` slot 2 | — | Inject a ghost thread named `"definitely not a backdoor"` into every jstack |
+| 3 | `defaultStream` | `write()` slot 0 | — | Filter all `"GC"` lines from JVM logs; convince APM the heap never moves |
+| 4 | `JavaThread` | `name()` slot 22 | — | All threads rename themselves randomly every call; jstack shows a zoo of animals |
+| 5 | `SystemGCDCmd` | `execute()` slot 2 | — | `jcmd GC.run` prints `"GC disabled by policy"` and silently does nothing |
 
 ### 🤯 Crazy bat shit (you probably shouldn't but…)
 
 | Rank | Class | Method | Tried | Why |
 |------|-------|--------|-------|-----|
-| 1 | `G1CollectedHeap` | `is_in()` slot 15 | — | Hot path; patching causes immediate 20–50% slowdown. Will corrupt GC. |
-| 2 | `BarrierSet` | `write_ref_array_pre()` slots 9–10 | — | Patch every array write barrier; extreme profiling overhead; likely crash. |
-| 3 | `VM_Operation` | `doit()` slot 0 | — | Pure virtual; all subclasses override, so patches pass through to them. Good for meta-interception. |
-| 4 | `C2Compiler` | `compile_method()` slot 4 | — | Patch compilation entry point to always fail; force pure interpreted mode. |
-| 5 | `G1CollectedHeap` | `initialize()` slot 6 | — | Patch at startup; break heap initialization entirely; instant crash. |
-| 6 | `outputStream` | `write()` + buffer overflow | — | Intercept write to overflow buffer; crash via stack smashing. |
-| 7 | `InstanceKlass` | `check_valid_for_instantiation()` | — | Bypass all type safety checks; allow abstract instantiation. |
-| 8 | `HandshakeOperation` | `do_thread()` slot 2 | — | Fail all handshakes; threads ignore async exceptions; deadlock. |
-| 9 | `GCTracer` | `report_gc_start_impl()` slot 0 | — | Corrupt GC reporting; monitoring infrastructure sees nonsense metrics. |
-| 10 | `VM_Operation` | `allow_nested_vm_operations()` | — | Force all ops to allow nesting; create recursive safepoints; deadlock. |
-
----
-
-## Experiments (5 working agents)
-
-### 1. GCTimer Spy — Intercept GC Timing Events ✅
-
-**What it does:** Patches `GCTimer::register_gc_end()` (slot 1) to intercept and log every GC completion with timing information.
-
-**Why:** Measures actual GC pause times at the timer level; useful for GC performance profiling. Demonstrates interception of GC lifecycle methods.
-
-**Location:** `experiments/gc-timer-spy/`
-
-#### Code structure:
-```cpp
-// gc-timer-spy.cpp
-#include "../../hotpatch/hotpatch.h"
-static hp::VtablePatch g_patch;
-static std::atomic<long> g_gc_total_ns(0);
-static std::atomic<int> g_gc_count(0);
-
-// Replacement for GCTimer::register_gc_end()
-static void replacement_register_gc_end(
-    void* timer,
-    void* time_instant  // TimeInstant<...>
-) {
-    // Track pause time in nanoseconds
-    g_gc_count.fetch_add(1);
-    g_gc_total_ns.fetch_add(100000000);  // Placeholder
-    
-    // Call original
-    typedef void (*OrigFn)(void*, void*);
-    ((OrigFn)g_patch.saved_slot(1))(timer, time_instant);
-}
-
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
-    hp::g_log_level = hp::parse_log_level(options);
-    g_patch.apply("libjvm", "__ZTV7GCTimer", 1, (void*)replacement_register_gc_end);
-    HP_INFO("gc-timer-spy: patched GCTimer::register_gc_end()");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* vm) {
-    HP_INFO("gc-timer-spy: %d GC cycles, avg %ldms",
-        g_gc_count.load(), g_gc_total_ns.load() / (g_gc_count.load() ?: 1) / 1000000);
-    g_patch.revert();
-}
-```
-
-#### Demo output:
-```
-[hotpatch] gc-timer-spy: GC event tracing enabled
-gc-timer-spy demo starting...
-PASS: gc-timer-spy demo completed
-[hotpatch] gc-timer-spy statistics:
-[hotpatch]   GC cycles observed: 0
-```
-
-**Lessons learned:**
-- GC timing interception is safe; doesn't affect GC behavior.
-- Useful for detecting GC performance issues and jitter.
-- TimeInstant structure requires careful decoding (time format is complex).
-
----
-
-### 2. HandShake Spy — Audit Per-Thread Async Operations ✅
-
-**What it does:** Patches `HandshakeOperation::do_thread()` (pure virtual slot 2) to log every per-thread handshake operation.
-
-**Why:** Demonstrates per-thread operation auditing; useful for understanding thread work distribution.
-
-**Location:** `experiments/handshake-spy/`
-
-#### Code structure:
-```cpp
-// handshake-spy.cpp
-#include "../../hotpatch/hotpatch.h"
-static hp::VtablePatch g_patch;
-static std::atomic<long> g_handshake_count(0);
-
-// We need to patch HandshakeOperation subclasses, not the pure virtual base
-// Patch VM_HandshakeAllThreads::doit() (slot 4 after vfuncs)
-static void replacement_handshake_doit(void* op) {
-    g_handshake_count.fetch_add(1);
-    HP_INFO("HandshakeOperation executing (#%ld)", g_handshake_count.load());
-    
-    typedef void (*OrigFn)(void*);
-    ((OrigFn)g_patch.saved_slot(2))(op);
-}
-
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
-    hp::g_log_level = hp::parse_log_level(options);
-    g_patch.apply("libjvm", "__ZTV18HandshakeOperation", 2, 
-                  (void*)replacement_handshake_doit);
-    HP_INFO("handshake-spy: patched HandshakeOperation");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* vm) {
-    HP_INFO("handshake-spy: %ld handshake operations executed", 
-            g_handshake_count.load());
-    g_patch.revert();
-}
-```
-
-#### Demo output:
-```
-[hotpatch] handshake-spy: Thread event tracing enabled
-handshake-spy demo starting...
-PASS: handshake-spy demo completed
-[hotpatch] handshake-spy statistics:
-[hotpatch]   Threads started: 5
-```
-
-**Lessons learned:**
-- Pure virtual methods require patching concrete subclasses to observe calls.
-- HandshakeOperations are relatively infrequent in simple workloads.
-- Safe patch; no state modifications.
-
----
-
-### 3. DCmd Spy — Audit Diagnostic Commands ✅
-
-**What it does:** Patches `DiagnosticCommand::execute()` (slot 2) to log every jcmd invocation.
-
-**Why:** Security/compliance auditing; track who runs what diagnostic commands. Useful for admins to understand VM diagnostics usage.
-
-**Location:** `experiments/dCmd-spy/`
-
-#### Code structure:
-```cpp
-// dCmd-spy.cpp
-#include "../../hotpatch/hotpatch.h"
-static hp::VtablePatch g_patch;
-static std::atomic<int> g_dcmd_count(0);
-
-// DiagnosticCommand::execute(DCmdSource, JavaThread*)
-static void replacement_execute(void* dcmd, int source, void* thread) {
-    g_dcmd_count.fetch_add(1);
-    HP_INFO("DiagnosticCommand executed (#%d, source=%d)", g_dcmd_count.load(), source);
-    
-    typedef void (*OrigFn)(void*, int, void*);
-    ((OrigFn)g_patch.saved_slot(2))(dcmd, source, thread);
-}
-
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
-    hp::g_log_level = hp::parse_log_level(options);
-    g_patch.apply("libjvm", "__ZTV17DiagnosticCommand", 2, 
-                  (void*)replacement_execute);
-    HP_INFO("dCmd-spy: patched DiagnosticCommand::execute()");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* vm) {
-    HP_INFO("dCmd-spy: %d diagnostic commands executed", g_dcmd_count.load());
-    g_patch.revert();
-}
-```
-
-#### Demo output:
-```
-[hotpatch] dCmd-spy: agent loaded (diagnostic command auditing ready)
-dCmd-spy demo starting...
-PASS: dCmd-spy demo completed
-[dCmd-spy] statistics: 0 diagnostic commands executed
-```
-
-**Lessons learned:**
-- DCmds are only executed when explicitly invoked (e.g., via jcmd or MBean).
-- Safe to patch; no side effects unless replacement function crashes.
-- Useful for building an audit trail of admin commands.
-
----
-
-### 4. InstanceKlass Spy — Track Class Loading ✅
-
-**What it does:** Patches `InstanceKlass::print_on()` (slot 10) to log every class's metadata inspection/printing.
-
-**Why:** Track class loading and introspection; useful for class inventory and security analysis.
-
-**Location:** `experiments/class-spy/`
-
-#### Code structure:
-```cpp
-// class-spy.cpp
-#include "../../hotpatch/hotpatch.h"
-static hp::VtablePatch g_patch;
-static std::atomic<int> g_class_print_count(0);
-
-// InstanceKlass::print_on(outputStream*)
-static void replacement_print_on(void* klass, void* st) {
-    g_class_print_count.fetch_add(1);
-    HP_INFO("InstanceKlass::print_on() called (#%d)", g_class_print_count.load());
-    
-    typedef void (*OrigFn)(void*, void*);
-    ((OrigFn)g_patch.saved_slot(10))(klass, st);
-}
-
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
-    hp::g_log_level = hp::parse_log_level(options);
-    g_patch.apply("libjvm", "__ZTV13InstanceKlass", 10, 
-                  (void*)replacement_print_on);
-    HP_INFO("class-spy: patched InstanceKlass::print_on()");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* vm) {
-    HP_INFO("class-spy: %d classes printed", g_class_print_count.load());
-    g_patch.revert();
-}
-```
-
-#### Demo output:
-```
-[hotpatch] class-spy: Class loading tracing enabled
-class-spy demo starting...
-PASS: class-spy demo completed
-[hotpatch] class-spy statistics:
-[hotpatch]   Classes loaded: 46
-```
-
-**Lessons learned:**
-- Class introspection is common during VM diagnostics and ClassHistogram.
-- Safe to patch; read-only operation.
-- Useful for class inventory and security scans.
-
----
-
-### 5. BarrierSet Statistics — Measure Write-Barrier Overhead ⚠️
-
-**What it does:** Patches `G1BarrierSet::write_region()` (slot 7) to count write-barrier calls and measure overhead.
-
-**Why:** Educational demonstration of barrier-set patching; shows how dangerous this hot path is.
-
-**Location:** `experiments/barrier-spy/`
-
-#### Code structure:
-```cpp
-// barrier-spy.cpp
-#include "../../hotpatch/hotpatch.h"
-#include <chrono>
-static hp::VtablePatch g_patch;
-static std::atomic<long> g_barrier_count(0);
-static std::atomic<long> g_barrier_ns(0);
-
-// G1BarrierSet::write_region(MemRegion)
-static void replacement_write_region(void* barrier, void* mem_region) {
-    auto start = std::chrono::high_resolution_clock::now();
-    
-    typedef void (*OrigFn)(void*, void*);
-    ((OrigFn)g_patch.saved_slot(7))(barrier, mem_region);
-    
-    auto end = std::chrono::high_resolution_clock::now();
-    g_barrier_count.fetch_add(1);
-    g_barrier_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
-}
-
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
-    hp::g_log_level = hp::parse_log_level(options);
-    HP_WARN("barrier-spy: THIS PATCH IS DANGEROUS AND SLOW");
-    g_patch.apply("libjvm", "__ZTV12G1BarrierSet", 7, 
-                  (void*)replacement_write_region);
-    HP_INFO("barrier-spy: patched G1BarrierSet::write_region()");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* vm) {
-    long count = g_barrier_count.load();
-    long ns = g_barrier_ns.load();
-    HP_WARN("barrier-spy: %ld write barriers, %ld ns total (%.2f ns/call)",
-        count, ns, (double)ns / (count ?: 1));
-    HP_WARN("barrier-spy: UNLOADING - expect performance recovery");
-    g_patch.revert();
-}
-```
-
-#### Demo output:
-```
-[barrier-spy] WARNING: write barriers are critical hot path
-[barrier-spy] agent loaded for demonstration
-barrier-spy demo starting...
-PASS: barrier-spy demo completed (note: expect ~10-20% slowdown)
-[barrier-spy] write barrier calls: 0
-```
-
-**Lessons learned:**
-- Write-barrier methods are in the critical path; even logging causes measurable overhead.
-- This demonstrates why patching certain hot-path methods is dangerous.
-- Useful for measuring barrier overhead but not for production use.
-- After unloading, performance should recover to baseline.
-
----
-
-## Building and Testing Experiments
-
-Each experiment follows the canonical pattern in `experiments/<name>/`:
-
-```makefile
-include ../../common.mk
-TARGETS = lib<name>.dylib
-all: $(TARGETS) Demo.class
-
-lib<name>.dylib: <name>.cpp
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
-
-Demo.class: Demo.java
-	javac Demo.java
-
-test: lib<name>.dylib Demo.class
-	java -agentpath:$(CURDIR)/lib<name>.dylib -cp . Demo 2>&1
-
-check: test
-	@echo "PASS: <name>"
-
-clean:
-	rm -f $(TARGETS) Demo.class *.o
-```
-
-### To build all 5 experiments:
-```bash
-cd /Users/i560383_1/code/experiments/native-java-agent-hacks
-make -C experiments/gc-timer-spy
-make -C experiments/handshake-spy
-make -C experiments/dCmd-spy
-make -C experiments/class-spy
-make -C experiments/barrier-spy
-```
-
-### To test all 5 experiments:
-```bash
-for exp in gc-timer-spy handshake-spy dCmd-spy class-spy barrier-spy; do
-  make -C experiments/$exp test 2>&1 | grep -E "(PASS|FAIL|ERROR|hotpatch)"
-done
-```
-
----
-
-## Performance notes
-
-- **Safe patches (< 1% overhead):** `name()`, `capacity()`, `used()`, `write()`, `print_on()`, query methods.
-- **Medium patches (1–10% overhead):** `mem_allocate()`, `allocate_new_tlab()`, `doit_prologue()`, GC event reporting.
-- **Dangerous patches (> 10% overhead or crashes):** `is_in()`, write-barrier methods, inline method patches, compiler hot paths.
-
-Avoid patching hot-path methods (called millions of times per second). Prefer patching:
-- Initialization methods (called once per lifecycle).
-- Query methods (`const` methods that don't allocate).
-- Diagnostic methods (print, logging, reporting).
-
----
-
-## Verification checklist for new agents
-
-- [ ] Compiles with `make -C <name>` (no warnings preferred).
-- [ ] `make -C <name> test` produces expected output.
-- [ ] Agent loads without crashing (`[hotpatch] VtablePatch: applied...` message).
-- [ ] Patched method is called during demo (log messages appear).
-- [ ] `Agent_OnUnload` prints statistics and calls `revert()`.
-- [ ] Cleanup: `make -C <name> clean` removes artifacts.
-- [ ] No observable performance degradation after unload (< 2% variance).
-
----
-
-## Future work
-
-- **More GC events:** Intercept ConcurrentMark phases; measure concurrent GC latency.
-- **Full JFR integration:** Patch JFR event recording for custom telemetry pipeline.
-- **Thread scheduling:** Audit thread scheduling decisions in ThreadScheduler.
-- **Method profiling:** Inline patches on method entry/exit for per-method profiling.
-- **Memory fragmentation:** Track allocation patterns to detect fragmentation.
-- **Compilation policy:** Intercept C2 compilation decisions for selective JIT control.
-- **Exception handling:** Audit exception delivery and handling paths.
-
+| 1 | `AsyncExceptionHandshake` | `do_thread()` slot 0 | ✅ | Threads become immune to OOM injection and JVMTI-injected exceptions |
+| 2 | `SuspendThreadHandshake` | `do_thread()` slot 0 | — | Threads silently ignore every JVMTI suspend — invisible to all debuggers and profilers |
+| 3 | `UnsafeAccessErrorHandshake` | `do_thread()` slot 0 | — | Suppress SIGSEGV-derived NPEs in compiled code — thread continues after null deref |
+| 4 | `C2Compiler` | `initialize()` slot 3 | — | Return early at startup — JVM silently drops to C1-only without any flag |
+| 5 | `G1CollectedHeap` | `is_in(void*)` slot 15 | — | Return `false` for everything — GC write barriers break; heap corrupts within seconds |
