@@ -198,3 +198,64 @@ def test_jit_suppressor_api():
     assert "suppressed: true" in out, f"Expected 'suppressed: true':\n{out}"
     assert "re-allowed: true" in out, f"Expected 're-allowed: true':\n{out}"
     assert "JitSuppressorDemo done" in out, f"Expected demo to complete:\n{out}"
+
+
+# ── heap-watermark-hooks ──────────────────────────────────────────────────────
+
+EXP_DIR = f"{REPO}/experiments/heap-watermark-hooks"
+AGENT   = f"{EXP_DIR}/libheap_watermark_hooks.dylib"
+API_JAR = f"{EXP_DIR}/heap-watermark-hooks-api.jar"
+CLASSES = f"{EXP_DIR}/target/classes"
+
+
+def test_heap_watermark_hooks_build():
+    """Agent dylib and API jar must build cleanly."""
+    out, code = run(["make", "-C", EXP_DIR, "all"])
+    assert code == 0, f"Build failed:\n{out}"
+    assert os.path.exists(AGENT),   f"dylib not found: {AGENT}"
+    assert os.path.exists(API_JAR), f"api jar not found: {API_JAR}"
+
+
+def _run_demo():
+    return run([
+        "java",
+        f"-agentpath:{AGENT}",
+        "-XX:+UseG1GC", "-Xmx128m",
+        "-cp", f"{CLASSES}:{API_JAR}",
+        "me.bechberger.agent.Demo",
+    ], timeout=120)
+
+
+def test_heap_watermark_hooks_passes():
+    """Full demo must exit 0 and print DEMO-PASS."""
+    out, code = _run_demo()
+    assert code == 0,          f"Demo exited {code}:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+
+
+def test_heap_watermark_hooks_fires_40():
+    """Runnable hook at 40% threshold must fire."""
+    out, _ = _run_demo()
+    assert "HOOK-40-FIRED" in out, f"40% hook did not fire:\n{out}"
+
+
+def test_heap_watermark_hooks_listener_gets_stats():
+    """Listener hook at 55% must receive usedBytes and capacityBytes."""
+    out, _ = _run_demo()
+    assert "HOOK-55-FIRED" in out, f"55% listener did not fire:\n{out}"
+    # Output format: HOOK-55-FIRED used=NMB cap=NMB pct=N.N%
+    assert "used=" in out and "cap=" in out and "pct=" in out, \
+        f"55% listener did not include heap stats:\n{out}"
+
+
+def test_heap_watermark_hooks_fullgc_path():
+    """Hook with doFullGcFirst() at 70% must fire after full GC confirmation."""
+    out, _ = _run_demo()
+    assert "HOOK-70-FIRED" in out, f"70%+fullGcFirst hook did not fire:\n{out}"
+
+
+def test_heap_watermark_hooks_cancel():
+    """Cancelled hook must never be invoked."""
+    out, _ = _run_demo()
+    assert "HOOK-DEREGISTER-OK" in out, \
+        f"Cancelled hook was invoked or deregister check missing:\n{out}"

@@ -1,16 +1,18 @@
 /*
  * heap-watermark-hooks — vtable hack + JNI callback bridge
  *
- * Fires user-registered Java Runnables when heap usage exceeds per-hook
+ * Fires user-registered Java callbacks when heap usage exceeds per-hook
  * watermarks after a GC.  Each hook independently configures:
  *   • threshold   — the heap-usage fraction that triggers it
  *   • fullGcFirst — whether to run a full GC and re-check before calling back
+ *   • cooldown    — minimum seconds between consecutive firings
  *
  * Hook: VM_GC_Operation::doit_epilogue() — same as heap-watermark-cmd.
  *
  * Java API (me.bechberger.agent.HeapWatermark):
- *   HeapWatermark.register(0.8, false, () -> cache.clear());
- *   HeapWatermark.register(0.9, true,  () -> emergencyDump());
+ *   HeapWatermark.onHeapAbove(0.8).run(() -> cache.clear());
+ *   HeapWatermark.onHeapAbove(0.9).doFullGcFirst().cooldown(30)
+ *       .call((pct, used, cap) -> log("heap " + pct + "% used"));
  *
  * The agent auto-appends heap-watermark-hooks-api.jar to the boot class path
  * so HeapWatermark is always accessible regardless of application class loader.
@@ -81,7 +83,7 @@ static std::atomic<bool>     g_jni_ready{false};
 static jclass                g_hw_class       = nullptr;  // global ref
 static jmethodID             g_check_mid      = nullptr;  // checkWatermarks(D)[I
 static jmethodID             g_wants_gc_mid   = nullptr;  // wantsFullGc(I)Z
-static jmethodID             g_fire_mid       = nullptr;  // fire(I)V
+static jmethodID             g_fire_mid       = nullptr;  // fire(IDJJ)V
 
 // ── heap reading ─────────────────────────────────────────────────────────────
 static size_t call_heap_slot(void* heap, int slot) {
@@ -113,7 +115,7 @@ static bool init_jni(JNIEnv* env) {
     g_hw_class     = (jclass)env->NewGlobalRef(cls);
     g_check_mid    = env->GetStaticMethodID(g_hw_class, "checkWatermarks", "(D)[I");
     g_wants_gc_mid = env->GetStaticMethodID(g_hw_class, "wantsFullGc",     "(I)Z");
-    g_fire_mid     = env->GetStaticMethodID(g_hw_class, "fire",            "(I)V");
+    g_fire_mid     = env->GetStaticMethodID(g_hw_class, "fire",            "(IDJJ)V");
     if (!g_check_mid || !g_wants_gc_mid || !g_fire_mid) {
         HP_ERR("heap-watermark-hooks: could not resolve HeapWatermark methods");
         return false;
@@ -159,24 +161,29 @@ static void replacement_doit_epilogue(void* self) {
     for (jint i = 0; i < len; i++) {
         jint idx = ids[i];
 
-        // Check if this hook wants a full GC first (and this wasn't already one)
+        // Snapshot of heap at the point we evaluate this hook
+        double fire_pct  = pct;
+        size_t fire_used = used;
+        size_t fire_cap  = cap;
+
+        // Check if this hook wants a full GC first (and this wasn't already one).
+        // Skip if heap is dangerously full (>95%) — triggering another GC there
+        // risks a crash inside a running evacuation cycle.
         bool wants_full = env->CallStaticBooleanMethod(g_hw_class, g_wants_gc_mid, idx);
-        if (wants_full && !op->full && g_system_gc) {
-            HP_INFO("heap-watermark-hooks: hook %d wants full GC first (%.1f%% used)", (int)idx, pct);
+        if (wants_full && !op->full && g_system_gc && fire_pct < 95.0) {
+            HP_INFO("heap-watermark-hooks: hook %d wants full GC first (%.1f%% used)", (int)idx, fire_pct);
             g_in_full_gc.store(true, std::memory_order_seq_cst);
             g_system_gc();
             g_in_full_gc.store(false, std::memory_order_seq_cst);
 
-            // Re-read after full GC
             double pct2; size_t u2, c2;
             if (!read_heap_usage(&pct2, &u2, &c2)) continue;
             HP_INFO("heap-watermark-hooks: hook %d: after full GC %.1f%% used", (int)idx, pct2);
 
-            // Re-check threshold — re-call checkWatermarks to test this hook specifically
+            // Re-check: does this hook's threshold still hold?
             jintArray retriggered = (jintArray)env->CallStaticObjectMethod(
                 g_hw_class, g_check_mid, (jdouble)pct2);
             if (!retriggered || env->ExceptionCheck()) { env->ExceptionClear(); continue; }
-            // Simple: if hook idx still appears, fire it
             jint rlen = env->GetArrayLength(retriggered);
             jint* rids = env->GetIntArrayElements(retriggered, nullptr);
             bool still = false;
@@ -186,12 +193,17 @@ static void replacement_doit_epilogue(void* self) {
                 HP_INFO("heap-watermark-hooks: hook %d: below threshold after full GC — skipping", (int)idx);
                 continue;
             }
-            pct = pct2;  // use post-GC value for logging
+            fire_pct  = pct2;
+            fire_used = u2;
+            fire_cap  = c2;
         }
 
-        HP_INFO("heap-watermark-hooks: firing hook %d at %.1f%% used", (int)idx, pct);
+        HP_INFO("heap-watermark-hooks: firing hook %d at %.1f%% used (%zu/%zu MB)",
+                (int)idx, fire_pct, fire_used >> 20, fire_cap >> 20);
         g_fire_count.fetch_add(1, std::memory_order_relaxed);
-        env->CallStaticVoidMethod(g_hw_class, g_fire_mid, idx);
+        env->CallStaticVoidMethod(g_hw_class, g_fire_mid,
+                                  idx, (jdouble)fire_pct,
+                                  (jlong)fire_used, (jlong)fire_cap);
         if (env->ExceptionCheck()) {
             HP_ERR("heap-watermark-hooks: hook %d threw an exception", (int)idx);
             env->ExceptionDescribe();

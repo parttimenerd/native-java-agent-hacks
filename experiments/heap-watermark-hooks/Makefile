@@ -23,7 +23,7 @@ libheap_watermark_hooks.dylib: heap_watermark_hooks.cpp
 test: $(TARGETS) $(API_JAR) $(DEMO_CLASS)
 	@echo "=== heap-watermark-hooks: Java Runnable callbacks on GC watermarks ==="
 	java -agentpath:$(CURDIR)/libheap_watermark_hooks.dylib=verbose \
-	     -XX:+UseG1GC -Xmx64m \
+	     -XX:+UseG1GC -Xmx128m \
 	     -cp target/classes:$(API_JAR) \
 	     me.bechberger.agent.Demo 2>&1
 
