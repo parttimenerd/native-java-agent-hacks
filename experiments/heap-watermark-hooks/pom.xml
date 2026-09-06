@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>me.bechberger</groupId>
+  <artifactId>heap-watermark-hooks-api</artifactId>
+  <version>1.0-SNAPSHOT</version>
+  <packaging>jar</packaging>
+
+  <description>
+    Java API for the heap-watermark-hooks native JVMTI agent.
+    Register Runnable callbacks that fire when heap usage crosses a watermark.
+  </description>
+
+  <properties>
+    <maven.compiler.source>11</maven.compiler.source>
+    <maven.compiler.target>11</maven.compiler.target>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+
+  <!-- Only the HeapWatermark and Demo classes; no runtime dependencies -->
+
+  <build>
+    <sourceDirectory>src/main/java</sourceDirectory>
+    <plugins>
+      <!-- Install into local repo so the demo can depend on it -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.3.0</version>
+        <configuration>
+          <archive>
+            <manifestEntries>
+              <!-- The native agent uses JVMTI AddToBootstrapClassLoaderSearch to
+                   add this jar; no Premain-Class needed for agentpath usage -->
+              <Automatic-Module-Name>me.bechberger.agent</Automatic-Module-Name>
+            </manifestEntries>
+          </archive>
+          <!-- Exclude Demo from the API jar -->
+          <excludes>
+            <exclude>**/Demo.class</exclude>
+          </excludes>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>
