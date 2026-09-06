@@ -104,6 +104,7 @@ Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux amd64 (nee
 | [clock-skew/](clock-skew/) | Make the JVM clock run faster, slower, or backwards | 16-byte trampoline on `os::javaTimeMillis`/`Nanos` in libjvm `__TEXT` | 🍎 | Watch a 10s timer fire in 1 real second | Deterministic time in integration tests without mocking | Wrong symbol offset → crash |
 | [safepoint-logger/](safepoint-logger/) | Log every VM operation with name, duration, and thread | 16-byte trampoline on `VMThread::evaluate_operation()` | 🍎 | Live ticker of every GC pause and deoptimization | Zero-overhead safepoint log without `-Xlog` | Bounce stub must survive VMThread lifecycle |
 | [jit-suppressor/](jit-suppressor/) | Prevent named classes or methods from being JIT-compiled | `Method::set_not_compilable()` via JVMTI `GetClassMethods` | 🍎 | Freeze one class in interpreted mode while everything else JITs | Runtime equivalent of `-XX:CompileCommand=exclude`, no restart | Affects all compilation levels |
+| [heap-watermark-hooks/](heap-watermark-hooks/) | Register Java callbacks that fire when heap usage crosses a watermark after GC | Vtable patch on `VM_GC_Operation::doit_epilogue` (28 slots across G1/Serial/Parallel/ZGC/Shenandoah); JNI bridge to user-supplied `Runnable`/`Listener` | 🍎 | Watch the JVM call your Java code the moment GC leaves the heap above 80 % | Drop caches, trigger heap dumps, or log heap pressure events without polling or bytecode changes | `fullGcFirst` at ≥ 92 % heap is skipped to avoid OOM |
 
 ---
 
@@ -141,6 +142,7 @@ cd math-random-override && make test
 cd tty-hijack         && make test
 cd npe-stub           && make test
 cd gc-disabler        && make test
+cd heap-watermark-hooks && make test
 ```
 
 ---
