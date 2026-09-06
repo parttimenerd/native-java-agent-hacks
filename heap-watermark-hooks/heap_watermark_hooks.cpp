@@ -62,42 +62,42 @@ struct VMGCOpView {
 enum OrigGroup { GC_OP = 0, Z_OP = 1, SHENA_BASE = 2, SHENA_REF = 3, N_GROUPS = 4 };
 
 // ── vtable patch targets ──────────────────────────────────────────────────────
-struct VtableTarget { const char* sym; int slot; OrigGroup group; bool g1; };
+struct VtableTarget { const char* sym; int slot; OrigGroup group; };
 static constexpr VtableTarget TARGETS[] = {
     // ── G1 ────────────────────────────────────────────────────────────────────
-    { "__ZTV15VM_GC_Operation",               2,  GC_OP, false },  // shared base
-    { "__ZTV25VM_G1CollectForAllocation",      2,  GC_OP, true  },
-    { "__ZTV16VM_G1CollectFull",               2,  GC_OP, true  },
-    { "__ZTV24VM_G1TryInitiateConcMark",       2,  GC_OP, true  },
-    { "__ZTV20VM_GC_HeapInspection",           2,  GC_OP, false },
-    { "__ZTV20VM_GC_Sync_Operation",           2,  GC_OP, false },
-    { "__ZTV20VM_G1PauseConcurrent",          15,  GC_OP, true  },
+    { "__ZTV15VM_GC_Operation",               2,  GC_OP },
+    { "__ZTV25VM_G1CollectForAllocation",      2,  GC_OP },
+    { "__ZTV16VM_G1CollectFull",               2,  GC_OP },
+    { "__ZTV24VM_G1TryInitiateConcMark",       2,  GC_OP },
+    { "__ZTV20VM_GC_HeapInspection",           2,  GC_OP },
+    { "__ZTV20VM_GC_Sync_Operation",           2,  GC_OP },
+    { "__ZTV20VM_G1PauseConcurrent",          15,  GC_OP },
     // ── Serial ────────────────────────────────────────────────────────────────
-    { "__ZTV29VM_SerialCollectForAllocation",  2,  GC_OP, false },
-    { "__ZTV18VM_SerialGCCollect",             2,  GC_OP, false },
+    { "__ZTV29VM_SerialCollectForAllocation",  2,  GC_OP },
+    { "__ZTV18VM_SerialGCCollect",             2,  GC_OP },
     // ── Parallel ─────────────────────────────────────────────────────────────
-    { "__ZTV31VM_ParallelCollectForAllocation",2,  GC_OP, false },
-    { "__ZTV20VM_ParallelGCCollect",           2,  GC_OP, false },
-    { "__ZTV23VM_CollectForAllocation",        2,  GC_OP, false },
-    { "__ZTV31VM_CollectForMetadataAllocation",2,  GC_OP, false },
+    { "__ZTV31VM_ParallelCollectForAllocation",2,  GC_OP },
+    { "__ZTV20VM_ParallelGCCollect",           2,  GC_OP },
+    { "__ZTV23VM_CollectForAllocation",        2,  GC_OP },
+    { "__ZTV31VM_CollectForMetadataAllocation",2,  GC_OP },
     // ── ZGC ──────────────────────────────────────────────────────────────────
-    { "__ZTV24VM_ZMarkStartYoungAndOld",       2,  Z_OP,  false },
-    { "__ZTV18VM_ZMarkStartYoung",             2,  Z_OP,  false },
-    { "__ZTV16VM_ZMarkEndYoung",               2,  Z_OP,  false },
-    { "__ZTV22VM_ZRelocateStartYoung",         2,  Z_OP,  false },
-    { "__ZTV14VM_ZMarkEndOld",                 2,  Z_OP,  false },
-    { "__ZTV20VM_ZRelocateStartOld",           2,  Z_OP,  false },
+    { "__ZTV24VM_ZMarkStartYoungAndOld",       2,  Z_OP },
+    { "__ZTV18VM_ZMarkStartYoung",             2,  Z_OP },
+    { "__ZTV16VM_ZMarkEndYoung",               2,  Z_OP },
+    { "__ZTV22VM_ZRelocateStartYoung",         2,  Z_OP },
+    { "__ZTV14VM_ZMarkEndOld",                 2,  Z_OP },
+    { "__ZTV20VM_ZRelocateStartOld",           2,  Z_OP },
     // ── Shenandoah (base) ─────────────────────────────────────────────────────
-    { "__ZTV22VM_ShenandoahOperation",         2,  SHENA_BASE, false },
-    { "__ZTV21VM_ShenandoahInitMark",          2,  SHENA_BASE, false },
-    { "__ZTV31VM_ShenandoahFinalMarkStartEvac",2,  SHENA_BASE, false },
-    { "__ZTV27VM_ShenandoahInitUpdateRefs",    2,  SHENA_BASE, false },
-    { "__ZTV28VM_ShenandoahFinalUpdateRefs",   2,  SHENA_BASE, false },
-    { "__ZTV23VM_ShenandoahFinalRoots",        2,  SHENA_BASE, false },
+    { "__ZTV22VM_ShenandoahOperation",         2,  SHENA_BASE },
+    { "__ZTV21VM_ShenandoahInitMark",          2,  SHENA_BASE },
+    { "__ZTV31VM_ShenandoahFinalMarkStartEvac",2,  SHENA_BASE },
+    { "__ZTV27VM_ShenandoahInitUpdateRefs",    2,  SHENA_BASE },
+    { "__ZTV28VM_ShenandoahFinalUpdateRefs",   2,  SHENA_BASE },
+    { "__ZTV23VM_ShenandoahFinalRoots",        2,  SHENA_BASE },
     // ── Shenandoah (reference) ───────────────────────────────────────────────
-    { "__ZTV31VM_ShenandoahReferenceOperation",2,  SHENA_REF, false },
-    { "__ZTV26VM_ShenandoahDegeneratedGC",     2,  SHENA_REF, false },
-    { "__ZTV19VM_ShenandoahFullGC",            2,  SHENA_REF, false },
+    { "__ZTV31VM_ShenandoahReferenceOperation",2,  SHENA_REF },
+    { "__ZTV26VM_ShenandoahDegeneratedGC",     2,  SHENA_REF },
+    { "__ZTV19VM_ShenandoahFullGC",            2,  SHENA_REF },
 };
 static constexpr int N_TARGETS = (int)(sizeof(TARGETS)/sizeof(TARGETS[0]));
 
@@ -107,10 +107,11 @@ static hp::VtablePatch       g_patches[N_TARGETS];
 static void (*g_orig[N_GROUPS])(void*) = {};
 static void**                g_heap_ptr  = nullptr;
 static JavaVM*               g_jvm       = nullptr;
-// True only when G1-specific vtables resolved — fullGcFirst is only safe under G1.
-// Serial and Parallel compact synchronously; calling JVM_GC inside doit_epilogue
-// while the allocating thread is still running crashes their compactor.
-static bool                  g_g1_active = false;
+// Vtable pointer of G1CollectedHeap; set at load time.
+// fullGcFirst is only safe under G1 — Serial/Parallel compact synchronously
+// and their compactor crashes if JVM_GC is called from inside doit_epilogue
+// while the allocating thread is still running.
+static void**                g_g1_heap_vtable = nullptr;
 
 using system_gc_fn_t = void (*)();
 static system_gc_fn_t g_system_gc = nullptr;
@@ -274,7 +275,17 @@ static void do_hook_logic(void* self) {
         bool wants_full = env->CallStaticBooleanMethod(g_hw_class, g_wants_mid, hook_id);
         if (env->ExceptionCheck()) { env->ExceptionClear(); wants_full = false; }
 
-        if (wants_full && !op->full && g_system_gc && g_g1_active && fire_pct < 92.0) {
+        if (wants_full && !op->full && g_system_gc && fire_pct < 92.0) {
+            // Safety check: fullGcFirst is only safe under G1. Serial/Parallel compact
+            // synchronously; calling JVM_GC from inside doit_epilogue while the allocating
+            // thread is still running crashes their compactor. Detect active GC via heap vptr.
+            void* heap = g_heap_ptr ? *g_heap_ptr : nullptr;
+            void** heap_vptr = heap ? *(void***)heap : nullptr;
+            bool is_g1 = g_g1_heap_vtable && heap_vptr == g_g1_heap_vtable;
+            if (!is_g1) {
+                HP_DBG("heap-watermark-hooks: hook %d: fullGcFirst skipped — not G1", (int)hook_id);
+                goto fire_hook;
+            }
             HP_INFO("heap-watermark-hooks: hook %d: full GC before fire (%.1f%% used)",
                     (int)hook_id, fire_pct);
 
@@ -311,6 +322,7 @@ static void do_hook_logic(void* self) {
                 fire_cap  = c2;
             }
         }
+    fire_hook:
         HP_INFO("heap-watermark-hooks: firing hook %d at %.1f%% used (%zu/%zu MB)",
                 (int)hook_id, fire_pct, fire_used >> 20, fire_cap >> 20);
         g_fire_count.fetch_add(1, std::memory_order_relaxed);
@@ -372,8 +384,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
                                REPLACEMENTS[grp])) {
             if (!g_orig[grp])
                 g_orig[grp] = (void (*)(void*))g_patches[i].orig_fn;
-            if (TARGETS[i].g1)
-                g_g1_active = true;
             applied++;
         }
     }
@@ -381,8 +391,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         HP_ERR("heap-watermark-hooks: no vtable patches succeeded — aborting");
         return 1;
     }
+
+    // Resolve G1CollectedHeap vtable for runtime GC detection (fullGcFirst safety check)
+    void* g1_vtv = hp::find_symbol("libjvm", "__ZTV15G1CollectedHeap");
+    if (g1_vtv)
+        g_g1_heap_vtable = (void**)((uintptr_t)g1_vtv + 16);  // skip offset-to-top + RTTI
+
     HP_INFO("heap-watermark-hooks: patched %d/%d vtables; fullGcFirst %s",
-            applied, N_TARGETS, g_g1_active ? "enabled (G1)" : "disabled (non-G1 GC)");
+            applied, N_TARGETS, g_g1_heap_vtable ? "enabled (G1 detected)" : "disabled (G1 vtable not found)");
     return 0;
 }
 
