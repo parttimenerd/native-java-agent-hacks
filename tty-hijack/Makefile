@@ -1,10 +1,12 @@
 include ../common.mk
 LDFLAGS += -lz
 
-TARGET    = libtty_hijack.dylib
-TARGET_WS = libtty_hijack_ws.dylib
+TARGET     = libtty_hijack.dylib
+TARGET_WS  = libtty_hijack_ws.dylib
+TARGET_JFR = libtty_hijack_jfr.dylib
+EVENTS_JAR = tty-hijack-jfr-events.jar
 
-all: $(TARGET) $(TARGET_WS) Test.class
+all: $(TARGET) $(TARGET_WS) $(TARGET_JFR) $(EVENTS_JAR) Test.class
 
 $(TARGET): tty_hijack.cpp ../hotpatch/hotpatch.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ tty_hijack.cpp
@@ -12,6 +14,17 @@ $(TARGET): tty_hijack.cpp ../hotpatch/hotpatch.h
 
 $(TARGET_WS): tty_hijack_ws.cpp ../hotpatch/hotpatch.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -framework CoreFoundation -o $@ tty_hijack_ws.cpp
+	@echo "Built: $@"
+
+$(TARGET_JFR): tty_hijack_jfr.cpp ../hotpatch/hotpatch.h
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ tty_hijack_jfr.cpp
+	@echo "Built: $@"
+
+TtyLogEvent.class: TtyLogEvent.java
+	javac TtyLogEvent.java
+
+$(EVENTS_JAR): TtyLogEvent.class
+	jar cf $@ TtyLogEvent.class
 	@echo "Built: $@"
 
 Test.class: Test.java
@@ -50,8 +63,20 @@ demo-ws: $(TARGET_WS) TtyDemo.class
 TtyDemo.class: TtyDemo.java
 	javac TtyDemo.java
 
+test-jfr: $(TARGET_JFR) $(EVENTS_JAR) Test.class
+	@rm -f tty_jfr_test.jfr
+	java -agentpath:$(CURDIR)/$(TARGET_JFR)=quiet \
+	     -XX:StartFlightRecording=filename=$(CURDIR)/tty_jfr_test.jfr,dumponexit=true \
+	     -XX:+PrintCompilation \
+	     -Xlog:disable \
+	     -cp . Test 2>&1
+	@echo "--- JFR events (me.bechberger.TtyLog) ---"
+	jfr print --events me.bechberger.TtyLog tty_jfr_test.jfr | head -30
+
 check: test
 	@echo "PASS: tty-hijack"
 
 clean:
-	rm -f $(TARGET) $(TARGET_WS) Test.class TtyDemo.class tty_hijack_*.log.gz tty_hijack_ws_*.log.gz
+	rm -f $(TARGET) $(TARGET_WS) $(TARGET_JFR) $(EVENTS_JAR) \
+	      TtyLogEvent.class Test.class TtyDemo.class \
+	      tty_hijack_*.log.gz tty_hijack_ws_*.log.gz tty_jfr_test.jfr

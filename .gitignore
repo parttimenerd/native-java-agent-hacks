@@ -3,6 +3,8 @@
 *.class
 *.log
 *.log.gz
+*.jfr
+*.jar
 target/
 node_modules/
 harness-*/
