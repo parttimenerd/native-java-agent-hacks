@@ -26,18 +26,18 @@
 | `JavaThread` | 🎓 Educational | ⭐⭐⭐⭐ | — | `name()` ← thread-namer; `is_hidden()` ← thread-hider |
 | `defaultStream` | 🎉 Fun | ⭐⭐⭐ | — | `write()` ← tty-hijack |
 | `YoungGCTracer` | 🎓 Educational | ⭐⭐⭐ | — | GC event reporting; intercept JFR/JMX GC metrics |
-| `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | — | Intercepts `jcmd Thread.print` / thread dumps |
+| `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Intercepts `jcmd Thread.print` ← thread-dump-annotator |
 | `VM_ThreadDump` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Intercepts all `ThreadMXBean.dumpAllThreads()` and `jcmd Thread.print` at VM-op level |
 | `G1EdenPool` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Fakes Eden space memory stats reported via JMX |
 | `JfrEventThrottler` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Controls JFR adaptive sampling window parameters per event type |
-| `SuspendThreadHandshake` | 🤯 Crazy | ⭐⭐⭐ | — | Intercepts per-thread suspend operations |
+| `SuspendThreadHandshake` | 🤯 Crazy | ⭐⭐⭐ | ✅ | `do_thread()` ← suspend-immunity |
 | `AbstractCompiler` | 🎓 Educational | ⭐⭐⭐ | — | Shared base for C2/JVMCI; `is_intrinsic_supported()` |
 | `HandshakeOperation` | 🤯 Crazy | ⭐⭐⭐⭐ | — | Base of all per-thread async ops |
 | `InstanceKlass` | 🎓 Educational | ⭐⭐⭐ | — | Class verification, initialization, field layout |
 | `outputStream` | 🎉 Fun | ⭐⭐⭐ | — | Base of all JVM output; patch to redirect/suppress logs |
 | `G1FullGCTracer` | 🤯 Crazy | ⭐⭐ | — | Full GC event data; feed garbage metrics to JFR |
 | `ThreadDumpToFileDCmd` | 🎉 Fun | ⭐⭐⭐ | — | `jcmd Thread.dump_to_file` — redirect output |
-| `SystemGCDCmd` | 🤯 Crazy | ⭐⭐⭐ | — | Intercepts `System.gc()` diagnostic command |
+| `SystemGCDCmd` | 🤯 Crazy | ⭐⭐⭐ | ✅ | `execute()` ← system-gc-guard (blocks `jcmd GC.run`) |
 | `CompileQueueDCmd` | 🎓 Educational | ⭐⭐ | — | Dump the JIT compile queue on demand |
 | `UnsafeAccessErrorHandshake` | 🤯 Crazy | ⭐⭐⭐ | — | Suppress SIGSEGV delivery to threads |
 | `VM_HeapDumper` | 🎉 Fun | ⭐⭐⭐ | — | VM-op that actually writes HPROF; `doit()` intercepts content |
@@ -57,7 +57,7 @@ These patches expose internal JVM decision points and make invisible machinery o
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
 | 0 | `C2Compiler::name()` | Returns the string `"C2"` used in logs, JFR events, and `jcmd` output. | Make the JIT appear to be named something else; useful for testing tooling. | ⭐ | safe |
-| 1 | `C2Compiler::is_intrinsic_supported(methodHandle)` | Returns `true` if C2 has a hand-written assembly intrinsic for the method (e.g., `Math.sqrt`, `String.equals`, `System.arraycopy`). Called at compilation time to decide whether to inline the intrinsic or compile the Java body. | Force specific intrinsics on or off; measure the performance gap between intrinsic and interpreted path. | ⭐⭐⭐ | medium |
+| 1 | `C2Compiler::is_intrinsic_supported(methodHandle)` | Returns `true` if C2 has a hand-written assembly intrinsic for the method (e.g., `Math.sqrt`, `String.equals`, `System.arraycopy`). Called at compilation time to decide whether to inline the intrinsic or compile the Java body. | Force specific intrinsics on or off; measure the performance gap between intrinsic and interpreted path. **← implemented in `experiments/intrinsic-killer/`** (veto-all demo: `Math.sqrt` 0.6 → 134 ns/op) | ⭐⭐⭐ | medium |
 | 3 | `C2Compiler::initialize()` | Called once at JVM startup to set up C2 compiler infrastructure: phase tables, register allocator, intrinsic lists. If this returns early, C2 never becomes available and the JVM falls back to C1. | Selectively disable C2 initialization to force the JVM into C1-only mode without `-XX:TieredStopAtLevel=3`. | ⭐⭐⭐ | medium |
 | 4 | `C2Compiler::compile_method(ciEnv*, ciMethod*, int, bool, DirectiveSet*)` | **The single compile choke-point.** Called by every `CompilerThread` for every tier-4 compilation request. `ciEnv` is the compilation context; `ciMethod` is the target; `entry_bci` is the OSR entry point (-1 for normal compilation); `install_code` controls whether compiled code is installed into the code cache. | Log every compilation decision. Block specific methods from being compiled. Inject faults. Measure compilation latency. **← implemented in `experiments/jit-logger/`** | ⭐⭐⭐⭐⭐ | medium |
 | 7 | `C2Compiler::print_timers()` | Prints accumulated C2 phase timings (parsing, optimisation, code generation) to the output stream. Called at JVM exit with `-Xbatch` or diagnostic flags. | Capture per-phase compilation timing without recompiling the JVM. | ⭐⭐ | safe |
@@ -232,13 +232,13 @@ Demo done.
 
 ---
 
-### `ThreadDumpDCmd` (`__ZTV14ThreadDumpDCmd`)
+### `ThreadDumpDCmd` (`__ZTV14ThreadDumpDCmd`) ✅
 
-**What this class does:** Handler for `jcmd <pid> Thread.print`. Enumerates all Java threads, calls `print_on()` for each, and writes the result to an `outputStream`. This is what `jstack` and most APM agents use internally to get thread state.
+**What this class does:** Handler for `jcmd <pid> Thread.print`. **Correction to earlier revision of this note:** in JDK 25 it does NOT call `JavaThread::print_on` per thread — it builds a stack-local `VM_PrintThreads` op (carrying the reply `outputStream` at op+0x20) and runs it via `VMThread::execute`; the per-thread text is formatted by static helpers (`Threads::print_on` / `ThreadsSMRSupport`) inside the safepoint. `JavaThread::print_on` (slot 26) is a dead path in a normal JVM lifetime — verified experimentally (patched slot never fired across startup + 2 dumps + shutdown). The reachable virtual choke point is this dcmd's `execute()`.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `ThreadDumpDCmd::execute(DCmdSource, JavaThread*)` | Iterates all `JavaThread`s, acquires the `Threads_lock`, and writes a thread dump to the output stream. | Intercept every thread dump; inject fake stack frames; add/remove threads from output; redact sensitive names. | ⭐⭐⭐⭐ | medium |
+| 2 | `ThreadDumpDCmd::execute(DCmdSource, JavaThread*)` | Builds `VM_PrintThreads` + `VM_FindDeadlocks` ops over the reply stream and executes both. | Intercept every thread dump request (all sources: AttachAPI/MBean/internal); audit + annotate requests; inject fake stack frames; add/remove threads from output; redact sensitive names. **← implemented in `experiments/thread-dump-annotator/`** (request-source + ctx audit annotations, bytecode of the dump unchanged) | ⭐⭐⭐⭐ | medium |
 
 **Fun angle:** inject a fake thread named `"definitely not a backdoor"` with a fabricated stack trace into every jstack output.
 **Useful angle:** filter out internal framework threads from production thread dumps so operators see only application threads.
@@ -259,13 +259,13 @@ Demo done.
 
 ---
 
-### `SystemGCDCmd` (`__ZTV12SystemGCDCmd`)
+### `SystemGCDCmd` (`__ZTV12SystemGCDCmd`) ✅
 
 **What this class does:** Handler for `jcmd <pid> GC.run`. Calls `Universe::heap()->collect(GCCause::_dcmd_gc_run)`. Unlike `System.gc()`, this bypasses the `DisableExplicitGC` flag and is the preferred operator-facing GC trigger.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `SystemGCDCmd::execute(DCmdSource, JavaThread*)` | Calls the heap's `collect()` method with `_dcmd_gc_run` cause. | Block operator-triggered GC; rate-limit GC calls; log GC requests with caller PID. | ⭐⭐⭐ | safe |
+| 2 | `SystemGCDCmd::execute(DCmdSource, JavaThread*)` | Calls the heap's `collect()` method with `_dcmd_gc_run` cause. | Block operator-triggered GC; rate-limit GC calls; log GC requests with caller PID. **← implemented in `experiments/system-gc-guard/`** (log + drop; jcmd replies "Command executed successfully" while zero collections run) | ⭐⭐⭐ | safe |
 
 **Fun angle:** replace `execute()` with one that prints `"GC disabled by policy"` — operators run `jcmd GC.run` and the JVM confidently refuses.
 **Useful angle:** add a rate limiter so `jcmd GC.run` can only be called once per minute — prevents GC storms in production.
@@ -338,13 +338,13 @@ NOTE: Patch is active — any AsyncExceptionHandshake.do_thread() call is interc
 
 ---
 
-### `SuspendThreadHandshake` (`__ZTV22SuspendThreadHandshake`)
+### `SuspendThreadHandshake` (`__ZTV22SuspendThreadHandshake`) ✅
 
 **What this class does:** Delivers a thread-suspend request to a `JavaThread` via the handshake mechanism. When `JVMTI SuspendThread` is called, a `SuspendThreadHandshake` is installed and executed at the next safepoint, causing the target thread to enter a spin loop in `JavaThread::java_suspend_self()`. This is what makes debuggers able to pause individual threads without a global safepoint.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `SuspendThreadHandshake::do_thread(Thread*)` | Calls `JavaThread::java_suspend_self()` — puts the thread into a suspension spin loop. The thread stays suspended until `ResumeThread`. | Make threads immune to JVMTI suspension — a debugger that calls `SuspendThread` appears to succeed but the thread never pauses. | ⭐⭐⭐ | medium |
+| 0 | `SuspendThreadHandshake::do_thread(Thread*)` | Calls `JavaThread::java_suspend_self()` — puts the thread into a suspension spin loop. The thread stays suspended until `ResumeThread`. | Make threads immune to JVMTI suspension — a debugger that calls `SuspendThread` appears to succeed but the thread never pauses. **← implemented in `experiments/suspend-immunity/`** (per-thread selective drop via `eetop`; requires `can_suspend` capability) | ⭐⭐⭐ | medium |
 
 **Fun angle:** return immediately from `do_thread()` — the thread silently ignores every JVMTI suspend, making it impossible to pause with any debugger or profiler.
 **Useful angle:** in latency-sensitive production systems, prevent debugger attachment from accidentally suspending critical real-time threads by filtering suspend requests by thread name.
