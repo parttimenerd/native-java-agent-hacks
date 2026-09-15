@@ -139,6 +139,11 @@ inline const VtableSlot C2COMPILER_IS_INTRINSIC_SUPPORTED = {
 // Delivers JVMTI SuspendThread to one thread.  Runs ON the target thread at
 // its next safepoint poll; the stock implementation spins until ResumeThread.
 // ← used by experiments/suspend-immunity
+// Verified slot 0 on SapMachine 21/24/25 aarch64 macOS.
+// PORT NOTE (source-verified on jdk-28+13): the class was renamed to
+// SuspendThreadHandshakeClosure (__ZTV29SuspendThreadHandshakeClosure) and
+// do_thread() delegates to SuspendResumeManager::suspend_with_handshake() —
+// this descriptor's symbol will NOT resolve on JDK >= 26 builds.
 inline const VtableSlot SUSPENDTHREAD_DO_THREAD = {
     "libjvm",
     "__ZTV22SuspendThreadHandshake",

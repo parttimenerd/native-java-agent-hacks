@@ -344,7 +344,7 @@ NOTE: Patch is active — any AsyncExceptionHandshake.do_thread() call is interc
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 0 | `SuspendThreadHandshake::do_thread(Thread*)` | Calls `JavaThread::java_suspend_self()` — puts the thread into a suspension spin loop. The thread stays suspended until `ResumeThread`. | Make threads immune to JVMTI suspension — a debugger that calls `SuspendThread` appears to succeed but the thread never pauses. **← implemented in `experiments/suspend-immunity/`** (per-thread selective drop via `eetop`; requires `can_suspend` capability) | ⭐⭐⭐ | medium |
+| 0 | `SuspendThreadHandshake::do_thread(Thread*)` | Calls `JavaThread::java_suspend_self()` — puts the thread into a suspension spin loop. The thread stays suspended until `ResumeThread`. | Make threads immune to JVMTI suspension — a debugger that calls `SuspendThread` appears to succeed but the thread never pauses. **← implemented in `experiments/suspend-immunity/`** (per-thread selective drop via `eetop`; requires `can_suspend` capability; verified SapMachine 21/24/25. Port note: JDK ≥ 26 renames the class to `SuspendThreadHandshakeClosure` delegating to `SuspendResumeManager`) | ⭐⭐⭐ | medium |
 
 **Fun angle:** return immediately from `do_thread()` — the thread silently ignores every JVMTI suspend, making it impossible to pause with any debugger or profiler.
 **Useful angle:** in latency-sensitive production systems, prevent debugger attachment from accidentally suspending critical real-time threads by filtering suspend requests by thread name.

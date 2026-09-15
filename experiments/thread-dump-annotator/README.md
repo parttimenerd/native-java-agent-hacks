@@ -43,6 +43,10 @@ make -C experiments/thread-dump-annotator check   # PASS: thread-dump-annotator
 ## Verified on
 
 - 🍎 SapMachine 25, aarch64 macOS Sequoia
+- 🍎 SapMachine 24, aarch64 macOS Sequoia
+- 🍎 SapMachine 21, aarch64 macOS Sequoia
+- Source-verified against jdk-28+13: `ThreadDumpDCmd::execute` still builds
+  `VM_PrintThreads` + `VM_FindDeadlocks` over the reply stream.
 
 ## Limitations
 
