@@ -40,6 +40,11 @@ make -C experiments/system-gc-guard check   # PASS: system-gc-guard
 ## Verified on
 
 - 🍎 SapMachine 25, aarch64 macOS Sequoia
+- 🍎 SapMachine 24, aarch64 macOS Sequoia
+- 🍎 SapMachine 21, aarch64 macOS Sequoia
+- Source-verified against jdk-28+13: `SystemGCDCmd::execute` is still the
+  one-liner `Universe::heap()->collect(GCCause::_dcmd_gc_run)`, and
+  `System.gc()` still bypasses the dcmd (`JVM_GC` → `collect(_java_lang_system_gc)`).
 
 ## Limitations
 

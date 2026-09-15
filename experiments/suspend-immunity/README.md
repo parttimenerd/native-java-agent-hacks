@@ -37,6 +37,8 @@ make -C experiments/suspend-immunity check   # PASS: suspend-immunity
 ## Verified on
 
 - 🍎 SapMachine 25, aarch64 macOS Sequoia
+- 🍎 SapMachine 24, aarch64 macOS Sequoia (same slot layout — auto-verify passes)
+- 🍎 SapMachine 21, aarch64 macOS Sequoia (same slot layout — auto-verify passes)
 
 ## Limitations
 
@@ -44,3 +46,9 @@ make -C experiments/suspend-immunity check   # PASS: suspend-immunity
   about debugger suspension" declaration.
 - Immunity is selective per thread — VM-internal handshakes
   (`AsyncExceptionHandshake`, GC barriers) are untouched.
+- **JDK ≥ 26 port needed (source-verified against jdk-28+13):** the class was
+  renamed to `SuspendThreadHandshakeClosure`
+  (`__ZTV29SuspendThreadHandshakeClosure`) and `do_thread()` now delegates to
+  `SuspendResumeManager::suspend_with_handshake()`. The current descriptor's
+  symbol will not resolve on those builds — add a version-aware descriptor
+  to port.

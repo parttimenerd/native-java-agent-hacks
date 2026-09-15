@@ -37,7 +37,11 @@ make -C experiments/intrinsic-killer check      # PASS: intrinsic-killer
 
 ## Verified on
 
-- 🍎 SapMachine 25, aarch64 macOS Sequoia
+- 🍎 SapMachine 25, aarch64 macOS Sequoia (~134 ns/op vetoed at peak)
+- 🍎 SapMachine 24, aarch64 macOS Sequoia (~134 ns/op vetoed)
+- 🍎 SapMachine 21, aarch64 macOS Sequoia (~130 ns/op vetoed)
+- Source-verified against jdk-28+13: `C2Compiler::is_intrinsic_supported(const methodHandle&)`
+  is still the virtual choke point — expected to port with slot auto-recovery.
 
 ## Limitations
 
