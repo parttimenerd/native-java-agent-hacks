@@ -1,4 +1,5 @@
-AGENTS = gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch clock-skew safepoint-logger jit-suppressor heap-watermark-hooks
+AGENTS = gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch clock-skew safepoint-logger jit-suppressor heap-watermark-hooks \
+	experiments/suspend-immunity experiments/intrinsic-killer experiments/thread-dump-annotator experiments/system-gc-guard
 
 .PHONY: all build test check clean $(AGENTS)
 

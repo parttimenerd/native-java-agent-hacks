@@ -104,11 +104,67 @@ inline const VtableSlot VM_OPERATION_DOIT_EPILOGUE = {
     "VM_Operation::doit_epilogue()"
 };
 
+// ── ThreadDumpDCmd ────────────────────────────────────────────────────────────
+
+// Entry point for `jcmd <pid> Thread.print` (all sources: AttachAPI, MBean,
+// internal).  NOTE: JavaThread::print_on(outputStream*) is slot 26 but is
+// DEAD code in JDK 25 thread-dump paths — Thread.print formats per-thread
+// text via static helpers (Threads::print_on / ThreadsSMRSupport) inside
+// VM_PrintThreads, which has no per-thread virtual hook.  Patching this dcmd
+// is the reachable choke point.
+// ← used by experiments/thread-dump-annotator
+inline const VtableSlot THREADDUMP_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV14ThreadDumpDCmd",
+    2,
+    "__ZN14ThreadDumpDCmd7executeE10DCmdSourceP10JavaThread",
+    "ThreadDumpDCmd::execute(DCmdSource, JavaThread*)"
+};
+
+// ── C2Compiler ────────────────────────────────────────────────────────────────
+
+// Single choke-point at which C2 asks "do I have a hand-written assembly
+// intrinsic for this method?".  Returning false disables ALL C2 intrinsics.
+// ← used by experiments/intrinsic-killer
+inline const VtableSlot C2COMPILER_IS_INTRINSIC_SUPPORTED = {
+    "libjvm",
+    "__ZTV10C2Compiler",
+    1,
+    "__ZN10C2Compiler22is_intrinsic_supportedERK12methodHandle",
+    "C2Compiler::is_intrinsic_supported(methodHandle)"
+};
+
+// ── SuspendThreadHandshake ────────────────────────────────────────────────────
+
+// Delivers JVMTI SuspendThread to one thread.  Runs ON the target thread at
+// its next safepoint poll; the stock implementation spins until ResumeThread.
+// ← used by experiments/suspend-immunity
+inline const VtableSlot SUSPENDTHREAD_DO_THREAD = {
+    "libjvm",
+    "__ZTV22SuspendThreadHandshake",
+    0,
+    "__ZN22SuspendThreadHandshake9do_threadEP6Thread",
+    "SuspendThreadHandshake::do_thread(Thread*)"
+};
+
+// ── SystemGCDCmd ──────────────────────────────────────────────────────────────
+
+// Handler for `jcmd <pid> GC.run` — the operator-facing explicit-GC trigger.
+// ← used by experiments/system-gc-guard
+inline const VtableSlot SYSTEMGC_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV12SystemGCDCmd",
+    2,
+    "__ZN12SystemGCDCmd7executeE10DCmdSourceP10JavaThread",
+    "SystemGCDCmd::execute(DCmdSource, JavaThread*)"
+};
+
 // ── All slots (for bulk verification) ─────────────────────────────────────────
 
 inline const VtableSlot ALL_SLOTS[] = {
     JAVATHREAD_IS_HIDDEN,
     JAVATHREAD_NAME,
+    THREADDUMP_DCMD_EXECUTE,
     G1HEAP_COLLECT,
     G1HEAP_DO_FULL,
     VMOP_G1_COLLECT_FOR_ALLOC_DOIT,
@@ -116,9 +172,12 @@ inline const VtableSlot ALL_SLOTS[] = {
     DEFAULT_STREAM_WRITE,
     VM_OPERATION_DOIT_PROLOGUE,
     VM_OPERATION_DOIT_EPILOGUE,
+    C2COMPILER_IS_INTRINSIC_SUPPORTED,
+    SUSPENDTHREAD_DO_THREAD,
+    SYSTEMGC_DCMD_EXECUTE,
 };
 
-inline constexpr int N_ALL_SLOTS = 9;
+inline constexpr int N_ALL_SLOTS = 13;
 
 } // namespace slots
 } // namespace hp
