@@ -129,9 +129,36 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     if (!g_patch.apply(hp::slots::SUSPENDTHREAD_DO_THREAD, (void*)replacement_do_thread)) {
-        HP_ERR("suspend-immunity: vtable patch failed");
-        return 1;
+        // JDK >= 26 renamed the class (see PORT NOTE in hotpatch/slot_descriptors.h).
+        // Defined locally — not in ALL_SLOTS — because it only resolves on JDK >= 26
+        // and would break hotpatch's SapMachine-25 verification pass.
+        static const hp::VtableSlot SUSPENDTHREAD_CLOSURE_DO_THREAD = {
+            "libjvm",
+            "__ZTV29SuspendThreadHandshakeClosure",
+            0,
+            "__ZN29SuspendThreadHandshakeClosure9do_threadEP6Thread",
+            "SuspendThreadHandshakeClosure::do_thread(Thread*)"
+        };
+        HP_INFO("suspend-immunity: SuspendThreadHandshake symbol missing — "
+                "trying JDK>=26 SuspendThreadHandshakeClosure");
+        if (!g_patch.apply(SUSPENDTHREAD_CLOSURE_DO_THREAD, (void*)replacement_do_thread)) {
+            // JDK 28 defines do_thread inline in the class body, so the method
+            // symbol itself may not be emitted even though the vtable exists.
+            // Last resort: patch expected slot 0 of the >=26 vtable without a
+            // method-symbol cross-check.  Slot 0 is do_thread() by definition of
+            // the HandshakeClosure layout and matches SapMachine 21/24/25.
+            if (hp::find_symbol("libjvm", "__ZTV29SuspendThreadHandshakeClosure")) {
+                HP_INFO("suspend-immunity: >=26 vtable found but method symbol inlined away — "
+                        "patching slot 0 blindly");
+                if (g_patch.apply("libjvm", "__ZTV29SuspendThreadHandshakeClosure",
+                                  0, (void*)replacement_do_thread))
+                    goto patched;
+            }
+            HP_ERR("suspend-immunity: vtable patch failed (both <=25 and >=26 symbols)");
+            return 1;
+        }
     }
+patched:
     g_orig = (do_thread_fn_t)g_patch.orig_fn;
     HP_INFO("suspend-immunity: SuspendThreadHandshake::do_thread patched — selective immunity active");
     return 0;
