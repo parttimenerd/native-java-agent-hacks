@@ -38,6 +38,10 @@ AGENTS = [
     "clock-skew",
     "safepoint-logger",
     "jit-suppressor",
+    "experiments/suspend-immunity",
+    "experiments/intrinsic-killer",
+    "experiments/thread-dump-annotator",
+    "experiments/system-gc-guard",
 ]
 
 
@@ -50,21 +54,81 @@ def test_agent_builds(agent_name):
 # ── Slot descriptor verification ──────────────────────────────────────────────
 
 def test_slot_descriptors_verified():
-    """All 9 canonical VtableSlot descriptors must pass against live libjvm."""
+    """All canonical VtableSlot descriptors must pass against live libjvm."""
+    import re
     dylib = f"{REPO}/hotpatch/libhotpatch_test.dylib"
     out, code = run([
         "java", f"-agentpath:{dylib}", "-version",
     ])
-    assert "All 9 slot descriptors OK" in out, \
-        f"Expected 'All 9 slot descriptors OK' in output:\n{out}"
+    assert re.search(r"All \d+ slot descriptors OK", out), \
+        f"Expected 'All N slot descriptors OK' in output:\n{out}"
     assert "FAIL" not in out, f"Slot descriptor failures:\n{out}"
     # Each slot should be reported as OK
     for desc in ["JavaThread::is_hidden", "JavaThread::name",
+                 "ThreadDumpDCmd::execute",
                  "G1CollectedHeap::collect", "G1CollectedHeap::do_full",
                  "VM_G1CollectForAllocation::doit", "VM_G1CollectFull::doit",
                  "defaultStream::write",
-                 "VM_Operation::doit_prologue", "VM_Operation::doit_epilogue"]:
+                 "VM_Operation::doit_prologue", "VM_Operation::doit_epilogue",
+                 "C2Compiler::is_intrinsic_supported",
+                 "SuspendThreadHandshake::do_thread",
+                 "SystemGCDCmd::execute"]:
         assert desc in out, f"Expected '{desc}' in slot descriptor output:\n{out}"
+
+
+# ── experiments/suspend-immunity ───────────────────────────────────────────────
+
+def test_suspend_immunity():
+    out, code = run(["make", "-C", f"{REPO}/experiments/suspend-immunity", "test"],
+                    timeout=120)
+    assert code == 0, f"suspend-immunity demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "dropped SuspendThreadHandshake" in out, \
+        f"Expected handshake-drop evidence:\n{out}"
+
+
+# ── experiments/intrinsic-killer ───────────────────────────────────────────────
+
+def test_intrinsic_killer():
+    out, code = run(["make", "-C", f"{REPO}/experiments/intrinsic-killer", "test"],
+                    timeout=180)
+    assert code == 0, f"intrinsic-killer demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    # no-hardware-intrinsic indicator: patched sqrt must be far above 1 ns/op
+    import re
+    m = re.search(r"peak sqrt: ([\d,\.]+) ns/op", out)
+    assert m, f"Expected sqrt timing line:\n{out}"
+    nsperop = float(m.group(1).replace(",", "."))
+    assert nsperop > 5.0, f"Expected sqrt > 5 ns/op with intrinsics vetoed, got {nsperop}:\n{out}"
+    assert "bit-identical" in out, f"Expected bit-identical sqrt check:\n{out}"
+
+
+# ── experiments/thread-dump-annotator ──────────────────────────────────────────
+
+def test_thread_dump_annotator():
+    out, code = run(["make", "-C", f"{REPO}/experiments/thread-dump-annotator", "test"],
+                    timeout=120)
+    assert code == 0, f"thread-dump-annotator demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "thread dump requested seq=1 source=AttachAPI" in out, \
+        f"Expected AttachAPI audit line:\n{out}"
+    assert "ctx=checkout-service" in out, \
+        f"Expected ctx option in audit line:\n{out}"
+    assert "stock thread entries present: true" in out, \
+        f"Expected stock dump intact:\n{out}"
+
+
+# ── experiments/system-gc-guard ────────────────────────────────────────────────
+
+def test_system_gc_guard():
+    out, code = run(["make", "-C", f"{REPO}/experiments/system-gc-guard", "test"],
+                    timeout=120)
+    assert code == 0, f"system-gc-guard demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "blocked explicit GC seq=1 source=AttachAPI" in out, \
+        f"Expected blocked-GC audit line:\n{out}"
+    assert "zero collections ran" in out, \
+        f"Expected no-GC observation:\n{out}"
 
 
 # ── thread-hider ──────────────────────────────────────────────────────────────
