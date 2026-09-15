@@ -424,3 +424,234 @@ NOTE: Patch is active — any AsyncExceptionHandshake.do_thread() call is interc
 | 3 | `UnsafeAccessErrorHandshake` | `do_thread()` slot 0 | — | Suppress SIGSEGV-derived NPEs in compiled code — thread continues after null deref |
 | 4 | `C2Compiler` | `initialize()` slot 3 | — | Return early at startup — JVM silently drops to C1-only without any flag |
 | 5 | `G1CollectedHeap` | `is_in(void*)` slot 15 | — | Return `false` for everything — GC write barriers break; heap corrupts within seconds |
+
+---
+
+## New contender ideas (2026-09)
+
+These are deliberately filtered through the repo rules in `AGENTS.md`: no
+bytecode rewriting, no debugger APIs, no hard-coded struct offsets, and no
+deliberate heap corruption. The goal here is **fun demos with legitimate
+observability / control angles**.
+
+### 1. `ThreadDumpToFileDCmd::execute` — thread-dump path rewriter
+
+**Technique:** `hp::VtablePatch` on the diagnostic-command vtable slot for
+`jcmd Thread.dump_to_file`.
+
+**Fun angle:** every operator request for
+`jcmd <pid> Thread.dump_to_file /tmp/threads.txt` silently lands in
+`/tmp/definitely-not-suspicious-threads.txt` with a banner prepended.
+
+**Useful angle:** enforce a path policy for support bundles:
+- redirect all dumps into a safe directory
+- reject world-readable output locations
+- auto-prefix filenames with timestamp / pid / service name
+
+**Why it fits this repo:** exactly like `system-gc-guard` and
+`thread-dump-annotator`, but for the file-producing thread-dump path. No
+bytecode changes, no JVMTI debugger APIs, no Java allocation in the hot path.
+
+**Good demo assertion:** requested filename does not appear, policy filename
+does appear, `jcmd` still reports success.
+
+---
+
+### 2. `HeapDumpDCmd::execute` — heap-dump policy guard
+
+**Technique:** same choke point as `heap-dump-hijack`, but instead of always
+faking output, call the original only when the request satisfies a policy.
+
+**Fun angle:** only allow heap dumps whose filename contains a secret word like
+`please`; everything else returns a cheerful fake success.
+
+**Useful angle:** production safety rail:
+- block dumps larger than a configured threshold estimate
+- require dumps to target an encrypted or approved directory
+- rate-limit repeated `GC.heap_dump` calls
+
+**Why it matters:** this turns a prank into a real control-plane guardrail.
+Heap dumps are operationally expensive and often contain secrets.
+
+**Good demo assertion:** first dump blocked, second allowed, only the approved
+path produces a real `.hprof`.
+
+---
+
+### 3. `SystemGCDCmd::execute` — token-bucket explicit-GC limiter
+
+**Technique:** extend the existing `system-gc-guard` replacement with atomic
+time-window state and selective forward-to-original behavior.
+
+**Fun angle:** the first `jcmd GC.run` works, the next ten say success but do
+nothing — operators think the JVM is obeying while it politely ignores them.
+
+**Useful angle:** protect latency-sensitive services from support-script GC
+storms without needing JVM startup flags.
+
+**Implementation shape:**
+- pre-allocated atomic counter / next-allowed timestamp
+- no JNI allocation in the replacement
+- log accepted vs rejected requests to stderr
+
+**Good demo assertion:** collection count increases once, then remains flat for
+subsequent requests inside the cooldown window.
+
+---
+
+### 4. `VM_ThreadDump::doit_prologue()` — thread-dump rate limiter at VM-op level
+
+**Technique:** `hp::VtablePatch` on the actual VM operation behind stop-the-world
+thread dumps.
+
+**Fun angle:** `jcmd Thread.print` sometimes returns instantly with a fake
+"already collecting diagnostics" style message because the VM-op gate refuses
+to proceed.
+
+**Useful angle:** this is broader than the dcmd-level hook because it can guard
+multiple callers that converge on the same VM operation, not just one command
+surface. It is a better "protect the JVM from dump spam" choke point.
+
+**Why interesting:** pairs nicely with `thread-dump-annotator`:
+- dcmd hook = who requested the dump
+- VM-op hook = whether the expensive safepoint operation is allowed
+
+**Caution:** document exact coverage carefully because not every stack dump path
+necessarily uses the same VM-op on every JDK.
+
+---
+
+### 5. `defaultStream::write` — structured JVM log bridge
+
+**Technique:** per-instance or shared-vtable patch of the global `tty`
+`defaultStream`, building on `tty-hijack`.
+
+**Fun angle:** every HotSpot log line gets rewritten with an emoji prefix based
+on content (`🧹` for GC, `🧵` for threads, `⚙️` for JIT).
+
+**Useful angle:** emit newline-delimited JSON to a file or socket-friendly
+buffer so JVM-native logs become machine-parseable without changing `-Xlog`
+flags or application code.
+
+**Why useful:** many real-world support environments cannot restart the JVM with
+new logging config. A load-time agent that upgrades the log sink is genuinely
+handy.
+
+**Good demo assertion:** original stderr line still visible in transformed form;
+JSON sink contains the same event count.
+
+---
+
+### 6. `JavaThread::name()` / `is_hidden_from_external_view()` — dynamic thread personas
+
+**Technique:** `hp::InstanceVtablePatch` on selected `JavaThread` objects,
+building on `thread-namer` and `thread-hider`.
+
+**Fun angle:** one thread becomes a rotating cast of fake identities only in
+external views (`jstack`, serviceability tools), while the Java-level
+`Thread.getName()` stays stable or follows separately.
+
+**Useful angle:** hide or relabel noisy framework threads during diagnostics so
+operators see a cleaner, task-oriented thread list:
+- `reactor-http-epoll-*` -> `ingress-io`
+- internal pool names -> business labels
+
+**Why this is a nice repo fit:** it shows the distinction between Java-visible
+state and VM serviceability views very clearly.
+
+**Good demo assertion:** `Thread.getName()` prints one value while an external
+thread listing shows another, for only the chosen thread.
+
+---
+
+### 7. `C2Compiler::compile_method()` — compile firewall / allowlist
+
+**Technique:** `hp::VtablePatch` at the same C2 choke point as `jit-logger`, but
+with a small allow/deny decision based on method/class names already resolved by
+the VM.
+
+**Fun angle:** only methods whose names contain `Fast` are allowed to reach C2;
+everything else stays at lower tiers.
+
+**Useful angle:** targeted mitigation for JIT regressions without global
+`-XX:CompileCommand` flags or a JVM restart:
+- denylist one hot broken method
+- allowlist only a benchmark package
+- record what would have compiled before dropping it
+
+**Why this is different from `jit-suppressor`:** `jit-suppressor` acts via
+`Method*` mutability / compile suppression state. This idea is a pure vtable
+decision point at the compiler entry itself.
+
+**Good demo assertion:** one method reaches C2, one method remains slower / not
+compiled at tier 4, and the agent logs both decisions.
+
+---
+
+### 8. `C2Compiler::print_timers()` — on-exit compilation phase report siphon
+
+**Technique:** vtable patch on a low-frequency diagnostic method that already
+formats internal C2 timing state.
+
+**Fun angle:** the JVM exits and suddenly prints a dramatic custom epilogue:
+`"C2 spent 73% of its life arguing with Escape Analysis"`.
+
+**Useful angle:** capture optimizer phase timing in a machine-readable format at
+shutdown without rebuilding HotSpot or scraping human text.
+
+**Why safe:** cold path, naturally diagnostic, easy to revert.
+
+---
+
+### 9. `Method*` surgery on static Java methods — policy wrappers without bytecode changes
+
+**Technique:** patch `_from_interpreted_entry` / `_i2i_entry` for static methods,
+which `AGENTS.md` explicitly permits.
+
+**Candidate demos:**
+- `java/lang/System.gc` -> no-op or audit wrapper
+- `java/lang/Runtime.halt` -> log-and-deny in demo mode
+- app-specific static feature-flag getters -> forced values without rewriting
+
+**Fun angle:** `System.gc()` becomes a harmless metrics event while every call
+site in the app still believes it invoked the real method.
+
+**Useful angle:** this is the cleanest sanctioned route for static Java chokepoints
+that have no vtable surface.
+
+**Why it matters:** it expands the repo beyond C++ virtual dispatch while still
+respecting the no-bytecode rule.
+
+---
+
+### 10. `CompileQueue` per-instance vtable patch — queued-compilation auditor
+
+**Technique:** `hp::InstanceVtablePatch` on the C1/C2 `CompileQueue` singletons,
+similar in spirit to `jit-suppressor`.
+
+**Fun angle:** print a fake airline-style departure board for methods waiting to
+be compiled: `java/lang/String::equals ... now boarding`.
+
+**Useful angle:** observe queue growth and compile backlog in real time without
+turning on heavyweight compilation logging. This is operationally useful during
+startup or under compiler-thread starvation.
+
+**Good demo assertion:** queue-add events are counted and attributed by tier.
+
+---
+
+## Best next experiments to build
+
+If the goal is maximum value per unit effort, the most attractive next agents
+from the list above are:
+
+1. **thread-dump-to-file guard** — same family as already-proven dcmd hooks,
+   easy to test end-to-end with file assertions.
+2. **heap-dump policy guard** — a practical hardening variant of an existing
+   prank demo.
+3. **explicit-GC rate limiter** — tiny delta from `system-gc-guard`, but much
+   more realistic operational value.
+4. **Method* wrapper for `System.gc()`** — opens the sanctioned static-method
+   technique track for the repo.
+5. **compile firewall** — compelling complement to `jit-logger` and
+   `intrinsic-killer`.
