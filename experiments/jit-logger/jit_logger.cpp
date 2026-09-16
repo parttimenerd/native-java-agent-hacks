@@ -16,6 +16,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <atomic>
@@ -83,7 +84,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
         g_print_short_name = nullptr;
     }
 
-    if (!g_patch.apply("libjvm", "__ZTV10C2Compiler", 4,
+    if (!g_patch.apply(hp::slots::C2COMPILER_COMPILE_METHOD,
                        (void*)replacement_compile_method)) {
         HP_ERR("jit-logger: vtable patch failed");
         return 1;

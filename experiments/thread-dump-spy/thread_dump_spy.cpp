@@ -18,6 +18,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <atomic>
@@ -38,7 +39,7 @@ static void replacement_doit(void* self) {
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply("libjvm", "__ZTV13VM_ThreadDump", 0,
+    if (!g_patch.apply(hp::slots::VM_THREADDUMP_DOIT,
                        (void*)replacement_doit)) {
         HP_ERR("thread-dump-spy: vtable patch failed");
         return 1;

@@ -19,6 +19,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <atomic>
@@ -67,7 +68,7 @@ static MemoryUsage replacement_get_memory_usage(void* self) {
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply("libjvm", "__ZTV10G1EdenPool", 4,
+    if (!g_patch.apply(hp::slots::G1EDEN_POOL_USED_IN_BYTES,
                        (void*)replacement_get_memory_usage)) {
         HP_ERR("memory-pool-faker: vtable patch failed");
         return 1;
