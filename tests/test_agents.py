@@ -88,8 +88,8 @@ def test_slot_descriptors_verified():
     out, code = run([
         "java", f"-agentpath:{dylib}", "-version",
     ])
-    assert re.search(r"All \d+ slot descriptors OK", out), \
-        f"Expected 'All N slot descriptors OK' in output:\n{out}"
+    assert re.search(r"\d+ slot\(s\) checked, 0 failure\(s\)", out), \
+        f"Expected 'N slot(s) checked, 0 failure(s)' in output:\n{out}"
     assert "FAIL" not in out, f"Slot descriptor failures:\n{out}"
     # Each slot should be reported as OK
     for desc in ["JavaThread::is_hidden", "JavaThread::name",
@@ -327,7 +327,7 @@ def test_jfr_start_policy_guard():
         f"Expected second JFR.start block audit line:\n{out}"
     assert "blockedFileExists=false" in out, \
         f"Expected no blocked JFR artifact to be created:\n{out}"
-    assert "patched JFR.start execute slot" in out, \
+    assert "initialized (1 patches" in out, \
         f"Expected explicit patch install evidence:\n{out}"
     assert "patch reverted on VMDeath (blocked starts=2)" in out, \
         f"Expected VMDeath cleanup evidence:\n{out}"
