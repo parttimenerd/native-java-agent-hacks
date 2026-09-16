@@ -247,6 +247,56 @@ inline const VtableSlot JFR_STOP_DCMD_EXECUTE = {
     "JfrStopFlightRecordingDCmd::execute(DCmdSource, JavaThread*) [inherited JfrDCmd::execute]"
 };
 
+// ── AsyncExceptionHandshake ───────────────────────────────────────────────────
+// ← used by experiments/exception-suppressor
+inline const VtableSlot ASYNC_EXCEPTION_DO_THREAD = {
+    "libjvm",
+    "__ZTV23AsyncExceptionHandshake",
+    0,
+    "__ZN23AsyncExceptionHandshake9do_threadEP6Thread",
+    "AsyncExceptionHandshake::do_thread(Thread*)"
+};
+
+// ── C2Compiler::compile_method ────────────────────────────────────────────────
+// ← used by experiments/jit-logger
+inline const VtableSlot C2COMPILER_COMPILE_METHOD = {
+    "libjvm",
+    "__ZTV10C2Compiler",
+    4,
+    "__ZN10C2Compiler14compile_methodEP6ciEnvP8ciMethodibbP12DirectiveSet",
+    "C2Compiler::compile_method(ciEnv*, ciMethod*, int, bool, bool, DirectiveSet*)"
+};
+
+// ── VM_ThreadDump ─────────────────────────────────────────────────────────────
+// ← used by experiments/thread-dump-spy
+inline const VtableSlot VM_THREADDUMP_DOIT = {
+    "libjvm",
+    "__ZTV13VM_ThreadDump",
+    0,
+    "__ZN13VM_ThreadDump4doitEv",
+    "VM_ThreadDump::doit()"
+};
+
+// ── JfrEventThrottler ─────────────────────────────────────────────────────────
+// ← used by experiments/jfr-throttle-override
+inline const VtableSlot JFR_EVENT_THROTTLER_NEXT_WINDOW = {
+    "libjvm",
+    "__ZTV17JfrEventThrottler",
+    3,
+    "__ZN17JfrEventThrottler18next_window_paramsERK16JfrSamplerWindowRK16JfrSamplerParams",
+    "JfrEventThrottler::next_window_params(...)"
+};
+
+// ── G1EdenPool ────────────────────────────────────────────────────────────────
+// ← used by experiments/memory-pool-faker
+inline const VtableSlot G1EDEN_POOL_USED_IN_BYTES = {
+    "libjvm",
+    "__ZTV10G1EdenPool",
+    4,
+    "__ZNK10G1EdenPool13used_in_bytesEv",
+    "G1EdenPool::used_in_bytes()"
+};
+
 // ── All slots (for bulk verification) ─────────────────────────────────────────
 
 inline const VtableSlot ALL_SLOTS[] = {
@@ -270,9 +320,14 @@ inline const VtableSlot ALL_SLOTS[] = {
     JFR_DUMP_DCMD_EXECUTE,
     JFR_STOP_DCMD_EXECUTE,
     DUMPWRITER_WRITE_RAW,
+    ASYNC_EXCEPTION_DO_THREAD,
+    C2COMPILER_COMPILE_METHOD,
+    VM_THREADDUMP_DOIT,
+    JFR_EVENT_THROTTLER_NEXT_WINDOW,
+    G1EDEN_POOL_USED_IN_BYTES,
 };
 
-inline constexpr int N_ALL_SLOTS = 20;
+inline constexpr int N_ALL_SLOTS = 25;
 
 } // namespace slots
 } // namespace hp
