@@ -232,16 +232,23 @@ def test_heap_dumper_sanitizer():
                     timeout=120)
     assert code == 0, f"heap-dumper-sanitizer demo failed:\n{out}"
     assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "[hotpatch] heap-dumper-sanitizer: patched DumperSupport::dump_field_value with zeroing sanitizer" in out, \
-        f"Expected dump_field_value inline-patch marker:\n{out}"
-    assert "HEAP-DUMPER-SANITIZER calls=" in out and "primitiveCalls=" in out and "objectCalls=" in out and "zeroedCalls=" in out, \
-        f"Expected in-stream field-sanitizer summary:\n{out}"
-    assert "tokenPresent=false" in out and "pinPresent=false" in out and "codePresent=false" in out and "markerPresent=false" in out, \
-        f"Expected primitive secrets to be absent from the HPROF:\n{out}"
-    assert "ownerPresent=true" in out, \
-        f"Expected referenced object/string content to remain visible in this probe:\n{out}"
+    assert "GZ-DEMO-PASS" in out, f"Expected GZ-DEMO-PASS:\n{out}"
+    assert "[hotpatch] heap-dumper-sanitizer: patched VM_HeapDumper::doit" in out, \
+        f"Expected VM_HeapDumper::doit patch marker:\n{out}"
+    assert "zeroedArrays=" in out and "zeroedBytes=" in out, \
+        f"Expected zeroed-array counters in output:\n{out}"
+    assert "arraySecretPresent=false" in out, \
+        f"Expected primitive array element bytes to be zeroed in the HPROF:\n{out}"
+    assert "gzArraySecretPresent=false" in out, \
+        f"Expected primitive array element bytes to be zeroed in the gz HPROF:\n{out}"
+    assert "ownerPresent=true" in out and "aliasPresent=true" in out, \
+        f"Expected string/object content to survive in the HPROF:\n{out}"
+    assert "markerPresent=true" in out, \
+        f"Expected 0xDE HPROF-REDACT marker in plain dump:\n{out}"
+    assert "injected 0xDE redact marker" in out, \
+        f"Expected injection log line:\n{out}"
     assert "Heap dump file created [" in out, \
-        f"Expected a real heap dump to continue through the lower seam:\n{out}"
+        f"Expected a real heap dump to be written to disk:\n{out}"
 
 
 # ── experiments/class-init-tracer ──────────────────────────────────────────────
