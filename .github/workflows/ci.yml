@@ -96,6 +96,36 @@ jobs:
       - name: Build math-live
         run: make -C math-live all
 
+      - name: Build allocation-tracker
+        run: make -C allocation-tracker all
+
+      - name: Test allocation-tracker
+        run: make -C allocation-tracker test
+
+      - name: Build capacity-monitor
+        run: make -C capacity-monitor all
+
+      - name: Test capacity-monitor
+        run: make -C capacity-monitor test
+
+      - name: Build output-capturer
+        run: make -C output-capturer all
+
+      - name: Test output-capturer
+        run: make -C output-capturer test
+
+      - name: Build thread-activity-logger
+        run: make -C thread-activity-logger all
+
+      - name: Test thread-activity-logger
+        run: make -C thread-activity-logger test
+
+      - name: Build vm-operation-logger
+        run: make -C vm-operation-logger all
+
+      - name: Test vm-operation-logger
+        run: make -C vm-operation-logger test
+
       - name: Run make check (all agents)
         run: make check
 

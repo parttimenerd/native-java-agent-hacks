@@ -1,4 +1,5 @@
 AGENTS = gc-toggle thread-hider thread-namer math-random-override tty-hijack npe-stub gc-disabler hotpatch clock-skew safepoint-logger jit-suppressor heap-watermark-hooks \
+	allocation-tracker capacity-monitor output-capturer thread-activity-logger vm-operation-logger \
 	experiments/suspend-immunity experiments/intrinsic-killer experiments/thread-dump-annotator experiments/system-gc-guard \
 	experiments/exception-suppressor experiments/jit-logger experiments/thread-dump-spy experiments/heap-watermark-cmd \
 	experiments/jfr-throttle-override experiments/heap-dump-hijack experiments/memory-pool-faker \

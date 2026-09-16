@@ -70,6 +70,7 @@ AGENTS = [
     "experiments/memory-pool-faker",
     "experiments/thread-dump-spy",
     "experiments/exception-suppressor",
+    "experiments/heap-watermark-cmd",
 ]
 
 
