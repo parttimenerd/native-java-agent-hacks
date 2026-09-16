@@ -22,10 +22,10 @@
  * Category: 🎓 Educational
  */
 
+#include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
 #include "slots.h"
 
-#include <jvmti.h>
 #include <atomic>
 #include <stddef.h>
 
