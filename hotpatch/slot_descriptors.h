@@ -121,6 +121,17 @@ inline const VtableSlot THREADDUMP_DCMD_EXECUTE = {
     "ThreadDumpDCmd::execute(DCmdSource, JavaThread*)"
 };
 
+// Handler for `jcmd <pid> Thread.dump_to_file <file>` — same DCmd hierarchy,
+// same execute() slot as other DCmdWithParser subclasses.
+// ← used by experiments/thread-dump-to-file-guard
+inline const VtableSlot THREADDUMP_TO_FILE_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV20ThreadDumpToFileDCmd",
+    2,
+    "__ZN20ThreadDumpToFileDCmd7executeE10DCmdSourceP10JavaThread",
+    "ThreadDumpToFileDCmd::execute(DCmdSource, JavaThread*)"
+};
+
 // ── C2Compiler ────────────────────────────────────────────────────────────────
 
 // Single choke-point at which C2 asks "do I have a hand-written assembly
@@ -164,12 +175,72 @@ inline const VtableSlot SYSTEMGC_DCMD_EXECUTE = {
     "SystemGCDCmd::execute(DCmdSource, JavaThread*)"
 };
 
+// Handler for `jcmd <pid> GC.heap_dump <file>` — the operator-facing heap dump
+// entry point used by jcmd / attach API.
+// ← used by experiments/heap-dump-policy-guard and heap-dump-hijack
+inline const VtableSlot HEAPDUMP_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV12HeapDumpDCmd",
+    2,
+    "__ZN12HeapDumpDCmd7executeE10DCmdSourceP10JavaThread",
+    "HeapDumpDCmd::execute(DCmdSource, JavaThread*)"
+};
+
+// VM operation that performs the real heap dump emission after the operator-
+// facing DCmd has parsed arguments and scheduled the safepoint work.
+inline const VtableSlot VM_HEAP_DUMPER_DOIT = {
+    "libjvm",
+    "__ZTV13VM_HeapDumper",
+    0,
+    "__ZN13VM_HeapDumper4doitEv",
+    "VM_HeapDumper::doit()"
+};
+
+// ── JFR diagnostic commands ───────────────────────────────────────────────────
+
+// JFR DCmd subclasses inherit execute() from JfrDCmd on this JVM build. We keep
+// per-concrete-class descriptors so agents can patch the operator-facing command
+// surfaces individually while still letting runtime slot recovery verify that the
+// inherited execute implementation sits at the expected slot.
+inline const VtableSlot JFR_START_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV27JfrStartFlightRecordingDCmd",
+    2,
+    "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+    "JfrStartFlightRecordingDCmd::execute(DCmdSource, JavaThread*) [inherited JfrDCmd::execute]"
+};
+
+inline const VtableSlot JFR_CONFIGURE_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV30JfrConfigureFlightRecorderDCmd",
+    2,
+    "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+    "JfrConfigureFlightRecorderDCmd::execute(DCmdSource, JavaThread*) [inherited JfrDCmd::execute]"
+};
+
+inline const VtableSlot JFR_DUMP_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV26JfrDumpFlightRecordingDCmd",
+    2,
+    "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+    "JfrDumpFlightRecordingDCmd::execute(DCmdSource, JavaThread*) [inherited JfrDCmd::execute]"
+};
+
+inline const VtableSlot JFR_STOP_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV26JfrStopFlightRecordingDCmd",
+    2,
+    "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+    "JfrStopFlightRecordingDCmd::execute(DCmdSource, JavaThread*) [inherited JfrDCmd::execute]"
+};
+
 // ── All slots (for bulk verification) ─────────────────────────────────────────
 
 inline const VtableSlot ALL_SLOTS[] = {
     JAVATHREAD_IS_HIDDEN,
     JAVATHREAD_NAME,
     THREADDUMP_DCMD_EXECUTE,
+    THREADDUMP_TO_FILE_DCMD_EXECUTE,
     G1HEAP_COLLECT,
     G1HEAP_DO_FULL,
     VMOP_G1_COLLECT_FOR_ALLOC_DOIT,
@@ -180,9 +251,14 @@ inline const VtableSlot ALL_SLOTS[] = {
     C2COMPILER_IS_INTRINSIC_SUPPORTED,
     SUSPENDTHREAD_DO_THREAD,
     SYSTEMGC_DCMD_EXECUTE,
+    HEAPDUMP_DCMD_EXECUTE,
+    JFR_START_DCMD_EXECUTE,
+    JFR_CONFIGURE_DCMD_EXECUTE,
+    JFR_DUMP_DCMD_EXECUTE,
+    JFR_STOP_DCMD_EXECUTE,
 };
 
-inline constexpr int N_ALL_SLOTS = 13;
+inline constexpr int N_ALL_SLOTS = 19;
 
 } // namespace slots
 } // namespace hp
