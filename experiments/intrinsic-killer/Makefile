@@ -1,22 +1,22 @@
 include ../../common.mk
 
-TARGETS = libintrinsic_killer.dylib
+TARGETS = libintrinsic_killer.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libintrinsic_killer.dylib: intrinsic_killer.cpp
+libintrinsic_killer.$(LIB_EXT): intrinsic_killer.cpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
 Demo.class: Demo.java
 	javac Demo.java
 
-test: libintrinsic_killer.dylib Demo.class
+test: libintrinsic_killer.$(LIB_EXT) Demo.class
 	@echo "=== intrinsic-killer: C2Compiler::is_intrinsic_supported vtable patch ==="
-	java -agentpath:$(CURDIR)/libintrinsic_killer.dylib -XX:CompileThreshold=2000 -cp . Demo 2>&1
+	java -agentpath:$(CURDIR)/libintrinsic_killer.$(LIB_EXT) -XX:CompileThreshold=2000 -cp . Demo 2>&1
 
-check: libintrinsic_killer.dylib Demo.class
-	@java -agentpath:$(CURDIR)/libintrinsic_killer.dylib -XX:CompileThreshold=2000 -cp . Demo 2>&1 \
+check: libintrinsic_killer.$(LIB_EXT) Demo.class
+	@java -agentpath:$(CURDIR)/libintrinsic_killer.$(LIB_EXT) -XX:CompileThreshold=2000 -cp . Demo 2>&1 \
 	  | tee /tmp/intrinsic_killer_out.txt | grep -q "DEMO-PASS" \
 	  && grep -q "denied intrinsic" /tmp/intrinsic_killer_out.txt \
 	  && echo "PASS: intrinsic-killer" \

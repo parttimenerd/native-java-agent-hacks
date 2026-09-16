@@ -1,19 +1,19 @@
 include ../../common.mk
 
-TARGETS = libthread_dump_spy.dylib
+TARGETS = libthread_dump_spy.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libthread_dump_spy.dylib: thread_dump_spy.cpp
+libthread_dump_spy.$(LIB_EXT): thread_dump_spy.cpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
 Demo.class: Demo.java
 	javac Demo.java
 
-test: libthread_dump_spy.dylib Demo.class
+test: libthread_dump_spy.$(LIB_EXT) Demo.class
 	@echo "=== thread-dump-spy: VM_ThreadDump::doit vtable patch ==="
-	java -agentpath:$(CURDIR)/libthread_dump_spy.dylib \
+	java -agentpath:$(CURDIR)/libthread_dump_spy.$(LIB_EXT) \
 	     -cp . Demo 2>&1
 
 check: test

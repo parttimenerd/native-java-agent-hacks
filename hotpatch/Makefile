@@ -1,33 +1,30 @@
-CXX      = clang++
-CXXFLAGS = -std=c++17 -O1 -Wall
-JAVA_HOME ?= $(shell java -XshowSettings:all -version 2>&1 | grep 'java.home' | awk '{print $$3}')
-JDK_INC  = $(JAVA_HOME)/include
-JDK_INC_P= $(JDK_INC)/darwin
+include ../common.mk
 
-all: hotpatch_test libhotpatch_test.dylib
+all: hotpatch_test libhotpatch_test.$(LIB_EXT)
 
 hotpatch_test: hotpatch_test.cpp hotpatch.h slot_descriptors.h
-	$(CXX) $(CXXFLAGS) -o $@ hotpatch_test.cpp
+	$(CXX) -std=c++17 -O1 -Wall -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) -o $@ hotpatch_test.cpp
 	@echo "Built: $@"
 
-# Shared library version so the test binary can be loaded via -agentpath
-# (needed for Test 5: slot descriptor verification against live libjvm)
-libhotpatch_test.dylib: hotpatch_test.cpp hotpatch.h slot_descriptors.h
-	$(CXX) $(CXXFLAGS) -shared -undefined dynamic_lookup \
-	    -I$(JDK_INC) -I$(JDK_INC_P) \
+libhotpatch_test.$(LIB_EXT): hotpatch_test.cpp hotpatch.h slot_descriptors.h
+	$(CXX) -std=c++17 -O1 -Wall $(LIB_FLAGS) \
+	    -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) \
 	    -DHOTPATCH_TEST_AGENT \
 	    -o $@ hotpatch_test.cpp
 
-test: hotpatch_test libhotpatch_test.dylib
+test: hotpatch_test libhotpatch_test.$(LIB_EXT)
 	@echo "--- Standalone tests (no JVM) ---"
 	./hotpatch_test
 	@echo ""
 	@echo "--- Slot descriptor tests (with JVM) ---"
-	@java -agentpath:$(CURDIR)/libhotpatch_test.dylib -version 2>&1 | tee /tmp/hotpatch_agent_test.out | grep -v "^openjdk\|^OpenJDK\|^Sapmachine\|^SapMachine"; \
-	  grep -q "FAILED" /tmp/hotpatch_agent_test.out && { echo "SLOT DESCRIPTOR TESTS FAILED"; exit 1; } || true
+	@java -agentpath:$(CURDIR)/libhotpatch_test.$(LIB_EXT) -version 2>&1 | \
+	  tee /tmp/hotpatch_agent_test.out | \
+	  grep -v "^openjdk\|^OpenJDK\|^Sapmachine\|^SapMachine"; \
+	  grep -q "FAILED\|Results:.*failed" /tmp/hotpatch_agent_test.out \
+	    && { echo "SLOT DESCRIPTOR TESTS FAILED"; exit 1; } || true
 
 check: test
 	@echo "PASS: hotpatch"
 
 clean:
-	rm -f hotpatch_test libhotpatch_test.dylib
+	rm -f hotpatch_test libhotpatch_test.$(LIB_EXT)
