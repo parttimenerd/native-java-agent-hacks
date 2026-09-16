@@ -369,13 +369,13 @@ static constexpr int kMaxPatches  = 16;
 static constexpr int kMaxNatives  = 8;
 static constexpr int kMaxDeathCbs = 8;
 
-#ifdef JVMTI_VERSION_1_2
+#ifdef _JAVA_JVMTI_H_
 struct NativeEntry {
     const char*            class_sig;
     const JNINativeMethod* methods;
     int                    count;
 };
-#endif // JVMTI_VERSION_1_2
+#endif // _JAVA_JVMTI_H_
 
 } // namespace detail
 
@@ -902,12 +902,12 @@ private:
  * commit() reverts any patches applied so far and returns JNI_ERR on failure.
  *
  * NOTE: AgentContext requires JVMTI headers (jvmti.h / jni.h).  It is only
- * compiled when JVMTI_VERSION_1_2 is defined, i.e. when the including TU has
+ * compiled when _JAVA_JVMTI_H_ is defined, i.e. when the including TU has
  * already included <jvmti.h>.  Agent source files naturally satisfy this because
  * they include jvmti.h before hotpatch.h.
  */
 
-#ifdef JVMTI_VERSION_1_2
+#ifdef _JAVA_JVMTI_H_
 
 struct AgentContext {
     jvmtiEnv*  jvmti_   = nullptr;
@@ -1041,6 +1041,6 @@ private:
     }
 };
 
-#endif // JVMTI_VERSION_1_2
+#endif // _JAVA_JVMTI_H_
 
 } // namespace hp

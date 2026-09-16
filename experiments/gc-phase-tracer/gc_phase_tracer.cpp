@@ -14,7 +14,7 @@
  */
 
 #include "hotpatch/hotpatch.h"
-#include "hotpatch/slot_descriptors.h"
+#include "slots.h"
 
 #include <jni.h>
 #include <jvmti.h>

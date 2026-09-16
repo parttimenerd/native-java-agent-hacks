@@ -23,20 +23,18 @@
  * Category: 🛡️ Good-karma reliability guard
  */
 
-#include "hotpatch/hotpatch.h"
-#include "hotpatch/slot_descriptors.h"
-
 #include <jvmti.h>
 #include <jni.h>
 #include <atomic>
 #include <string.h>
 
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
+
 // void SystemGCDCmd::execute(DCmdSource, JavaThread*)
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static jvmtiEnv*             g_jvmti = nullptr;
-static hp::VtablePatch       g_patch;
-static execute_fn_t          g_orig = nullptr;
+static hp::AgentContext      g_ctx;
 static std::atomic<uint64_t> g_blocked{0};
 
 static const char* source_name(int s) {
@@ -68,47 +66,13 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("blockedRequests"), const_cast<char*>("()J"), (void*)n_blocked_requests },
 };
 
-static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread /*thread*/, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
-    bool match = strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-// ── JVMTI events ─────────────────────────────────────────────────────────────
-
-static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
-    g_patch.revert();
-    HP_INFO("system-gc-guard: patch reverted on VMDeath (%llu GC requests refused)",
-            (unsigned long long)g_blocked.load());
-}
-
-// ── agent ────────────────────────────────────────────────────────────────────
-
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
-    hp::g_log_level = hp::parse_log_level(options);
-
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("system-gc-guard: no JVMTI env");
-        return 1;
-    }
-    jvmtiEventCallbacks cbs{};
-    cbs.ClassPrepare = on_class_prepare;
-    cbs.VMDeath      = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-
-    if (!g_patch.apply(hp::slots::SYSTEMGC_DCMD_EXECUTE, (void*)replacement_execute)) {
-        HP_ERR("system-gc-guard: vtable patch failed");
-        return 1;
-    }
-    g_orig = (execute_fn_t)g_patch.orig_fn;
-    (void)g_orig;   // policy is drop-always; original kept for revert symmetry
-    HP_INFO("system-gc-guard: SystemGCDCmd::execute patched — jcmd GC.run is now a no-op");
-    return 0;
+    return g_ctx.init(vm, options, "system-gc-guard")
+        .patch<execute_fn_t>(hp::slots::SYSTEMGC_DCMD_EXECUTE, replacement_execute)
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            HP_INFO("system-gc-guard: patch reverted on VMDeath (%llu GC requests refused)",
+                    (unsigned long long)g_blocked.load());
+        })
+        .commit();
 }

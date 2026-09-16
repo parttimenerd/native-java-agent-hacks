@@ -20,11 +20,11 @@
  * Category: 🤯 Crazy bat shit (with a legitimate guard-rail angle)
  */
 
-#include "hotpatch/hotpatch.h"
-#include "hotpatch/slot_descriptors.h"
-
 #include <jvmti.h>
 #include <jni.h>
+#define HP_ALLOW_RAW_SLOT
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
 #include <atomic>
 #include <string.h>
 

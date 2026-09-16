@@ -62,10 +62,11 @@
  * Category: Educational sanitizer probe
  */
 
-#include "hotpatch/hotpatch.h"
-#include "hotpatch/slot_descriptors.h"
-#include <jni.h>
 #include <jvmti.h>
+#include <jni.h>
+#define HP_ALLOW_RAW_SLOT
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
 
 #include <algorithm>
 #include <atomic>
