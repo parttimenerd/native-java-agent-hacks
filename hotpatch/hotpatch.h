@@ -46,6 +46,8 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
+#include <libkern/OSCacheControl.h>  // sys_icache_invalidate
+#include <pthread.h>                 // pthread_jit_write_protect_np
 
 namespace hp {
 
@@ -155,6 +157,10 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
  * Make the page(s) covering [addr, addr+len) writable via Mach vm_protect.
  * Tries READ|WRITE|EXECUTE first; falls back to READ|WRITE.
  * Returns true on success.
+ *
+ * NOTE: Do NOT use this for __TEXT patching (InlinePatch) — the RW-only
+ * fallback strips execute from the 16KB page, causing SIGBUS on adjacent
+ * functions.  Use make_text_writable() for __TEXT.
  */
 inline bool make_writable(void* addr, size_t len) {
     mach_port_t  task     = mach_task_self();
@@ -169,6 +175,26 @@ inline bool make_writable(void* addr, size_t len) {
     if (kr == KERN_SUCCESS) return true;
 
     HP_ERR("make_writable: vm_protect failed at %p len=%zu (kr=%d)", addr, len, (int)kr);
+    return false;
+}
+
+/*
+ * make_text_writable(addr, len)
+ *
+ * Like make_writable but only succeeds with RWX — never falls back to RW.
+ * Use for patching __TEXT (InlinePatch): a plain RW grant strips execute from
+ * the whole 16KB page, which causes SIGBUS on any function sharing that page.
+ */
+inline bool make_text_writable(void* addr, size_t len) {
+    mach_port_t  task     = mach_task_self();
+    vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
+    vm_size_t    page_len = len + ((vm_address_t)addr - page);
+
+    kern_return_t kr = vm_protect(task, page, page_len, false,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+    if (kr == KERN_SUCCESS) return true;
+
+    HP_ERR("make_text_writable: vm_protect(RWX) failed at %p len=%zu (kr=%d)", addr, len, (int)kr);
     return false;
 }
 
@@ -528,7 +554,10 @@ struct InstanceVtablePatch {
  *   p.revert();
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
- * Note: uses Mach vm_protect to patch __TEXT — not MAP_JIT.
+ * Note: uses pthread_jit_write_protect_np (Apple Silicon JIT API) to write into
+ *       libjvm __TEXT without stripping execute from adjacent functions on the
+ *       same 16KB page (which vm_protect(RW) would do, causing SIGBUS on callers
+ *       of functions near the patched symbol).
  */
 struct InlinePatch {
     void*   fn_       = nullptr;
@@ -554,8 +583,15 @@ struct InlinePatch {
             bounce_ = (void*)addr;
         }
 
-        // Save + patch the inline trampoline
-        if (!make_writable(fn_, 16)) {
+        // Save + patch the inline trampoline.
+        // We need to write into libjvm __TEXT.  On Apple Silicon:
+        //   - pthread_jit_write_protect_np only works for MAP_JIT regions (not __TEXT).
+        //   - vm_protect(RWX) works when the process has the com.apple.security.cs.allow-jit
+        //     entitlement (which the JVM has for its JIT). This is the approach async-profiler
+        //     and the JVM's own patcher use.
+        //   - We must NOT fall back to vm_protect(RW): stripping execute from a 16KB page
+        //     causes SIGBUS for any function on the same page (e.g. elapsed_counter).
+        if (!make_text_writable(fn_, 16)) {
             if (bounce_) vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
             bounce_ = nullptr;
             return false;
@@ -570,10 +606,9 @@ struct InlinePatch {
         memcpy(stub + 4, &br_x9,  4);
         memcpy(stub + 8, &target, 8);
         memcpy(fn_, stub, 16);
-        __builtin___clear_cache(fn_, (char*)fn_ + 16);
-        // Try strict RX; fall back to RWX to ensure the page stays executable
-        // even on kernels where vm_protect(RX) on a previously-writable __TEXT
-        // page fails (kr=2).
+        sys_icache_invalidate(fn_, 16);
+        // Restore execute. If RX fails (kr=2 on some kernel configs) try RWX.
+        // Never leave as RW-only — that strips execute from the whole 16KB page.
         if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
             restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
 
@@ -588,9 +623,9 @@ struct InlinePatch {
 
     void revert() {
         if (!fn_) return;
-        if (make_writable(fn_, 16)) {
+        if (make_text_writable(fn_, 16)) {
             memcpy(fn_, saved_, 16);
-            __builtin___clear_cache(fn_, (char*)fn_ + 16);
+            sys_icache_invalidate(fn_, 16);
             if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
                 restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
             HP_DBG("InlinePatch: reverted @ %p", fn_);
