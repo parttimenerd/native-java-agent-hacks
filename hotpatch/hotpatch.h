@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <stdint.h>
 #include <pthread.h>
+#include <functional>
 
 #ifdef __APPLE__
 #  include <mach-o/dyld.h>
@@ -361,6 +362,20 @@ inline void atomic_store_ptr(void*** loc, void** value) {
 inline void** vptr_base_of(void* vtable_sym_addr) {
     return (void**)((char*)vtable_sym_addr + 2 * sizeof(void*));
 }
+
+// ── AgentContext helpers ──────────────────────────────────────────────────────
+
+static constexpr int kMaxPatches  = 16;
+static constexpr int kMaxNatives  = 8;
+static constexpr int kMaxDeathCbs = 8;
+
+#ifdef JVMTI_VERSION_1_2
+struct NativeEntry {
+    const char*            class_sig;
+    const JNINativeMethod* methods;
+    int                    count;
+};
+#endif // JVMTI_VERSION_1_2
 
 } // namespace detail
 
@@ -856,5 +871,165 @@ private:
 #endif
     }
 };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7.  AgentContext — fluent RAII wrapper for JVMTI agent boilerplate
+// ─────────────────────────────────────────────────────────────────────────────
+
+/*
+ * AgentContext — owns jvmtiEnv, manages VtablePatch list, native registration
+ * queue, and on_death callbacks.  Designed to be declared at file scope and
+ * initialized in Agent_OnLoad via a fluent chain.
+ *
+ * Typical usage:
+ *
+ *   static hp::AgentContext g_ctx;
+ *
+ *   JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
+ *       return g_ctx.init(vm, options, "my-agent")
+ *           .patch<execute_fn_t>(hp::slots::SYSTEMGC_DCMD_EXECUTE, replacement)
+ *           .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+ *           .on_death([] { fprintf(stderr, "bye\n"); })
+ *           .commit();
+ *   }
+ *
+ * The VMDeath and ClassPrepare callbacks are static functions that reach g_ctx
+ * by name — each agent TU defines `static hp::AgentContext g_ctx` at file scope,
+ * and the callbacks are instantiated in that same TU via the header-only include.
+ * This is the coupling mechanism.
+ *
+ * If any step fails, ok() is false and subsequent calls are no-ops.
+ * commit() reverts any patches applied so far and returns JNI_ERR on failure.
+ *
+ * NOTE: AgentContext requires JVMTI headers (jvmti.h / jni.h).  It is only
+ * compiled when JVMTI_VERSION_1_2 is defined, i.e. when the including TU has
+ * already included <jvmti.h>.  Agent source files naturally satisfy this because
+ * they include jvmti.h before hotpatch.h.
+ */
+
+#ifdef JVMTI_VERSION_1_2
+
+struct AgentContext {
+    jvmtiEnv*  jvmti_   = nullptr;
+    bool       ok_      = true;
+    const char* name_   = nullptr;
+
+    VtablePatch              patches_[detail::kMaxPatches];
+    int                      npatch_  = 0;
+    detail::NativeEntry      natives_[detail::kMaxNatives];
+    int                      nnative_ = 0;
+    std::function<void()>    death_cbs_[detail::kMaxDeathCbs];
+    int                      ndeath_  = 0;
+
+    AgentContext& init(JavaVM* vm, const char* options, const char* agent_name) {
+        if (!ok_) return *this;
+        name_ = agent_name;
+        hp::g_log_level = hp::parse_log_level(options);
+        if (vm->GetEnv((void**)&jvmti_, JVMTI_VERSION_1_2) != JNI_OK) {
+            HP_ERR("%s: failed to get JVMTI env", name_);
+            ok_ = false;
+        }
+        return *this;
+    }
+
+    bool ok() const { return ok_; }
+
+    template<typename Fn>
+    AgentContext& patch(const VtableSlot& slot, Fn replacement, Fn* out_orig = nullptr) {
+        if (!ok_) return *this;
+        if (npatch_ >= detail::kMaxPatches) {
+            HP_ERR("%s: too many patches (max %d)", name_, detail::kMaxPatches);
+            ok_ = false;
+            return *this;
+        }
+        VtablePatch& p = patches_[npatch_];
+        if (!p.apply(slot, (void*)replacement)) {
+            HP_ERR("%s: patch failed for %s", name_, slot.description);
+            ok_ = false;
+            return *this;
+        }
+        if (out_orig) *out_orig = (Fn)p.orig_fn;
+        npatch_++;
+        return *this;
+    }
+
+    AgentContext& natives(const char* class_sig,
+                          const JNINativeMethod* methods, int count) {
+        if (!ok_) return *this;
+        if (nnative_ >= detail::kMaxNatives) {
+            HP_ERR("%s: too many native registrations (max %d)", name_, detail::kMaxNatives);
+            ok_ = false;
+            return *this;
+        }
+        natives_[nnative_++] = { class_sig, methods, count };
+        return *this;
+    }
+
+    AgentContext& on_death(std::function<void()> fn) {
+        if (!ok_) return *this;
+        if (ndeath_ >= detail::kMaxDeathCbs) {
+            HP_ERR("%s: too many on_death callbacks (max %d)", name_, detail::kMaxDeathCbs);
+            ok_ = false;
+            return *this;
+        }
+        death_cbs_[ndeath_++] = std::move(fn);
+        return *this;
+    }
+
+    jint commit() {
+        if (!ok_) {
+            revert_all();
+            return JNI_ERR;
+        }
+        if (!jvmti_) return JNI_ERR;
+
+        jvmtiEventCallbacks cbs{};
+        cbs.ClassPrepare = _on_class_prepare;
+        cbs.VMDeath      = _on_vm_death;
+        jvmti_->SetEventCallbacks(&cbs, sizeof(cbs));
+
+        if (nnative_ > 0) {
+            jvmti_->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+        }
+        jvmti_->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+
+        HP_INFO("%s: initialized (%d patches, %d native registrations)",
+                name_, npatch_, nnative_);
+        return JNI_OK;
+    }
+
+    void revert_all() {
+        for (int i = npatch_ - 1; i >= 0; i--) patches_[i].revert();
+        npatch_ = 0;
+        HP_DBG("%s: all patches reverted", name_ ? name_ : "?");
+    }
+
+    jvmtiEnv* jvmti() const { return jvmti_; }
+
+private:
+    static void JNICALL _on_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni,
+                                          jthread, jclass klass) {
+        extern hp::AgentContext g_ctx;
+        char* sig = nullptr;
+        if (jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
+            return;
+        for (int i = 0; i < g_ctx.nnative_; i++) {
+            if (strcmp(sig, g_ctx.natives_[i].class_sig) == 0) {
+                jni->RegisterNatives(klass,
+                                     g_ctx.natives_[i].methods,
+                                     g_ctx.natives_[i].count);
+            }
+        }
+        jvmti->Deallocate((unsigned char*)sig);
+    }
+
+    static void JNICALL _on_vm_death(jvmtiEnv*, JNIEnv*) {
+        extern hp::AgentContext g_ctx;
+        g_ctx.revert_all();
+        for (int i = 0; i < g_ctx.ndeath_; i++) g_ctx.death_cbs_[i]();
+    }
+};
+
+#endif // JVMTI_VERSION_1_2
 
 } // namespace hp
