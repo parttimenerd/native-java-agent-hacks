@@ -10,9 +10,6 @@
  * Category: 🛡️ Good-karma policy guard
  */
 
-#include "hotpatch/hotpatch.h"
-#include "slots.h"
-
 #include <jvmti.h>
 #include <jni.h>
 
@@ -20,11 +17,13 @@
 #include <cstdio>
 #include <cstring>
 
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
+
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static jvmtiEnv* g_jvmti = nullptr;
-static hp::VtablePatch g_start_patch;
-static execute_fn_t g_orig_start = nullptr;
+static hp::AgentContext      g_ctx;
+static execute_fn_t          g_orig_start = nullptr;
 static std::atomic<uint64_t> g_blocked_start{0};
 
 static const char* source_name(int s) {
@@ -52,43 +51,16 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("blockedStarts"), const_cast<char*>("()J"), (void*)n_blocked_start },
 };
 
-static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
-    bool match = std::strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_start_patch.revert();
-    HP_INFO("jfr-start-policy-guard: patch reverted on VMDeath (blocked starts=%llu)",
-            (unsigned long long)g_blocked_start.load(std::memory_order_relaxed));
-}
-
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    hp::g_log_level = hp::parse_log_level(options);
-
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("jfr-start-policy-guard: no JVMTI env");
-        return JNI_ERR;
-    }
-
-    jvmtiEventCallbacks cbs{};
-    cbs.ClassPrepare = on_class_prepare;
-    cbs.VMDeath = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-
-    if (!g_start_patch.apply(hp::slots::JFR_START_DCMD_EXECUTE, (void*)replacement_start)) {
-        HP_ERR("jfr-start-policy-guard: vtable patch failed");
-        on_vm_death(nullptr, nullptr);
-        return JNI_ERR;
-    }
-    g_orig_start = (execute_fn_t)g_start_patch.orig_fn;
+    jint rc = g_ctx.init(vm, options, "jfr-start-policy-guard")
+        .patch<execute_fn_t>(hp::slots::JFR_START_DCMD_EXECUTE, replacement_start)
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            HP_INFO("jfr-start-policy-guard: patch reverted on VMDeath (blocked starts=%llu)",
+                    (unsigned long long)g_blocked_start.load(std::memory_order_relaxed));
+        })
+        .commit();
+    if (rc == JNI_OK) g_orig_start = (execute_fn_t)g_ctx.patches_[0].orig_fn;
     (void)g_orig_start;
-    HP_INFO("jfr-start-policy-guard: patched JFR.start execute slot");
-    return JNI_OK;
+    return rc;
 }

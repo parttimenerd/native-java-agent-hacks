@@ -13,18 +13,17 @@
  * Category: 🛡️ Good-karma policy guard
  */
 
-#include "hotpatch/hotpatch.h"
-#include "slots.h"
-
 #include <jvmti.h>
 #include <jni.h>
 #include <atomic>
 #include <string.h>
 
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
+
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static jvmtiEnv*             g_jvmti = nullptr;
-static hp::VtablePatch       g_patch;
+static hp::AgentContext      g_ctx;
 static execute_fn_t          g_orig = nullptr;
 static std::atomic<uint64_t> g_blocked{0};
 
@@ -53,44 +52,16 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("blockedRequests"), const_cast<char*>("()J"), (void*)n_blocked_requests },
 };
 
-static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread /*thread*/, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
-    bool match = strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
-    g_patch.revert();
-    HP_INFO("thread-dump-to-file-guard: patch reverted on VMDeath (%llu file dumps refused)",
-            (unsigned long long)g_blocked.load());
-}
-
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
-    hp::g_log_level = hp::parse_log_level(options);
-
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("thread-dump-to-file-guard: no JVMTI env");
-        return 1;
-    }
-
-    jvmtiEventCallbacks cbs{};
-    cbs.ClassPrepare = on_class_prepare;
-    cbs.VMDeath      = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-
-    if (!g_patch.apply(hp::slots::THREADDUMP_TO_FILE_DCMD_EXECUTE, (void*)replacement_execute)) {
-        HP_ERR("thread-dump-to-file-guard: vtable patch failed");
-        return 1;
-    }
-    g_orig = (execute_fn_t)g_patch.orig_fn;
+    jint rc = g_ctx.init(vm, options, "thread-dump-to-file-guard")
+        .patch<execute_fn_t>(hp::slots::THREADDUMP_TO_FILE_DCMD_EXECUTE, replacement_execute)
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            HP_INFO("thread-dump-to-file-guard: patch reverted on VMDeath (%llu file dumps refused)",
+                    (unsigned long long)g_blocked.load());
+        })
+        .commit();
+    if (rc == JNI_OK) g_orig = (execute_fn_t)g_ctx.patches_[0].orig_fn;
     (void)g_orig;
-    HP_INFO("thread-dump-to-file-guard: ThreadDumpToFileDCmd::execute patched — file dump requests are now no-ops");
-    return 0;
+    return rc;
 }
