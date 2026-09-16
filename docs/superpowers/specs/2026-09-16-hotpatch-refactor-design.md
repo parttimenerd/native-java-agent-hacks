@@ -10,6 +10,55 @@ Make the vtable patching framework "truly easy and robust" by:
 2. Providing typed access to original function pointers (no casts at call sites).
 3. Adding a structured test framework (C++ unit tests + Python integration tests).
 4. Refactoring all ~30 existing agents to use the new API.
+5. Supporting three platforms: **aarch64 macOS**, **x86_64 Linux**, **aarch64 Linux**.
+6. JDK scope: **JDK 25** (SapMachine 25 as verified baseline).
+
+## Platform portability
+
+### Page protection
+
+| Platform | Mechanism | Notes |
+|----------|-----------|-------|
+| aarch64 macOS | `vm_protect(RW)` on `__DATA_CONST` | PPL blocks `mprotect`; `vm_protect` works |
+| x86_64 Linux | `mprotect(RW)` | Standard POSIX; `__DATA_CONST` equivalent is `.data.rel.ro` |
+| aarch64 Linux | `mprotect(RW)` | Same as x86_64 Linux |
+
+`hotpatch.h` will use `#ifdef __APPLE__` / `#else` to select between `vm_protect` and `mprotect`. The existing `make_writable` / `make_text_writable` / `restore_protection` functions gain a Linux path.
+
+### InlinePatch trampoline
+
+| Platform | Trampoline bytes | Notes |
+|----------|-----------------|-------|
+| aarch64 macOS | `LDR x9, #8; BR x9; <64-bit addr>` (16 bytes) | Current implementation |
+| aarch64 Linux | Same 16-byte sequence | Same ISA |
+| x86_64 Linux | `movabs rax, <64-bit addr>; jmp rax` (12 bytes) | Different encoding |
+
+`InlinePatch` gains an `#ifdef __x86_64__` path for the x86_64 trampoline. The bounce stub size adjusts accordingly.
+
+### `pthread_jit_write_protect_np`
+
+This Apple Silicon-specific call guards JIT writable memory. It is wrapped in `#ifdef __APPLE__` guards already in the existing code; no change needed.
+
+### Vtable slot numbers
+
+Slot numbers in `slot_descriptors.h` are verified on SapMachine 25 aarch64 macOS. The `find_vtable_slot()` auto-recovery mechanism handles slot drift across builds and platforms — if the slot number differs on Linux, `find_vtable_slot()` scans and recovers automatically. No platform-specific slot tables are needed; the symbol-based auto-recovery is the portability mechanism.
+
+### Build system
+
+`common.mk` gains platform detection:
+```makefile
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S),Darwin)
+    PLATFORM_CXXFLAGS = -DHAVE_VM_PROTECT
+    PLATFORM_LDFLAGS  = ...
+else
+    PLATFORM_CXXFLAGS = -DHAVE_MPROTECT
+    PLATFORM_LDFLAGS  = ...
+endif
+```
+
+The shared library extension (`.dylib` / `.so`) is derived from `UNAME_S` in each agent `Makefile`.
 
 ## Core API: `hp::AgentContext`
 
@@ -153,15 +202,19 @@ Estimated ~30 agents. Each is updated to:
 
 | File | Change |
 |------|--------|
-| `hotpatch/hotpatch.h` | Add `AgentContext` class (~150 lines) |
+| `hotpatch/hotpatch.h` | Add `AgentContext` class (~150 lines); platform-conditional `make_writable`/`InlinePatch` |
 | `hotpatch/hotpatch_test.cpp` | Restructure into named test cases (~+100 lines) |
 | `tests/test_hotpatch.py` | New file, 3 integration tests |
+| `common.mk` | Platform detection (`UNAME_S`/`UNAME_M`); `.dylib`/`.so` extension variable |
+| `experiments/*/Makefile` | Use `$(LIB_EXT)` instead of hardcoded `.dylib` |
 | `experiments/*/` | ~30 agents refactored |
 
 ## Success criteria
 
-- All existing `make test` targets pass after refactoring.
+- All existing `make test` targets pass after refactoring (on aarch64 macOS).
 - `make -C hotpatch test` passes (C++ test binary exits 0).
 - New `tests/test_hotpatch.py` tests pass.
 - `attach-audit` (worst-case multi-patch) reduces from ~130 lines to ~60 lines.
 - `system-gc-guard` (typical single-patch) reduces from ~115 lines to ~60 lines.
+- `hotpatch.h` compiles without error on x86_64 Linux and aarch64 Linux (CI or manual check).
+- `common.mk` produces `.so` on Linux, `.dylib` on macOS via `$(LIB_EXT)`.
