@@ -31,9 +31,9 @@
 struct Thread;
 using do_thread_fn_t = void (*)(void* self, Thread* thread);
 
-static jvmtiEnv*              g_jvmti  = nullptr;
-static hp::VtablePatch        g_patch;
-static do_thread_fn_t         g_orig   = nullptr;
+static hp::AgentContext        g_ctx;
+static hp::VtablePatch         g_patch;
+static do_thread_fn_t          g_orig   = nullptr;
 
 // JavaThread* (eetop value) of the thread that is immune to suspension.
 static std::atomic<uintptr_t> g_immune{0};
@@ -71,11 +71,11 @@ static void JNICALL n_clear_immunity(JNIEnv* /*env*/, jclass /*cls*/) {
 }
 
 static jint JNICALL n_suspend(JNIEnv* /*env*/, jclass /*cls*/, jthread t) {
-    return (jint)g_jvmti->SuspendThread(t);
+    return (jint)g_ctx.jvmti()->SuspendThread(t);
 }
 
 static jint JNICALL n_resume(JNIEnv* /*env*/, jclass /*cls*/, jthread t) {
-    return (jint)g_jvmti->ResumeThread(t);
+    return (jint)g_ctx.jvmti()->ResumeThread(t);
 }
 
 static const JNINativeMethod kNatives[] = {
@@ -85,48 +85,28 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("resumeOther"),   const_cast<char*>("(Ljava/lang/Thread;)I"), (void*)n_resume         },
 };
 
-// ── JVMTI events ─────────────────────────────────────────────────────────────
-
-static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread /*thread*/, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
-    bool match = strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    HP_INFO("suspend-immunity: Demo class loaded — registering native methods");
-    jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
-    g_immune.store(0, std::memory_order_release);
-    g_patch.revert();
-    HP_INFO("suspend-immunity: patch reverted on VMDeath (%lu blocked, %lu forwarded)",
-            (unsigned long)g_blocked.load(), (unsigned long)g_forwarded.load());
-}
-
 // ── agent ────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
-    hp::g_log_level = hp::parse_log_level(options);
+    g_ctx.init(vm, options, "suspend-immunity");
 
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("suspend-immunity: no JVMTI env");
-        return 1;
-    }
     jvmtiCapabilities caps{};
     caps.can_suspend = 1;   // required for SuspendThread/ResumeThread
-    if (g_jvmti->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
+    if (g_ctx.jvmti()->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
         HP_ERR("suspend-immunity: can_suspend capability refused");
-        return 1;
+        return JNI_ERR;
     }
-    jvmtiEventCallbacks cbs{};
-    cbs.ClassPrepare = on_class_prepare;
-    cbs.VMDeath      = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+
+    jint rc = g_ctx
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            g_immune.store(0, std::memory_order_release);
+            g_patch.revert();
+            HP_INFO("suspend-immunity: patch reverted on VMDeath (%lu blocked, %lu forwarded)",
+                    (unsigned long)g_blocked.load(), (unsigned long)g_forwarded.load());
+        })
+        .commit();
+    if (rc != JNI_OK) return rc;
 
     if (!g_patch.apply(hp::slots::SUSPENDTHREAD_DO_THREAD, (void*)replacement_do_thread)) {
         // JDK >= 26 renamed the class (see PORT NOTE in hotpatch/slot_descriptors.h).
@@ -155,12 +135,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
                     goto patched;
             }
             HP_ERR("suspend-immunity: vtable patch failed (both <=25 and >=26 symbols)");
-            return 1;
+            return JNI_ERR;
         }
     }
 patched:
     g_orig = (do_thread_fn_t)g_patch.orig_fn;
     HP_INFO("suspend-immunity: SuspendThreadHandshake::do_thread patched — selective immunity active");
-    return 0;
+    return JNI_OK;
 }
 

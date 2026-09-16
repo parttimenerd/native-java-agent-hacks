@@ -8,11 +8,10 @@
  * re-entrant JVM calls.
  */
 
-#include "hotpatch/hotpatch.h"
-#include "slots.h"
-
 #include <jvmti.h>
 #include <jni.h>
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
 
 #include <atomic>
 #include <dlfcn.h>
@@ -35,7 +34,7 @@ static constexpr int kVtableSlots = 32;
 static constexpr size_t kBufferCapacity = 2048;
 
 static JavaVM* g_vm = nullptr;
-static jvmtiEnv* g_jvmti = nullptr;
+static hp::AgentContext g_ctx;
 static hp::InstanceVtablePatch g_patch;
 static write_fn_t g_orig_write = nullptr;
 static std::atomic<bool> g_installed{false};
@@ -213,9 +212,9 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
 
 static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* env, jthread, jclass klass) {
     char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
+    if (g_ctx.jvmti()->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
     bool match = strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
+    g_ctx.jvmti()->Deallocate((unsigned char*)sig);
     if (!match) return;
 
     env->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
@@ -243,9 +242,11 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv* env) {
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    hp::g_log_level = hp::parse_log_level(options);
     g_vm = vm;
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
+    // init() acquires JVMTI env and parses log level; don't call commit() —
+    // we set up callbacks manually because VMInit and custom VMDeath (needs JNIEnv) are required.
+    g_ctx.init(vm, options, "structured-jvm-log-bridge");
+    if (!g_ctx.jvmti()) {
         HP_ERR("structured-jvm-log-bridge: JVMTI unavailable");
         return JNI_ERR;
     }
@@ -254,10 +255,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     cbs.VMInit = on_vm_init;
     cbs.ClassPrepare = on_class_prepare;
     cbs.VMDeath = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_ctx.jvmti()->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_ctx.jvmti()->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    g_ctx.jvmti()->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+    g_ctx.jvmti()->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return JNI_OK;
 }
 
