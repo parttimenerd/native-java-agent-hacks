@@ -33,11 +33,11 @@
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
 
-#include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
-
 #include <jvmti.h>
 #include <jni.h>
+#define HP_ALLOW_RAW_SLOT
+#include "../hotpatch/hotpatch.h"
+#include "../hotpatch/slots/misc.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #include <cstdio>
