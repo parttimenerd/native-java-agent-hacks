@@ -42,12 +42,21 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdint.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <mach-o/nlist.h>
-#include <mach/mach.h>
-#include <libkern/OSCacheControl.h>  // sys_icache_invalidate
-#include <pthread.h>                 // pthread_jit_write_protect_np
+#include <pthread.h>
+
+#ifdef __APPLE__
+#  include <mach-o/dyld.h>
+#  include <mach-o/loader.h>
+#  include <mach-o/nlist.h>
+#  include <mach/mach.h>
+#  include <libkern/OSCacheControl.h>
+#else
+#  include <dlfcn.h>
+#  include <elf.h>
+#  include <link.h>       // dl_iterate_phdr, ElfW
+#  include <sys/mman.h>   // mprotect, PROT_*
+#  include <unistd.h>
+#endif
 
 namespace hp {
 
@@ -106,6 +115,7 @@ namespace hp {
 inline void* find_symbol(const char* lib_substr, const char* sym_name) {
     const char* want = sym_name + (sym_name[0] == '_' ? 1 : 0);
 
+#ifdef __APPLE__
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char* name = _dyld_get_image_name(i);
@@ -143,6 +153,76 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
                 return (void*)(s.n_value + slide);
         }
     }
+#else
+    // ELF path: walk loaded shared objects via dl_iterate_phdr,
+    // then scan DT_GNU_HASH / DT_SYMTAB for the symbol.
+    struct FindCtx {
+        const char* lib_substr;
+        const char* want;
+        void*       result;
+    };
+
+    FindCtx ctx{ lib_substr, want, nullptr };
+
+    dl_iterate_phdr([](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
+        FindCtx* c = (FindCtx*)data;
+        if (!info->dlpi_name || !strstr(info->dlpi_name, c->lib_substr)) return 0;
+
+        // Walk program headers to find PT_DYNAMIC
+        const ElfW(Dyn)* dyn = nullptr;
+        for (int i = 0; i < info->dlpi_phnum; i++) {
+            if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+                dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+                break;
+            }
+        }
+        if (!dyn) return 0;
+
+        const ElfW(Sym)*  symtab   = nullptr;
+        const char*        strtab   = nullptr;
+        const uint32_t*    gnu_hash = nullptr;
+
+        for (const ElfW(Dyn)* d = dyn; d->d_tag != DT_NULL; d++) {
+            switch (d->d_tag) {
+                case DT_SYMTAB:   symtab   = (const ElfW(Sym)*)d->d_un.d_ptr;  break;
+                case DT_STRTAB:   strtab   = (const char*)d->d_un.d_ptr;       break;
+                case DT_GNU_HASH: gnu_hash = (const uint32_t*)d->d_un.d_ptr;   break;
+                default: break;
+            }
+        }
+        if (!symtab || !strtab || !gnu_hash) return 0;
+
+        // GNU hash table layout: [nbuckets][symoffset][bloom_size][bloom_shift][bloom...][buckets...][chains...]
+        uint32_t nbuckets   = gnu_hash[0];
+        uint32_t symoffset  = gnu_hash[1];
+        uint32_t bloom_size = gnu_hash[2];
+        // bloom_shift = gnu_hash[3] (unused for linear scan)
+        const uint32_t* buckets = gnu_hash + 4 + bloom_size * (sizeof(ElfW(Addr)) / 4);
+        const uint32_t* chains  = buckets + nbuckets;
+
+        // Linear scan of all defined symbols (start from symoffset)
+        for (uint32_t b = 0; b < nbuckets; b++) {
+            uint32_t idx = buckets[b];
+            if (idx == 0) continue;
+            for (;;) {
+                const ElfW(Sym)& sym = symtab[idx];
+                uint32_t hash_val = chains[idx - symoffset];
+                const char* sname = strtab + sym.st_name;
+                if (sname[0] == '_') sname++;
+                if (sym.st_value != 0 && strcmp(sname, c->want) == 0) {
+                    c->result = (void*)(info->dlpi_addr + sym.st_value);
+                    return 1; // stop iteration
+                }
+                if (hash_val & 1) break; // end of chain
+                idx++;
+            }
+        }
+        return 0;
+    }, &ctx);
+
+    if (ctx.result) return ctx.result;
+#endif
+
     HP_ERR("find_symbol: '%s' not found in images containing '%s'", sym_name, lib_substr);
     return nullptr;
 }
