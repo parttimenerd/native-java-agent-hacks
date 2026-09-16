@@ -17,11 +17,13 @@ test: hotpatch_test libhotpatch_test.$(LIB_EXT)
 	./hotpatch_test
 	@echo ""
 	@echo "--- Slot descriptor tests (with JVM) ---"
-	@java -agentpath:$(CURDIR)/libhotpatch_test.$(LIB_EXT) -version 2>&1 | \
-	  tee /tmp/hotpatch_agent_test.out | \
-	  grep -v "^openjdk\|^OpenJDK\|^Sapmachine\|^SapMachine"; \
-	  grep -q "FAILED\|Results:.*failed" /tmp/hotpatch_agent_test.out \
-	    && { echo "SLOT DESCRIPTOR TESTS FAILED"; exit 1; } || true
+	@java -agentpath:$(CURDIR)/libhotpatch_test.$(LIB_EXT) -version \
+	    > /tmp/hotpatch_agent_test.out 2>&1; \
+	  java_exit=$$?; \
+	  cat /tmp/hotpatch_agent_test.out | grep -v "^openjdk\|^OpenJDK\|^Sapmachine\|^SapMachine"; \
+	  if [ $$java_exit -ne 0 ] || grep -q "FAILED\|Results:.*failed" /tmp/hotpatch_agent_test.out; then \
+	    echo "SLOT DESCRIPTOR TESTS FAILED (java exit=$$java_exit)"; exit 1; \
+	  fi
 
 check: test
 	@echo "PASS: hotpatch"
