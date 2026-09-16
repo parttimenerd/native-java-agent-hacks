@@ -24,11 +24,14 @@
  *
  * Platform notes
  * ──────────────
- *  • make_writable uses Mach vm_protect, not POSIX mprotect.  On Apple Silicon
- *    the PPL blocks mprotect for __DATA_CONST but allows vm_protect(RW).
+ *  • On macOS, make_writable uses Mach vm_protect, not POSIX mprotect.  On Apple
+ *    Silicon the PPL blocks mprotect for __DATA_CONST but allows vm_protect(RW).
+ *  • On Linux, make_writable / make_text_writable use POSIX mprotect.
  *  • __TEXT pages cannot be made writable on Apple Silicon.  See HOT.md §II.
  *  • Vtable slot numbers are JVM-version-specific.  Use VtableSlot descriptors
  *    with find_vtable_slot() to catch and auto-recover from slot drift.
+ *  • InlinePatch supports aarch64 (both macOS and Linux) and x86_64 Linux.
+ *    The bounce page uses vm_allocate on macOS, mmap on Linux.
  *
  * Usage — every translation unit that includes this header gets its own copy of
  * each inline function (static linkage).  Safe to include from multiple .cpp files.
@@ -235,7 +238,8 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
 /*
  * make_writable(addr, len)
  *
- * Make the page(s) covering [addr, addr+len) writable via Mach vm_protect.
+ * Make the page(s) covering [addr, addr+len) writable.
+ * On macOS uses Mach vm_protect; on Linux uses POSIX mprotect.
  * Tries READ|WRITE|EXECUTE first; falls back to READ|WRITE.
  * Returns true on success.
  *
@@ -244,19 +248,26 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
  * functions.  Use make_text_writable() for __TEXT.
  */
 inline bool make_writable(void* addr, size_t len) {
+#ifdef __APPLE__
     mach_port_t  task     = mach_task_self();
     vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
     vm_size_t    page_len = len + ((vm_address_t)addr - page);
-
     kern_return_t kr = vm_protect(task, page, page_len, false,
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
     if (kr == KERN_SUCCESS) return true;
-
     kr = vm_protect(task, page, page_len, false, VM_PROT_READ | VM_PROT_WRITE);
     if (kr == KERN_SUCCESS) return true;
-
     HP_ERR("make_writable: vm_protect failed at %p len=%zu (kr=%d)", addr, len, (int)kr);
     return false;
+#else
+    long page_size = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)addr & ~((uintptr_t)(page_size - 1));
+    size_t    plen = len + ((uintptr_t)addr - page);
+    if (mprotect((void*)page, plen, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) return true;
+    if (mprotect((void*)page, plen, PROT_READ | PROT_WRITE) == 0) return true;
+    HP_ERR("make_writable: mprotect failed at %p len=%zu (errno=%d)", addr, len, errno);
+    return false;
+#endif
 }
 
 /*
@@ -267,16 +278,23 @@ inline bool make_writable(void* addr, size_t len) {
  * the whole 16KB page, which causes SIGBUS on any function sharing that page.
  */
 inline bool make_text_writable(void* addr, size_t len) {
+#ifdef __APPLE__
     mach_port_t  task     = mach_task_self();
     vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
     vm_size_t    page_len = len + ((vm_address_t)addr - page);
-
     kern_return_t kr = vm_protect(task, page, page_len, false,
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
     if (kr == KERN_SUCCESS) return true;
-
     HP_ERR("make_text_writable: vm_protect(RWX) failed at %p len=%zu (kr=%d)", addr, len, (int)kr);
     return false;
+#else
+    long page_size = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)addr & ~((uintptr_t)(page_size - 1));
+    size_t    plen = len + ((uintptr_t)addr - page);
+    if (mprotect((void*)page, plen, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) return true;
+    HP_ERR("make_text_writable: mprotect(RWX) failed at %p len=%zu (errno=%d)", addr, len, errno);
+    return false;
+#endif
 }
 
 /*
@@ -284,9 +302,17 @@ inline bool make_text_writable(void* addr, size_t len) {
  *
  * Restore page protection after patching.  Typical use after patching a vtable
  * slot in __DATA_CONST:
- *   hp::restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+ *   macOS: hp::restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+ *   Linux: hp::restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
  */
-inline bool restore_protection(void* addr, size_t len, vm_prot_t prot) {
+inline bool restore_protection(void* addr, size_t len,
+#ifdef __APPLE__
+                               vm_prot_t prot
+#else
+                               int prot
+#endif
+) {
+#ifdef __APPLE__
     mach_port_t  task     = mach_task_self();
     vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
     vm_size_t    page_len = len + ((vm_address_t)addr - page);
@@ -294,6 +320,14 @@ inline bool restore_protection(void* addr, size_t len, vm_prot_t prot) {
     if (kr != KERN_SUCCESS)
         HP_ERR("restore_protection: vm_protect failed at %p (kr=%d)", addr, (int)kr);
     return kr == KERN_SUCCESS;
+#else
+    long page_size = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)addr & ~((uintptr_t)(page_size - 1));
+    size_t    plen = len + ((uintptr_t)addr - page);
+    if (mprotect((void*)page, plen, prot) == 0) return true;
+    HP_ERR("restore_protection: mprotect failed at %p (errno=%d)", addr, (int)errno);
+    return false;
+#endif
 }
 
 /*
@@ -306,7 +340,9 @@ inline bool restore_protection(void* addr, size_t len, vm_prot_t prot) {
  */
 inline void write_ptr_atomic(void** location, void* new_value) {
     __atomic_store_n(location, new_value, __ATOMIC_SEQ_CST);
+#ifdef __aarch64__
     __asm__ volatile("dmb ish" ::: "memory");
+#endif
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -430,7 +466,7 @@ inline bool verify_slot(const char* lib, const char* vtable_sym,
  * Patching it affects every object of that type simultaneously.
  * Requires make_writable (vm_protect) because __DATA_CONST is read-only.
  *
- * Usage — raw slot number:
+ * Usage — raw slot number (requires #define HP_ALLOW_RAW_SLOT, UNSAFE):
  *   hp::VtablePatch p;
  *   p.apply("libjvm", "__ZTV25VM_G1CollectForAllocation", 0, (void*)my_doit);
  *   p.revert();
@@ -444,6 +480,9 @@ struct VtablePatch {
     void** slot_addr = nullptr;
     void*  orig_fn   = nullptr;
 
+#ifdef HP_ALLOW_RAW_SLOT
+    // UNSAFE: raw slot number — prefer the VtableSlot overload below.
+    // Gate with #define HP_ALLOW_RAW_SLOT before including this header.
     bool apply(const char* lib, const char* vtable_sym, int slot, void* replacement) {
         void* sym = find_symbol(lib, vtable_sym);
         if (!sym) return false;
@@ -452,23 +491,39 @@ struct VtablePatch {
         orig_fn     = *slot_addr;
         if (!make_writable(slot_addr, sizeof(void*))) return false;
         *slot_addr = replacement;
+#ifdef __aarch64__
         __asm__ volatile("dmb ish" ::: "memory");
+#endif
         HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", vtable_sym, slot, replacement, orig_fn);
         return true;
     }
+#endif // HP_ALLOW_RAW_SLOT
 
     // Preferred: resolve slot via VtableSlot descriptor
     bool apply(const VtableSlot& slot, void* replacement) {
         int actual = find_vtable_slot(slot);
         if (actual < 0) return false;
-        return apply(slot.lib, slot.vtable_sym, actual, replacement);
+        void* sym = find_symbol(slot.lib, slot.vtable_sym);
+        if (!sym) return false;
+        void** base = detail::vptr_base_of(sym);
+        slot_addr   = &base[actual];
+        orig_fn     = *slot_addr;
+        if (!make_writable(slot_addr, sizeof(void*))) return false;
+        *slot_addr = replacement;
+#ifdef __aarch64__
+        __asm__ volatile("dmb ish" ::: "memory");
+#endif
+        HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", slot.vtable_sym, actual, replacement, orig_fn);
+        return true;
     }
 
     void revert() {
         if (!slot_addr || !orig_fn) return;
         if (make_writable(slot_addr, sizeof(void*))) {
             *slot_addr = orig_fn;
+#ifdef __aarch64__
             __asm__ volatile("dmb ish" ::: "memory");
+#endif
             HP_DBG("VtablePatch: reverted");
         }
         slot_addr = nullptr;
@@ -605,22 +660,23 @@ struct InstanceVtablePatch {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
- * InlinePatch — overwrite the first 16 bytes of a non-virtual function with an
- * aarch64 trampoline and optionally build a bounce stub so callers can invoke
- * the original.
+ * InlinePatch — overwrite the first 16 bytes of a non-virtual function with a
+ * trampoline and optionally build a bounce stub so callers can invoke the original.
  *
- * Trampoline layout written at fn:
+ * Trampoline layout — aarch64 (macOS + Linux):
  *   [+0]  ldr x9, #8       ; load 64-bit address from PC+8
  *   [+4]  br  x9           ; branch to replacement
  *   [+8]  .quad <replacement>
  *
+ * Trampoline layout — x86_64 Linux (12 bytes active, 4 NOP padding):
+ *   [+0]  movabs rax, <replacement>   ; 48 B8 <8 bytes>
+ *   [+10] jmp rax                     ; FF E0
+ *
  * Bounce stub (only allocated when with_bounce=true, needed to call original):
- *   Allocated in a vm_allocate(RX) page (avoids MAP_JIT SIGBUS from compiler threads).
+ *   Allocated in a vm_allocate(RX) page on macOS, mmap(RX) on Linux.
  *   Layout (32 bytes):
  *     [+0 ..+15]  saved original 16 bytes
- *     [+16..+19]  ldr x9, #8
- *     [+20..+23]  br  x9
- *     [+24..+31]  .quad (fn + 16)    ; resume in patched function after trampoline
+ *     [+16..+27]  trampoline back to fn+16 (arch-specific, same encoding)
  *
  * Usage — replacement only (no call-through needed):
  *   hp::InlinePatch p;
@@ -635,7 +691,7 @@ struct InstanceVtablePatch {
  *   p.revert();
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
- * Note: uses pthread_jit_write_protect_np (Apple Silicon JIT API) to write into
+ * Note: on macOS/aarch64 uses vm_protect(RWX) via make_text_writable to write into
  *       libjvm __TEXT without stripping execute from adjacent functions on the
  *       same 16KB page (which vm_protect(RW) would do, causing SIGBUS on callers
  *       of functions near the patched symbol).
@@ -654,6 +710,7 @@ struct InlinePatch {
         }
 
         if (with_bounce) {
+#ifdef __APPLE__
             mach_port_t  task = mach_task_self();
             vm_address_t addr = 0;
             kern_return_t kr  = vm_allocate(task, &addr, 4096, VM_FLAGS_ANYWHERE);
@@ -662,6 +719,15 @@ struct InlinePatch {
                 return false;
             }
             bounce_ = (void*)addr;
+#else
+            void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) {
+                HP_ERR("InlinePatch: mmap for bounce stub failed: %d", errno);
+                return false;
+            }
+            bounce_ = p;
+#endif
         }
 
         // Save + patch the inline trampoline.
@@ -673,25 +739,47 @@ struct InlinePatch {
         //   - We must NOT fall back to vm_protect(RW): stripping execute from a 16KB page
         //     causes SIGBUS for any function on the same page (e.g. elapsed_counter).
         if (!make_text_writable(fn_, 16)) {
+#ifdef __APPLE__
             if (bounce_) vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+#else
+            if (bounce_) munmap(bounce_, 4096);
+#endif
             bounce_ = nullptr;
             return false;
         }
         memcpy(saved_, fn_, 16);
 
         uint8_t stub[16];
+#if defined(__aarch64__)
+        // aarch64: LDR x9, #8 ; BR x9 ; <u64 addr>
         uint32_t ldr_x9 = 0x58000049u;
         uint32_t br_x9  = 0xD61F0120u;
         uint64_t target = (uint64_t)replacement;
         memcpy(stub + 0, &ldr_x9, 4);
         memcpy(stub + 4, &br_x9,  4);
         memcpy(stub + 8, &target, 8);
+#elif defined(__x86_64__)
+        // x86_64: movabs rax, <u64 addr> ; jmp rax  (12 bytes, pad with NOPs)
+        stub[0]  = 0x48; stub[1] = 0xB8;            // REX.W MOV rax, imm64
+        uint64_t target = (uint64_t)replacement;
+        memcpy(stub + 2, &target, 8);
+        stub[10] = 0xFF; stub[11] = 0xE0;            // JMP rax
+        stub[12] = 0x90; stub[13] = 0x90;            // NOP NOP (pad to 14)
+        stub[14] = 0x90; stub[15] = 0x90;            // NOP NOP
+#else
+#  error "InlinePatch: unsupported architecture"
+#endif
         memcpy(fn_, stub, 16);
+#ifdef __APPLE__
         sys_icache_invalidate(fn_, 16);
         // Restore execute. If RX fails (kr=2 on some kernel configs) try RWX.
         // Never leave as RW-only — that strips execute from the whole 16KB page.
         if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
             restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+        __builtin___clear_cache((char*)fn_, (char*)fn_ + 16);
+        restore_protection(fn_, 16, PROT_READ | PROT_EXEC);
+#endif
 
         HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, replacement);
 
@@ -706,13 +794,22 @@ struct InlinePatch {
         if (!fn_) return;
         if (make_text_writable(fn_, 16)) {
             memcpy(fn_, saved_, 16);
+#ifdef __APPLE__
             sys_icache_invalidate(fn_, 16);
             if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
                 restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+            __builtin___clear_cache((char*)fn_, (char*)fn_ + 16);
+            restore_protection(fn_, 16, PROT_READ | PROT_EXEC);
+#endif
             HP_DBG("InlinePatch: reverted @ %p", fn_);
         }
         if (bounce_) {
+#ifdef __APPLE__
             vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+#else
+            munmap(bounce_, 4096);
+#endif
             bounce_ = nullptr;
         }
         fn_ = nullptr;
@@ -726,21 +823,36 @@ struct InlinePatch {
 
 private:
     void _write_bounce() {
+#ifdef __APPLE__
         mach_port_t task = mach_task_self();
         vm_protect(task, (vm_address_t)bounce_, 4096, false, VM_PROT_READ | VM_PROT_WRITE);
+#else
+        mprotect(bounce_, 4096, PROT_READ | PROT_WRITE);
+#endif
 
         uint8_t* p = (uint8_t*)bounce_;
         memcpy(p, saved_, 16);                       // original first 16 bytes
 
+#if defined(__aarch64__)
         uint32_t ldr_x9 = 0x58000049u;
         uint32_t br_x9  = 0xD61F0120u;
         uint64_t resume = (uint64_t)fn_ + 16;        // continue in libjvm after trampoline
         memcpy(p + 16, &ldr_x9, 4);
         memcpy(p + 20, &br_x9,  4);
         memcpy(p + 24, &resume, 8);
+#elif defined(__x86_64__)
+        uint64_t resume = (uint64_t)fn_ + 16;
+        p[16] = 0x48; p[17] = 0xB8;                  // movabs rax, imm64
+        memcpy(p + 18, &resume, 8);
+        p[26] = 0xFF; p[27] = 0xE0;                  // jmp rax
+#endif
 
-        __builtin___clear_cache(bounce_, p + 32);
+        __builtin___clear_cache((char*)bounce_, (char*)bounce_ + 32);
+#ifdef __APPLE__
         vm_protect(task, (vm_address_t)bounce_, 4096, false, VM_PROT_READ | VM_PROT_EXECUTE);
+#else
+        mprotect(bounce_, 4096, PROT_READ | PROT_EXEC);
+#endif
     }
 };
 
