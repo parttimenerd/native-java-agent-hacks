@@ -59,6 +59,7 @@
 #  include <link.h>       // dl_iterate_phdr, ElfW
 #  include <sys/mman.h>   // mprotect, PROT_*
 #  include <unistd.h>
+#  include <cerrno>       // errno (mprotect/mmap error paths)
 #endif
 
 namespace hp {
