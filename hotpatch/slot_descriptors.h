@@ -196,6 +196,19 @@ inline const VtableSlot VM_HEAP_DUMPER_DOIT = {
     "VM_HeapDumper::doit()"
 };
 
+// DumpWriter::write_raw — all heap dump data passes through this single choke-
+// point regardless of parallelism (workers call write_raw on their own
+// DumpWriter instance, but all instances share this vtable).
+// Signature: (AbstractDumpWriter* this, const void* buf, size_t len)
+// ← used by experiments/heap-dumper-sanitizer
+inline const VtableSlot DUMPWRITER_WRITE_RAW = {
+    "libjvm",
+    "__ZTV10DumpWriter",
+    2,
+    "__ZN18AbstractDumpWriter9write_rawEPKvm",
+    "AbstractDumpWriter::write_raw(const void*, size_t)"
+};
+
 // ── JFR diagnostic commands ───────────────────────────────────────────────────
 
 // JFR DCmd subclasses inherit execute() from JfrDCmd on this JVM build. We keep
@@ -256,9 +269,10 @@ inline const VtableSlot ALL_SLOTS[] = {
     JFR_CONFIGURE_DCMD_EXECUTE,
     JFR_DUMP_DCMD_EXECUTE,
     JFR_STOP_DCMD_EXECUTE,
+    DUMPWRITER_WRITE_RAW,
 };
 
-inline constexpr int N_ALL_SLOTS = 19;
+inline constexpr int N_ALL_SLOTS = 20;
 
 } // namespace slots
 } // namespace hp

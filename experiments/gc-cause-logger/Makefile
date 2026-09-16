@@ -1,0 +1,27 @@
+include ../../common.mk
+
+TARGETS = libgc_cause_logger.dylib
+
+all: $(TARGETS) Demo.class
+
+libgc_cause_logger.dylib: gc_cause_logger.cpp
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+	@echo "Built: $@"
+
+Demo.class: Demo.java
+	javac Demo.java
+
+test: libgc_cause_logger.dylib Demo.class
+	@echo "=== gc-cause-logger: JNI/JVMTI starter ==="
+	java -agentpath:$(CURDIR)/libgc_cause_logger.dylib -cp . Demo 2>&1
+
+check: libgc_cause_logger.dylib Demo.class
+	@java -agentpath:$(CURDIR)/libgc_cause_logger.dylib -cp . Demo > /tmp/gc_cause_logger_out.txt 2>&1 \
+	  || { cat /tmp/gc_cause_logger_out.txt; echo "FAIL: gc-cause-logger (demo exit)"; exit 1; }
+	@grep -q "DEMO-PASS" /tmp/gc_cause_logger_out.txt \
+	  && grep -q "GC-SUMMARY" /tmp/gc_cause_logger_out.txt \
+	  && echo "PASS: gc-cause-logger" \
+	  || { cat /tmp/gc_cause_logger_out.txt; echo "FAIL: gc-cause-logger"; exit 1; }
+
+clean:
+	rm -f $(TARGETS) Demo.class

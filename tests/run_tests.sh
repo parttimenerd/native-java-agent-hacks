@@ -138,6 +138,84 @@ run_check "system-gc-guard: jcmd GC.run blocked, zero collections ran" \
     "DEMO-PASS" \
     make -C "$REPO/experiments/system-gc-guard" test
 
+# ── experiments/gc-cause-logger ────────────────────────────────────────────────
+echo "[experiments/gc-cause-logger]"
+run_check "gc-cause-logger: native GC summary bridge returns collector stats" \
+    "GC-SUMMARY" \
+    make -C "$REPO/experiments/gc-cause-logger" test
+
+# ── experiments/oom-notifier ───────────────────────────────────────────────────
+echo "[experiments/oom-notifier]"
+run_check "oom-notifier: OutOfMemoryError observed via JVMTI exception event" \
+    "OOM-NOTIFIER count=" \
+    make -C "$REPO/experiments/oom-notifier" test
+
+# ── experiments/redefine-watcher ───────────────────────────────────────────────
+echo "[experiments/redefine-watcher]"
+run_check "redefine-watcher: class lifecycle sentinel reports policy boundary" \
+    "WATCHER-SUMMARY" \
+    make -C "$REPO/experiments/redefine-watcher" test
+
+# ── experiments/explicit-gc-rate-limiter ───────────────────────────────────────
+echo "[experiments/explicit-gc-rate-limiter]"
+run_check "explicit-gc-rate-limiter: second jcmd GC.run suppressed inside cooldown" \
+    "RATE-LIMITER allowed=1 blocked=1" \
+    make -C "$REPO/experiments/explicit-gc-rate-limiter" test
+
+# ── experiments/system-gc-interceptor ──────────────────────────────────────────
+echo "[experiments/system-gc-interceptor]"
+run_check "system-gc-interceptor: System.gc and Runtime.gc intercepted via Method* patch" \
+    "SYSTEM-GC-INTERCEPTOR systemCalls=1 runtimeCalls=1" \
+    make -C "$REPO/experiments/system-gc-interceptor" test
+
+# ── experiments/gc-phase-tracer ────────────────────────────────────────────────
+echo "[experiments/gc-phase-tracer]"
+run_check "gc-phase-tracer: G1 heap/vm-op tracer observed GC entry points" \
+    "GC-PHASE-TRACER" \
+    make -C "$REPO/experiments/gc-phase-tracer" test
+
+# ── experiments/heap-dump-redactor ─────────────────────────────────────────────
+echo "[experiments/heap-dump-redactor]"
+run_check "heap-dump-redactor: GC.heap_dump replaced with sanitized placeholder artifact" \
+    "HEAP-DUMP-REDACTOR redacted=1 requestedExists=false redactedExists=true hasMagic=true hasNote=true" \
+    make -C "$REPO/experiments/heap-dump-redactor" test
+
+# ── experiments/class-init-tracer ──────────────────────────────────────────────
+echo "[experiments/class-init-tracer]"
+run_check "class-init-tracer: observe-only class lifecycle summary exposed to Java" \
+    "CLASS-INIT-TRACER" \
+    make -C "$REPO/experiments/class-init-tracer" test
+
+# ── experiments/structured-jvm-log-bridge ──────────────────────────────────────
+echo "[experiments/structured-jvm-log-bridge]"
+run_check "structured-jvm-log-bridge: defaultStream writes bridged back to Java with structure" \
+    "STRUCTURED-JVM-LOG-BRIDGE" \
+    make -C "$REPO/experiments/structured-jvm-log-bridge" test
+
+# ── experiments/heap-dumper-seam-probe ─────────────────────────────────────────
+echo "[experiments/heap-dumper-seam-probe]"
+run_check "heap-dumper-seam-probe: lower VM_HeapDumper::doit seam observed during real dump" \
+    "HEAP-DUMPER-SEAM-PROBE calls=1 exists=true" \
+    make -C "$REPO/experiments/heap-dumper-seam-probe" test
+
+# ── experiments/heap-dumper-sanitizer ─────────────────────────────────────────
+echo "[experiments/heap-dumper-sanitizer]"
+run_check "heap-dumper-sanitizer: dump_field_value seam zeroes field payloads while preserving a real dump" \
+    "HEAP-DUMPER-SANITIZER calls=" \
+    make -C "$REPO/experiments/heap-dumper-sanitizer" test
+
+# ── experiments/attach-audit ───────────────────────────────────────────────────
+echo "[experiments/attach-audit]"
+run_check "attach-audit: selected attach/jcmd dcmds audited without changing behavior" \
+    "ATTACH-AUDIT total=5" \
+    make -C "$REPO/experiments/attach-audit" test
+
+# ── experiments/jfr-start-policy-guard ─────────────────────────────────────────
+echo "[experiments/jfr-start-policy-guard]"
+run_check "jfr-start-policy-guard: JFR.start dropped by policy" \
+    "JFR-START-POLICY-GUARD blockedStarts=2" \
+    make -C "$REPO/experiments/jfr-start-policy-guard" test
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
