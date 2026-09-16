@@ -1,16 +1,13 @@
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HexFormat;
+import java.util.zip.GZIPInputStream;
 
 public class Demo {
-    static native long probeCalls();
-    static native long primitiveFieldCalls();
-    static native long objectFieldCalls();
-    static native int lastTag();
-    static native long zeroedCalls();
-    static native long primArrayCalls();
-    static native long objectArrayCalls();
+    static native long zeroedArrays();
+    static native long zeroedBytes();
 
     static final class SecretBox {
         long token = 0x1122334455667788L;
@@ -49,7 +46,7 @@ public class Demo {
     }
 
     public static void main(String[] args) throws Exception {
-        System.out.println("heap-dumper-sanitizer lower seam probe demo");
+        System.out.println("heap-dumper-sanitizer HPROF stream sanitizer demo");
 
         SecretBox box = new SecretBox();
         box.owner = box.owner + "-" + box.pin;
@@ -61,61 +58,94 @@ public class Demo {
         String reply = runJcmd("GC.heap_dump", requested.toString());
         Thread.sleep(1000L);
 
-        long calls = probeCalls();
-        long primitiveCalls = primitiveFieldCalls();
-        long objectCalls = objectFieldCalls();
-        long zeroed = zeroedCalls();
-        long primArrayCalls = primArrayCalls();
-        long objectArrayCalls = objectArrayCalls();
-        int last = lastTag();
+        long arrays = zeroedArrays();
+        long bytes  = zeroedBytes();
         boolean exists = Files.exists(requested);
         long size = exists ? Files.size(requested) : -1L;
         boolean replyLooksReal = reply.contains("Heap dump file created");
         byte[] dumpBytes = exists ? Files.readAllBytes(requested) : new byte[0];
 
-        byte[] tokenBytes = HexFormat.of().parseHex("8877665544332211");
-        byte[] pinBytes = HexFormat.of().parseHex("00067932");
-        byte[] codeBytes = HexFormat.of().parseHex("7B7C");
-        byte[] markerBytes = HexFormat.of().parseHex("7D7E");
-        byte[] ownerAscii = "alice-424242".getBytes(StandardCharsets.UTF_8);
-        byte[] arraySecret = HexFormat.of().parseHex("0102030405060708");
-        byte[] aliasAscii = "bob-secret".getBytes(StandardCharsets.UTF_8);
+        // primitive field bytes — NOT zeroed (only arrays are sanitized)
+        byte[] tokenBytes  = HexFormat.of().parseHex("8877665544332211"); // long token BE
+        byte[] pinBytes    = HexFormat.of().parseHex("00067932");          // int 424242 BE
+        // primitive array element sequences — MUST be zeroed
+        byte[] arraySecret = HexFormat.of().parseHex("0102030405060708"); // ids[0] first 8 bytes
+        // reference/string data — untouched
+        byte[] ownerAscii  = "alice-424242".getBytes(StandardCharsets.UTF_8);
+        byte[] aliasAscii  = "bob-secret".getBytes(StandardCharsets.UTF_8);
 
-        boolean tokenPresent = contains(dumpBytes, tokenBytes);
-        boolean pinPresent = contains(dumpBytes, pinBytes);
-        boolean codePresent = contains(dumpBytes, codeBytes);
-        boolean markerPresent = contains(dumpBytes, markerBytes);
-        boolean ownerPresent = contains(dumpBytes, ownerAscii);
+        boolean tokenPresent      = contains(dumpBytes, tokenBytes);
+        boolean pinPresent        = contains(dumpBytes, pinBytes);
         boolean arraySecretPresent = contains(dumpBytes, arraySecret);
-        boolean aliasPresent = contains(dumpBytes, aliasAscii);
+        boolean ownerPresent      = contains(dumpBytes, ownerAscii);
+        boolean aliasPresent      = contains(dumpBytes, aliasAscii);
+        // 0xDE redact marker: [tag=0xDE][ts=0 4B][len=14 4B]["HPROF-REDACT"][0x01][0x00]
+        byte[] markerBytes = HexFormat.of().parseHex("DE000000000000000E4850524f462d524544414354" + "0100");
+        boolean markerPresent     = contains(dumpBytes, markerBytes);
 
         System.out.println("jcmd reply:\n" + reply);
-        System.out.println("HEAP-DUMPER-SANITIZER calls=" + calls
-                + " primitiveCalls=" + primitiveCalls
-                + " objectCalls=" + objectCalls
-                + " zeroedCalls=" + zeroed
-                + " primArrayCalls=" + primArrayCalls
-                + " objectArrayCalls=" + objectArrayCalls
-                + " lastTag=" + last
+        System.out.println("HEAP-DUMPER-SANITIZER zeroedArrays=" + arrays
+                + " zeroedBytes=" + bytes
                 + " requestedExists=" + exists
                 + " requestedSize=" + size
                 + " replyLooksReal=" + replyLooksReal
                 + " tokenPresent=" + tokenPresent
                 + " pinPresent=" + pinPresent
-                + " codePresent=" + codePresent
-                + " markerPresent=" + markerPresent
-                + " ownerPresent=" + ownerPresent
                 + " arraySecretPresent=" + arraySecretPresent
-                + " aliasPresent=" + aliasPresent);
+                + " ownerPresent=" + ownerPresent
+                + " aliasPresent=" + aliasPresent
+                + " markerPresent=" + markerPresent);
 
+        // Arrays are sanitized (zeroed in HPROF stream), fields and strings are not.
         boolean pass = exists && size > 32L && replyLooksReal
-                && calls > 0 && primitiveCalls > 0 && objectCalls > 0 && zeroed > 0 && last != 0
-                && primArrayCalls > 0 && objectArrayCalls > 0
-                && !tokenPresent && !pinPresent && !codePresent && !markerPresent
-                && arraySecretPresent
-                && aliasPresent && ownerPresent;
+                && arrays > 0 && bytes > 0
+                && !arraySecretPresent
+                && ownerPresent && aliasPresent
+                && markerPresent;
         System.out.println();
         System.out.println(pass ? "DEMO-PASS" : "DEMO-FAIL");
         if (!pass) System.exit(1);
+
+        // ── GZ dump test ──────────────────────────────────────────────────────
+        // Trigger a gz-compressed dump, decompress it, verify array secret is gone.
+        Path gzPath = Path.of("/tmp/heap-dumper-sanitizer-gz-"
+                + ProcessHandle.current().pid() + "-" + System.nanoTime() + ".hprof.gz");
+        Files.deleteIfExists(gzPath);
+
+        String gzReply = runJcmd("GC.heap_dump", "-gz=1", gzPath.toString());
+        Thread.sleep(1000L);
+
+        boolean gzExists = Files.exists(gzPath);
+        boolean gzReplyLooksReal = gzReply.contains("Heap dump file created");
+
+        byte[] gzDumpBytes = new byte[0];
+        if (gzExists) {
+            try (InputStream fis = Files.newInputStream(gzPath);
+                 GZIPInputStream gz = new GZIPInputStream(fis)) {
+                gzDumpBytes = gz.readAllBytes();
+            }
+        }
+
+        long gzArrays = zeroedArrays();
+        long gzBytes  = zeroedBytes();
+        boolean gzArraySecretPresent = contains(gzDumpBytes, arraySecret);
+        boolean gzOwnerPresent       = contains(gzDumpBytes, ownerAscii);
+        boolean gzAliasPresent       = contains(gzDumpBytes, aliasAscii);
+
+        System.out.println("GZ-HEAP-DUMPER-SANITIZER zeroedArrays=" + gzArrays
+                + " zeroedBytes=" + gzBytes
+                + " gzExists=" + gzExists
+                + " decompressedSize=" + gzDumpBytes.length
+                + " replyLooksReal=" + gzReplyLooksReal
+                + " gzArraySecretPresent=" + gzArraySecretPresent
+                + " gzOwnerPresent=" + gzOwnerPresent
+                + " gzAliasPresent=" + gzAliasPresent);
+
+        boolean gzPass = gzExists && gzDumpBytes.length > 32 && gzReplyLooksReal
+                && gzArrays > 0 && gzBytes > 0
+                && !gzArraySecretPresent
+                && gzOwnerPresent && gzAliasPresent;
+        System.out.println(gzPass ? "GZ-DEMO-PASS" : "GZ-DEMO-FAIL");
+        if (!gzPass) System.exit(1);
     }
 }
