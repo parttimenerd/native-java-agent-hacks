@@ -13,7 +13,7 @@
  */
 
 #include "hotpatch/hotpatch.h"
-#include "hotpatch/slot_descriptors.h"
+#include "slots.h"
 
 #include <jvmti.h>
 #include <jni.h>
