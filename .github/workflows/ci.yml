@@ -18,7 +18,6 @@ jobs:
         with:
           java-version: '25'
           distribution: 'sapmachine'
-          cache: 'maven'
 
       - name: Install Node.js (for math-live Playwright tests)
         uses: actions/setup-node@v4

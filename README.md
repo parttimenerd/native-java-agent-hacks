@@ -86,6 +86,54 @@ Overhead: ~10 µs per call. Only works in interpreted mode.
 
 ---
 
+## Framework: hotpatch.h and AgentContext
+
+All `experiments/` agents share a small header-only library in [`hotpatch/`](hotpatch/).
+
+### `hp::VtablePatch` / `hp::InstanceVtablePatch`
+
+Low-level primitives to patch one vtable slot and revert it. Use directly only when you need multi-try logic or dynamic per-call lifecycle (e.g., a per-dump inner patch).
+
+### `hp::AgentContext` (fluent RAII wrapper)
+
+Eliminates JVMTI boilerplate. A typical agent's `Agent_OnLoad` becomes:
+
+```cpp
+static hp::AgentContext g_ctx;
+static orig_fn_t        g_orig;
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
+    jint rc = g_ctx.init(vm, options, "my-agent")
+        .patch<orig_fn_t>(hp::slots::SOME_SLOT, replacement_fn)
+        .natives("LDemo;", kNatives, N)
+        .on_death([] { HP_INFO("my-agent: reverted (%llu calls)", g_count.load()); })
+        .commit();
+    if (rc == JNI_OK)
+        g_orig = (orig_fn_t)g_ctx.patches_[0].orig_fn;
+    return rc;
+}
+```
+
+`init()` acquires the JVMTI env and parses the log-level option. `commit()` installs the patches, registers the ClassPrepare listener for `RegisterNatives`, and sets up the VMDeath cleanup. Everything reverts automatically.
+
+> **Note:** `AgentContext` is only compiled when `<jvmti.h>` is included **before** `"hotpatch/hotpatch.h"`.
+
+### Slot descriptors: `hotpatch/slots/` + per-experiment `slots.h`
+
+Each experiment carries a thin `slots.h` next to its `.cpp` that includes only the sub-headers it needs:
+
+```
+experiments/system-gc-guard/slots.h  →  #include "hotpatch/slots/system_gc.h"
+experiments/attach-audit/slots.h     →  #include "hotpatch/slots/system_gc.h"
+                                         #include "hotpatch/slots/heap_dump.h"
+                                         #include "hotpatch/slots/thread_dump.h"
+                                         #include "hotpatch/slots/jfr.h"
+```
+
+Sub-headers in `hotpatch/slots/` group descriptors by vtable class (one file per class). The aggregator `hotpatch/slot_descriptors.h` re-exports all 25 slots and is used only by the bulk-verification test in `hotpatch/hotpatch_test.cpp`.
+
+---
+
 ## Agents
 
 Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux amd64 (needs porting: replace Mach-O symbol scan + `vm_protect` with ELF/`mprotect` equivalents) · **🔬** = JVMTI-only, more portable but still JDK-version-specific
@@ -125,6 +173,12 @@ Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux amd64 (nee
 | [experiments/heap-dumper-seam-probe/](experiments/heap-dumper-seam-probe/) | Prove the lower `VM_HeapDumper::doit()` VM-op seam fires during a real heap dump | Shared-vtable patch on `VM_HeapDumper::doit()`, forwarding to the original while counting/logging before+after | 🍎 | `jcmd GC.heap_dump /tmp/x.hprof` still writes a real dump while the probe reports `calls=1` | Validates a lower heap-dump seam before attempting dumper-level sanitization | Observe-only for now; does not yet suppress or rewrite the HPROF |
 | [experiments/heap-dumper-sanitizer/](experiments/heap-dumper-sanitizer/) | Zero primitive array element bytes in the HPROF stream before they reach disk, while preserving the object graph, strings, and scalar fields | `VtablePatch` on `VM_HeapDumper::doit()` (outer hook) + global `VtablePatch` on `FileWriter::write_buf` (byte-stream hook); per-`FileWriter` HPROF state machine zeros every `PRIM_ARRAY_DUMP` element in-buffer | 🍎 | `jcmd GC.heap_dump` produces a real HPROF; `arraySecretPresent=false`, `ownerPresent=true`, `aliasPresent=true`; dump parses cleanly in hprof-analyzer / Eclipse MAT | True in-stream primitive-array redaction without heap mutation or assembly patching; verified against [hprof-analyzer](https://github.com/parttimenerd/hprof-analyzer) `redact` as reference | Scalar instance fields are not zeroed; `__DATA_CONST` vtable patching requires `vm_protect(RWX)` (fails under locked-down SIP) |
 | [experiments/jfr-start-policy-guard/](experiments/jfr-start-policy-guard/) | Refuse operator-triggered `JFR.start` requests | Shared-vtable patch on the concrete JFR.start DCmd vtable, dropping the call before recorder logic runs | 🍎 | `jcmd JFR.start` reports success but no recording is actually started | Enforce a simple JFR perimeter policy without bytecode changes or debugger APIs | Current MVP is deny-all for start and does not yet inspect individual arguments |
+| [experiments/jfr-throttle-override/](experiments/jfr-throttle-override/) | Pin JFR event throttler windows to maximum sample count — disabling adaptive rate limiting | Vtable patch on `JfrEventThrottler::next_window_params()` (slot 3); replacement returns `{1_000_000, 1ms}` every window | 🍎 | With a throttled JFR event active, every event fires unthrottled while the original window populations are logged to stderr | Reveals the adaptive-sampler feedback loop; educational baseline before tuning throttling parameters | Replaces the adaptive rate globally — all throttled JFR events in the process |
+| [experiments/heap-dump-hijack/](experiments/heap-dump-hijack/) | Replace the real `jcmd GC.heap_dump` dump with a fake HPROF header and return without pausing the JVM | Vtable patch on `HeapDumpDCmd::execute()` (slot 2); writes a synthetic HPROF header to `/tmp/fake_heap.hprof` | 🍎 | `jcmd GC.heap_dump /tmp/real.hprof` returns success; only `/tmp/fake_heap.hprof` (a valid HPROF stub) exists | Demonstrates how a rogue agent can hijack heap-dump output; useful as a negative-control baseline | Fake HPROF is not a complete dump — only the file header is written |
+| [experiments/jit-logger/](experiments/jit-logger/) | Log every C2 JIT compilation: class, method, BCI, and install flag | Vtable patch on `C2Compiler::compile_method()` (slot 4); forwards to the original after logging | 🍎 | Watch every tier-4 compilation decision stream to stderr while the app runs normally | Reveals the single vtable slot through which all C2 compilations flow — baseline for future compile-time interventions | C2-only; Graal or C1-only compilations are not captured |
+| [experiments/memory-pool-faker/](experiments/memory-pool-faker/) | Make JMX / monitoring tools see near-zero Eden space used | Vtable patch on `G1EdenPool::get_memory_usage()` (slot 4); divides real used/committed by 100 | 🍎 | `MemoryMXBean` / `GarbageCollectorMXBean` / Grafana agent see G1 Eden ≈ 0 while real usage is logged to stderr | Demonstrates JMX pool reporting as a single vtable point; starting point for pool metric injection | G1-only; metrics from GC logs and JFR remain accurate |
+| [experiments/thread-dump-spy/](experiments/thread-dump-spy/) | Log every thread dump event (jstack, jcmd, MXBean) with the requesting thread | Vtable patch on `VM_ThreadDump::doit()` (slot 0); forwards to original while emitting a one-line audit record | 🍎 | Every thread dump logs `[thread-dump-spy] seq=N triggered-by=<thread>` to stderr while the dump proceeds normally | Proves that all JDK tooling thread-snapshot paths funnel through one VM-op vtable slot | Observe-only; does not intercept the dump content |
+| [experiments/exception-suppressor/](experiments/exception-suppressor/) | Make threads immune to async exception delivery (Thread.stop(), OOM injection, JVMTI AsyncException) | Vtable patch on `AsyncExceptionHandshake::do_thread()` (slot 0); silently drops the handshake | 🍎 | `Thread.stop()` targets a thread; thread keeps running while delivery is logged to stderr | Shows the single vtable slot controlling async exception delivery — counter-example for suspend-immunity | ⚠️ Suppressing OOM exceptions causes threads to hang; suppressing ThreadDeath makes threads un-stoppable |
 
 ---
 
