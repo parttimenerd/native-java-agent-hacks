@@ -205,11 +205,12 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
             uint32_t idx = buckets[b];
             if (idx == 0) continue;
             for (;;) {
+                if (idx < symoffset) break;  // malformed table guard
                 const ElfW(Sym)& sym = symtab[idx];
                 uint32_t hash_val = chains[idx - symoffset];
                 const char* sname = strtab + sym.st_name;
-                if (sname[0] == '_') sname++;
-                if (sym.st_value != 0 && strcmp(sname, c->want) == 0) {
+                // (no stripping on Linux — ELF symbols are already _ZTV... matching want's _ZTV...)
+                if (sym.st_shndx != SHN_UNDEF && sym.st_value != 0 && strcmp(sname, c->want) == 0) {
                     c->result = (void*)(info->dlpi_addr + sym.st_value);
                     return 1; // stop iteration
                 }
