@@ -14,6 +14,7 @@
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
 
+#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
 #include <jvmti.h>
 #include <jni.h>
