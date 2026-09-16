@@ -893,10 +893,10 @@ private:
  *           .commit();
  *   }
  *
- * The VMDeath and ClassPrepare callbacks are static functions that reach g_ctx
- * by name — each agent TU defines `static hp::AgentContext g_ctx` at file scope,
- * and the callbacks are instantiated in that same TU via the header-only include.
- * This is the coupling mechanism.
+ * The VMDeath and ClassPrepare callbacks are static functions that retrieve the
+ * AgentContext* via JVMTI environment-local storage (set by commit()).  No file-
+ * scope globals or extern declarations are needed — the pointer travels through
+ * the jvmtiEnv itself.  Agents may name their context anything they like.
  *
  * If any step fails, ok() is false and subsequent calls are no-ops.
  * commit() reverts any patches applied so far and returns JNI_ERR on failure.
@@ -968,9 +968,8 @@ struct AgentContext {
     AgentContext& on_death(std::function<void()> fn) {
         if (!ok_) return *this;
         if (ndeath_ >= detail::kMaxDeathCbs) {
-            HP_ERR("%s: too many on_death callbacks (max %d)", name_, detail::kMaxDeathCbs);
-            ok_ = false;
-            return *this;
+            HP_ERR("%s: too many on_death callbacks (max %d) — ignoring extra", name_, detail::kMaxDeathCbs);
+            return *this;  // cosmetic callback overflow: warn and drop, don't abort
         }
         death_cbs_[ndeath_++] = std::move(fn);
         return *this;
@@ -982,6 +981,10 @@ struct AgentContext {
             return JNI_ERR;
         }
         if (!jvmti_) return JNI_ERR;
+
+        // Store this pointer in JVMTI env-local storage so static callbacks can reach it
+        // without file-scope globals or extern declarations.
+        jvmti_->SetEnvironmentLocalStorage(this);
 
         jvmtiEventCallbacks cbs{};
         cbs.ClassPrepare = _on_class_prepare;
@@ -1007,26 +1010,34 @@ struct AgentContext {
     jvmtiEnv* jvmti() const { return jvmti_; }
 
 private:
+    static AgentContext* _from_env(jvmtiEnv* jvmti) {
+        void* p = nullptr;
+        jvmti->GetEnvironmentLocalStorage(&p);
+        return static_cast<AgentContext*>(p);
+    }
+
     static void JNICALL _on_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni,
                                           jthread, jclass klass) {
-        extern hp::AgentContext g_ctx;
+        AgentContext* ctx = _from_env(jvmti);
+        if (!ctx) return;
         char* sig = nullptr;
         if (jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
             return;
-        for (int i = 0; i < g_ctx.nnative_; i++) {
-            if (strcmp(sig, g_ctx.natives_[i].class_sig) == 0) {
+        for (int i = 0; i < ctx->nnative_; i++) {
+            if (strcmp(sig, ctx->natives_[i].class_sig) == 0) {
                 jni->RegisterNatives(klass,
-                                     g_ctx.natives_[i].methods,
-                                     g_ctx.natives_[i].count);
+                                     ctx->natives_[i].methods,
+                                     ctx->natives_[i].count);
             }
         }
         jvmti->Deallocate((unsigned char*)sig);
     }
 
-    static void JNICALL _on_vm_death(jvmtiEnv*, JNIEnv*) {
-        extern hp::AgentContext g_ctx;
-        g_ctx.revert_all();
-        for (int i = 0; i < g_ctx.ndeath_; i++) g_ctx.death_cbs_[i]();
+    static void JNICALL _on_vm_death(jvmtiEnv* jvmti, JNIEnv*) {
+        AgentContext* ctx = _from_env(jvmti);
+        if (!ctx) return;
+        ctx->revert_all();
+        for (int i = 0; i < ctx->ndeath_; i++) ctx->death_cbs_[i]();
     }
 };
 
