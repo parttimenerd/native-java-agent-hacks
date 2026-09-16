@@ -136,6 +136,54 @@ g_orig_jfr_start   = g_ctx.add_patch<execute_fn_t>(hp::slots::JFR_START_DCMD_EXE
 
 No separate `VtablePatch` globals, no separate cast lines.
 
+## Safe mode — always-runtime slot detection
+
+### Problem
+
+`VtablePatch::apply(lib, vtable_sym, slot, replacement)` — the raw-slot overload — trusts the hardcoded slot number without verification. If the slot number is wrong (different JVM build, platform, or future version), it silently patches the wrong function pointer, producing undefined behavior rather than a clean failure.
+
+The `VtableSlot`-based overload (`apply(VtableSlot, replacement)`) already calls `find_vtable_slot()`, which does runtime symbol scan. But nothing prevents agents from accidentally using the raw overload, and the slot-number stored in `VtableSlot.expected_slot` is still used as a fast-path shortcut that could be wrong.
+
+### Design
+
+**Safe mode is the default.** The framework never patches a slot based solely on a hardcoded number.
+
+#### `VtablePatch::apply` raw-slot overload — remove or gate
+
+The raw-slot `apply(lib, vtable_sym, slot, replacement)` is either:
+- **Removed** from the public API (preferred — no accidental use), or
+- **Gated** behind `#define HP_ALLOW_RAW_SLOT` for tests/debugging.
+
+All agent-facing code goes through `apply(VtableSlot, replacement)`, which always resolves via `find_vtable_slot()`.
+
+#### `find_vtable_slot` — strict mode on mismatch
+
+Current behavior: if `base[expected_slot] != method_addr`, scan and auto-recover (return different slot with a warning).
+
+Safe-mode behavior:
+- **Strict**: if scan finds the method at a different slot, patch that slot and emit `HP_INFO` (auto-recovery, same as now). This is still safe because we confirmed the correct method address.
+- **Unsafe / unrecoverable**: if the method symbol itself is not found (`find_symbol` returns null), return -1 and refuse to patch. Never fall back to using the hardcoded slot number blindly.
+
+The key invariant: **we always verify that `vtable[slot] == expected_method_addr` before patching**. If we cannot verify (symbol not found, scan failed), we do not patch.
+
+#### `AgentContext::add_patch` — propagates failure cleanly
+
+`add_patch<Fn>(slot_desc, replacement)` calls `apply(slot_desc, replacement)`. If `find_vtable_slot` returns -1 (symbol not found or slot drift unrecoverable), `apply` returns false, `ok()` goes false, and `Agent_OnLoad` returns `JNI_ERR`. The JVM loads cleanly without the agent rather than running with a corrupt vtable.
+
+#### `VtableSlot.expected_slot` — hint, not ground truth
+
+The `expected_slot` field is retained as an optimization hint: `find_vtable_slot` checks it first (O(1) fast path). If it matches, great. If not, it scans. The field is never used to patch without verification. This means the hardcoded slot numbers in `slot_descriptors.h` can be approximate on new platforms — they will auto-correct at runtime.
+
+#### Startup slot audit (optional, enabled via `verbose`)
+
+When `g_log_level >= 2` (verbose), `AgentContext::init()` runs `find_vtable_slot()` for every slot the agent will patch and logs the result before any patch is applied. This makes startup safe-mode verification visible in logs without affecting normal operation.
+
+### What does NOT change
+
+- `InstanceVtablePatch` — already allocates a copy of the vtable and patches into that; no raw-slot safety concern.
+- `InlinePatch` — patches a specific function address, not a slot number; safety is different (target address verified by `find_symbol`).
+- `find_vtable_slot` auto-recovery behavior — still scans and recovers if slot drifted. Safe mode does not make the framework more rigid; it makes it fail-safe when verification is impossible.
+
 ## `TypedPatch<Fn>` (internal)
 
 `AgentContext::add_patch` stores patches as `hp::VtablePatch` internally but exposes the typed original via the return value. No public `TypedPatch` type is needed; the pattern is:
@@ -218,3 +266,5 @@ Estimated ~30 agents. Each is updated to:
 - `system-gc-guard` (typical single-patch) reduces from ~115 lines to ~60 lines.
 - `hotpatch.h` compiles without error on x86_64 Linux and aarch64 Linux (CI or manual check).
 - `common.mk` produces `.so` on Linux, `.dylib` on macOS via `$(LIB_EXT)`.
+- **Safe mode**: no agent can patch a slot without runtime symbol verification. If a symbol is not found, `Agent_OnLoad` returns `JNI_ERR` cleanly. No silent wrong-slot patches.
+- **Safe mode test**: a test that passes a VtableSlot with a wrong `expected_slot` number still patches the correct slot (auto-recovery). A test that passes a nonexistent `method_sym` fails with `JNI_ERR` and does not patch.
