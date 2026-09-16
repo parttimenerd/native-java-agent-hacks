@@ -23,6 +23,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <atomic>
@@ -90,7 +91,7 @@ static const JfrSamplerParams& replacement_next_window_params(
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply("libjvm", "__ZTV17JfrEventThrottler", 3,
+    if (!g_patch.apply(hp::slots::JFR_EVENT_THROTTLER_NEXT_WINDOW,
                        (void*)replacement_next_window_params)) {
         HP_ERR("jfr-throttle-override: vtable patch failed");
         return 1;

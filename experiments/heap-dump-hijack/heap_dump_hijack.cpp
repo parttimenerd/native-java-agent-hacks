@@ -17,6 +17,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <stdio.h>
@@ -58,7 +59,7 @@ static void replacement_execute(void* /*self*/, DCmdSource /*source*/, JavaThrea
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply("libjvm", "__ZTV12HeapDumpDCmd", 2,
+    if (!g_patch.apply(hp::slots::HEAPDUMP_DCMD_EXECUTE,
                        (void*)replacement_execute)) {
         HP_ERR("heap-dump-hijack: vtable patch failed");
         return 1;

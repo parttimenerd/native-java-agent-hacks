@@ -20,6 +20,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <atomic>
@@ -43,7 +44,7 @@ static void replacement_do_thread(void* self, Thread* thread) {
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply("libjvm", "__ZTV23AsyncExceptionHandshake", 0,
+    if (!g_patch.apply(hp::slots::ASYNC_EXCEPTION_DO_THREAD,
                        (void*)replacement_do_thread)) {
         HP_ERR("exception-suppressor: vtable patch failed");
         return 1;
