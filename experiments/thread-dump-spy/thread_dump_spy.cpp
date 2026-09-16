@@ -17,10 +17,10 @@
  * Category: 🎓 Educational
  */
 
+#include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
 #include "slots.h"
 
-#include <jvmti.h>
 #include <atomic>
 
 using doit_fn_t = void(*)(void* self);

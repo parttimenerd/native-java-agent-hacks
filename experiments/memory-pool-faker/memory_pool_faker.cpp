@@ -18,10 +18,10 @@
  * Category: 🎉 Fun
  */
 
+#include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
 #include "slots.h"
 
-#include <jvmti.h>
 #include <atomic>
 
 // ── MemoryUsage layout (from memoryUsage.hpp) ─────────────────────────────────
