@@ -289,12 +289,12 @@ inline const VtableSlot JFR_EVENT_THROTTLER_NEXT_WINDOW = {
 
 // ── G1EdenPool ────────────────────────────────────────────────────────────────
 // ← used by experiments/memory-pool-faker
-inline const VtableSlot G1EDEN_POOL_USED_IN_BYTES = {
+inline const VtableSlot G1EDEN_POOL_GET_MEMORY_USAGE = {
     "libjvm",
     "__ZTV10G1EdenPool",
-    5,
-    "__ZN10G1EdenPool13used_in_bytesEv",
-    "G1EdenPool::used_in_bytes()"
+    4,
+    "__ZN10G1EdenPool16get_memory_usageEv",
+    "G1EdenPool::get_memory_usage()"
 };
 
 // ── All slots (for bulk verification) ─────────────────────────────────────────
@@ -324,7 +324,7 @@ inline const VtableSlot ALL_SLOTS[] = {
     C2COMPILER_COMPILE_METHOD,
     VM_THREADDUMP_DOIT,
     JFR_EVENT_THROTTLER_NEXT_WINDOW,
-    G1EDEN_POOL_USED_IN_BYTES,
+    G1EDEN_POOL_GET_MEMORY_USAGE,
 };
 
 inline constexpr int N_ALL_SLOTS = 25;
