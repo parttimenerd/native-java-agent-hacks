@@ -263,8 +263,8 @@ inline const VtableSlot C2COMPILER_COMPILE_METHOD = {
     "libjvm",
     "__ZTV10C2Compiler",
     4,
-    "__ZN10C2Compiler14compile_methodEP6ciEnvP8ciMethodibbP12DirectiveSet",
-    "C2Compiler::compile_method(ciEnv*, ciMethod*, int, bool, bool, DirectiveSet*)"
+    "__ZN10C2Compiler14compile_methodEP5ciEnvP8ciMethodibP12DirectiveSet",
+    "C2Compiler::compile_method(ciEnv*, ciMethod*, int, bool, DirectiveSet*)"
 };
 
 // ── VM_ThreadDump ─────────────────────────────────────────────────────────────
@@ -283,7 +283,7 @@ inline const VtableSlot JFR_EVENT_THROTTLER_NEXT_WINDOW = {
     "libjvm",
     "__ZTV17JfrEventThrottler",
     3,
-    "__ZN17JfrEventThrottler18next_window_paramsERK16JfrSamplerWindowRK16JfrSamplerParams",
+    "__ZN17JfrEventThrottler18next_window_paramsEPK16JfrSamplerWindow",
     "JfrEventThrottler::next_window_params(...)"
 };
 
@@ -292,8 +292,8 @@ inline const VtableSlot JFR_EVENT_THROTTLER_NEXT_WINDOW = {
 inline const VtableSlot G1EDEN_POOL_USED_IN_BYTES = {
     "libjvm",
     "__ZTV10G1EdenPool",
-    4,
-    "__ZNK10G1EdenPool13used_in_bytesEv",
+    5,
+    "__ZN10G1EdenPool13used_in_bytesEv",
     "G1EdenPool::used_in_bytes()"
 };
 

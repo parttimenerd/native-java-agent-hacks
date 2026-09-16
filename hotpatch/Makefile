@@ -21,7 +21,7 @@ test: hotpatch_test libhotpatch_test.$(LIB_EXT)
 	    > /tmp/hotpatch_agent_test.out 2>&1; \
 	  java_exit=$$?; \
 	  cat /tmp/hotpatch_agent_test.out | grep -v "^openjdk\|^OpenJDK\|^Sapmachine\|^SapMachine"; \
-	  if [ $$java_exit -ne 0 ] || grep -q "FAILED\|Results:.*failed" /tmp/hotpatch_agent_test.out; then \
+	  if [ $$java_exit -ne 0 ] || grep -q "\[FAIL\]" /tmp/hotpatch_agent_test.out; then \
 	    echo "SLOT DESCRIPTOR TESTS FAILED (java exit=$$java_exit)"; exit 1; \
 	  fi
 
