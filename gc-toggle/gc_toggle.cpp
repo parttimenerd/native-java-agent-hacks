@@ -30,6 +30,7 @@
  * Verified on: SapMachine 25 aarch64 macOS.
  */
 
+#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
 #include "../hotpatch/slot_descriptors.h"
 
