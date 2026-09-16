@@ -1,18 +1,18 @@
 include ../../common.mk
 
-TARGETS = libattach_audit.dylib
+TARGETS = libattach_audit.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libattach_audit.dylib: attach_audit.cpp
+libattach_audit.$(LIB_EXT): attach_audit.cpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
 Demo.class: Demo.java
 	javac Demo.java
 
-test: libattach_audit.dylib Demo.class
-	@java -agentpath:$(CURDIR)/libattach_audit.dylib -cp . Demo > /tmp/attach_audit_out.txt 2>&1 \
+test: libattach_audit.$(LIB_EXT) Demo.class
+	@java -agentpath:$(CURDIR)/libattach_audit.$(LIB_EXT) -cp . Demo > /tmp/attach_audit_out.txt 2>&1 \
 	  || { cat /tmp/attach_audit_out.txt; echo "FAIL: attach-audit (demo exit)"; exit 1; }
 	@grep -q "DEMO-PASS" /tmp/attach_audit_out.txt \
 	  && grep -q "ATTACH-AUDIT total=5" /tmp/attach_audit_out.txt \

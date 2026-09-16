@@ -1,25 +1,25 @@
 include ../../common.mk
 
-TARGETS = libstructured_jvm_log_bridge.dylib
+TARGETS = libstructured_jvm_log_bridge.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libstructured_jvm_log_bridge.dylib: structured_jvm_log_bridge.cpp
+libstructured_jvm_log_bridge.$(LIB_EXT): structured_jvm_log_bridge.cpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
 Demo.class: Demo.java
 	javac Demo.java
 
-test: libstructured_jvm_log_bridge.dylib Demo.class
+test: libstructured_jvm_log_bridge.$(LIB_EXT) Demo.class
 	@echo "=== structured-jvm-log-bridge: defaultStream::write bridge ==="
-	java -agentpath:$(CURDIR)/libstructured_jvm_log_bridge.dylib \
+	java -agentpath:$(CURDIR)/libstructured_jvm_log_bridge.$(LIB_EXT) \
 	     -Xlog:gc=info:stderr \
 	     -XX:+PrintCompilation \
 	     -cp . Demo 2>&1
 
-check: libstructured_jvm_log_bridge.dylib Demo.class
-	@java -agentpath:$(CURDIR)/libstructured_jvm_log_bridge.dylib \
+check: libstructured_jvm_log_bridge.$(LIB_EXT) Demo.class
+	@java -agentpath:$(CURDIR)/libstructured_jvm_log_bridge.$(LIB_EXT) \
 	      -Xlog:gc=info:stderr \
 	      -XX:+PrintCompilation \
 	      -cp . Demo > /tmp/sjlb_out.txt 2>&1 \
