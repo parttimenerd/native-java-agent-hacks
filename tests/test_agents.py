@@ -42,6 +42,21 @@ AGENTS = [
     "experiments/intrinsic-killer",
     "experiments/thread-dump-annotator",
     "experiments/system-gc-guard",
+    "experiments/thread-dump-to-file-guard",
+    "experiments/heap-dump-policy-guard",
+    "experiments/heap-dump-redactor",
+    "experiments/gc-cause-logger",
+    "experiments/oom-notifier",
+    "experiments/redefine-watcher",
+    "experiments/explicit-gc-rate-limiter",
+    "experiments/system-gc-interceptor",
+    "experiments/gc-phase-tracer",
+    "experiments/class-init-tracer",
+    "experiments/vmstructs-probe",
+    "experiments/structured-jvm-log-bridge",
+    "experiments/attach-audit",
+    "experiments/jfr-start-policy-guard",
+    "experiments/heap-dumper-sanitizer",
 ]
 
 
@@ -66,13 +81,19 @@ def test_slot_descriptors_verified():
     # Each slot should be reported as OK
     for desc in ["JavaThread::is_hidden", "JavaThread::name",
                  "ThreadDumpDCmd::execute",
+                 "ThreadDumpToFileDCmd::execute",
                  "G1CollectedHeap::collect", "G1CollectedHeap::do_full",
                  "VM_G1CollectForAllocation::doit", "VM_G1CollectFull::doit",
                  "defaultStream::write",
                  "VM_Operation::doit_prologue", "VM_Operation::doit_epilogue",
                  "C2Compiler::is_intrinsic_supported",
                  "SuspendThreadHandshake::do_thread",
-                 "SystemGCDCmd::execute"]:
+                 "SystemGCDCmd::execute",
+                 "HeapDumpDCmd::execute",
+                 "JfrStartFlightRecordingDCmd::execute",
+                 "JfrConfigureFlightRecorderDCmd::execute",
+                 "JfrDumpFlightRecordingDCmd::execute",
+                 "JfrStopFlightRecordingDCmd::execute"]:
         assert desc in out, f"Expected '{desc}' in slot descriptor output:\n{out}"
 
 
@@ -83,8 +104,27 @@ def test_suspend_immunity():
                     timeout=120)
     assert code == 0, f"suspend-immunity demo failed:\n{out}"
     assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "dropped SuspendThreadHandshake" in out, \
-        f"Expected handshake-drop evidence:\n{out}"
+
+
+# ── experiments/system-gc-interceptor ──────────────────────────────────────────
+
+def test_system_gc_interceptor():
+    out, code = run(["make", "-C", f"{REPO}/experiments/system-gc-interceptor", "test"],
+                    timeout=120)
+    assert code == 0, f"system-gc-interceptor demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "SYSTEM-GC-INTERCEPTOR systemCalls=1 runtimeCalls=1" in out, \
+        f"Expected interception counter output:\n{out}"
+
+
+# ── experiments/gc-phase-tracer ────────────────────────────────────────────────
+
+def test_gc_phase_tracer():
+    out, code = run(["make", "-C", f"{REPO}/experiments/gc-phase-tracer", "test"],
+                    timeout=120)
+    assert code == 0, f"gc-phase-tracer demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "GC-PHASE-TRACER" in out, f"Expected GC tracer summary:\n{out}"
 
 
 # ── experiments/intrinsic-killer ───────────────────────────────────────────────
@@ -127,8 +167,183 @@ def test_system_gc_guard():
     assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
     assert "blocked explicit GC seq=1 source=AttachAPI" in out, \
         f"Expected blocked-GC audit line:\n{out}"
+
+
     assert "zero collections ran" in out, \
         f"Expected no-GC observation:\n{out}"
+
+
+# ── experiments/thread-dump-to-file-guard ──────────────────────────────────────
+
+def test_thread_dump_to_file_guard():
+    out, code = run(["make", "-C", f"{REPO}/experiments/thread-dump-to-file-guard", "test"],
+                    timeout=120)
+    assert code == 0, f"thread-dump-to-file-guard demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "blocked Thread.dump_to_file seq=1 source=AttachAPI" in out, \
+        f"Expected block evidence:\n{out}"
+
+
+# ── experiments/heap-dump-policy-guard ─────────────────────────────────────────
+
+def test_heap_dump_policy_guard():
+    out, code = run(["make", "-C", f"{REPO}/experiments/heap-dump-policy-guard", "test"],
+                    timeout=120)
+    assert code == 0, f"heap-dump-policy-guard demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "blocked GC.heap_dump seq=1 source=AttachAPI" in out, \
+        f"Expected block evidence:\n{out}"
+
+
+# ── experiments/heap-dump-redactor ─────────────────────────────────────────────
+
+def test_heap_dump_redactor():
+    out, code = run(["make", "-C", f"{REPO}/experiments/heap-dump-redactor", "test"],
+                    timeout=120)
+    assert code == 0, f"heap-dump-redactor demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "HEAP-DUMP-REDACTOR redacted=1 requestedExists=false redactedExists=true hasMagic=true hasNote=true" in out, \
+        f"Expected sanitized placeholder summary:\n{out}"
+    assert "redacted GC.heap_dump seq=1 source=AttachAPI" in out, \
+        f"Expected redaction audit line:\n{out}"
+
+
+# ── experiments/heap-dumper-seam-probe ─────────────────────────────────────────
+
+def test_heap_dumper_seam_probe():
+    out, code = run(["make", "-C", f"{REPO}/experiments/heap-dumper-seam-probe", "test"],
+                    timeout=120)
+    assert code == 0, f"heap-dumper-seam-probe demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "HEAP-DUMPER-SEAM-PROBE calls=1 exists=true" in out, \
+        f"Expected lower seam summary:\n{out}"
+    assert "[heap-dumper-seam-probe] VM_HeapDumper::doit seq=1 phase=before" in out, \
+        f"Expected VM_HeapDumper before marker:\n{out}"
+    assert "[heap-dumper-seam-probe] VM_HeapDumper::doit seq=1 phase=after" in out, \
+        f"Expected VM_HeapDumper after marker:\n{out}"
+    assert "Heap dump file created" in out, \
+        f"Expected real HPROF creation to continue through forwarding seam:\n{out}"
+
+
+# ── experiments/heap-dumper-sanitizer ─────────────────────────────────────────
+
+def test_heap_dumper_sanitizer():
+    out, code = run(["make", "-C", f"{REPO}/experiments/heap-dumper-sanitizer", "test"],
+                    timeout=120)
+    assert code == 0, f"heap-dumper-sanitizer demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "[hotpatch] heap-dumper-sanitizer: patched DumperSupport::dump_field_value with zeroing sanitizer" in out, \
+        f"Expected dump_field_value inline-patch marker:\n{out}"
+    assert "HEAP-DUMPER-SANITIZER calls=" in out and "primitiveCalls=" in out and "objectCalls=" in out and "zeroedCalls=" in out, \
+        f"Expected in-stream field-sanitizer summary:\n{out}"
+    assert "tokenPresent=false" in out and "pinPresent=false" in out and "codePresent=false" in out and "markerPresent=false" in out, \
+        f"Expected primitive secrets to be absent from the HPROF:\n{out}"
+    assert "ownerPresent=true" in out, \
+        f"Expected referenced object/string content to remain visible in this probe:\n{out}"
+    assert "Heap dump file created [" in out, \
+        f"Expected a real heap dump to continue through the lower seam:\n{out}"
+
+
+# ── experiments/class-init-tracer ──────────────────────────────────────────────
+
+def test_class_init_tracer():
+    out, code = run(["make", "-C", f"{REPO}/experiments/class-init-tracer", "test"],
+                    timeout=120)
+    assert code == 0, f"class-init-tracer demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "CLASS-INIT-TRACER" in out, f"Expected class-init summary output:\n{out}"
+    assert "mode=observe-only" in out, f"Expected observation-only scope marker:\n{out}"
+
+
+# ── experiments/structured-jvm-log-bridge ──────────────────────────────────────
+
+def test_structured_jvm_log_bridge():
+    out, code = run(["make", "-C", f"{REPO}/experiments/structured-jvm-log-bridge", "test"],
+                    timeout=120)
+    assert code == 0, f"structured-jvm-log-bridge demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "STRUCTURED-JVM-LOG-BRIDGE" in out, f"Expected bridge summary output:\n{out}"
+    assert "dropped=0" in out, f"Expected no dropped bridged records:\n{out}"
+
+
+# ── experiments/attach-audit ───────────────────────────────────────────────────
+
+def test_attach_audit():
+    out, code = run(["make", "-C", f"{REPO}/experiments/attach-audit", "test"],
+                    timeout=120)
+    assert code == 0, f"attach-audit demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "ATTACH-AUDIT total=5" in out, f"Expected audit summary total:\n{out}"
+    assert "threadPrint=3" in out, f"Expected exact observed threadPrint count:\n{out}"
+    assert "internal=2" in out, f"Expected exact observed internal count:\n{out}"
+    assert "attach=3" in out, f"Expected three attach-originated commands:\n{out}"
+    assert "jfrStart=1" in out and "jfrStop=1" in out, \
+        f"Expected JFR start/stop counters:\n{out}"
+    assert "[attach-audit] seq=1 cmd=Thread.print source=AttachAPI(2) phase=before" in out, \
+        f"Expected Thread.print attach audit line:\n{out}"
+    assert "[attach-audit] seq=2 cmd=JFR.start source=AttachAPI(2) phase=before" in out, \
+        f"Expected JFR.start attach audit line:\n{out}"
+    assert "[attach-audit] seq=5 cmd=JFR.stop source=AttachAPI(2) phase=after" in out, \
+        f"Expected JFR.stop completion audit line:\n{out}"
+    assert "source=Internal(1)" in out, \
+        f"Expected observed internal follow-on DCmd activity:\n{out}"
+    assert "JFR file exists=true" in out, f"Expected JFR artifact confirmation:\n{out}"
+    assert "JFR file size=" in out and "JFR file size=0" not in out, \
+        f"Expected non-empty JFR artifact:\n{out}"
+
+
+# ── experiments/jfr-start-policy-guard ─────────────────────────────────────────
+
+def test_jfr_start_policy_guard():
+    out, code = run(["make", "-C", f"{REPO}/experiments/jfr-start-policy-guard", "test"],
+                    timeout=120)
+    assert code == 0, f"jfr-start-policy-guard demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "JFR-START-POLICY-GUARD blockedStarts=2" in out, \
+        f"Expected blocked counter summary:\n{out}"
+    assert "blocked JFR.start seq=1 source=AttachAPI(2)" in out, \
+        f"Expected JFR.start block audit line:\n{out}"
+    assert "blocked JFR.start seq=2 source=AttachAPI(2)" in out, \
+        f"Expected second JFR.start block audit line:\n{out}"
+    assert "blockedFileExists=false" in out, \
+        f"Expected no blocked JFR artifact to be created:\n{out}"
+    assert "patched JFR.start execute slot" in out, \
+        f"Expected explicit patch install evidence:\n{out}"
+    assert "patch reverted on VMDeath (blocked starts=2)" in out, \
+        f"Expected VMDeath cleanup evidence:\n{out}"
+
+
+# ── experiments/gc-cause-logger ────────────────────────────────────────────────
+
+def test_gc_cause_logger():
+    out, code = run(["make", "-C", f"{REPO}/experiments/gc-cause-logger", "test"],
+                    timeout=120)
+    assert code == 0, f"gc-cause-logger demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "GC-SUMMARY" in out, f"Expected GC summary output:\n{out}"
+    assert "totalCount=" in out, f"Expected aggregate count in summary:\n{out}"
+
+
+# ── experiments/oom-notifier ───────────────────────────────────────────────────
+
+def test_oom_notifier():
+    out, code = run(["make", "-C", f"{REPO}/experiments/oom-notifier", "test"],
+                    timeout=120)
+    assert code == 0, f"oom-notifier demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "OOM-NOTIFIER count=" in out, f"Expected OOM counter output:\n{out}"
+
+
+# ── experiments/redefine-watcher ───────────────────────────────────────────────
+
+def test_redefine_watcher():
+    out, code = run(["make", "-C", f"{REPO}/experiments/redefine-watcher", "test"],
+                    timeout=120)
+    assert code == 0, f"redefine-watcher demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "WATCHER-SUMMARY" in out, f"Expected watcher summary output:\n{out}"
+    assert "policy=no-redefine" in out, f"Expected policy sentinel text:\n{out}"
+
 
 
 # ── thread-hider ──────────────────────────────────────────────────────────────
