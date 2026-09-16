@@ -7,9 +7,14 @@ Run: pytest tests/test_agents.py -v
 import subprocess
 import os
 import glob
+import platform
 import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def lib_ext():
+    return "dylib" if platform.system() == "Darwin" else "so"
 
 
 def run(args, **kwargs):
@@ -21,7 +26,8 @@ def run(args, **kwargs):
 
 
 def agent(name):
-    return f"{REPO}/{name}/lib{name.replace('-', '_')}.dylib"
+    base = os.path.basename(name).replace('-', '_')
+    return f"{REPO}/{name}/lib{base}.{lib_ext()}"
 
 
 # ── Build smoke tests ──────────────────────────────────────────────────────────
@@ -57,6 +63,13 @@ AGENTS = [
     "experiments/attach-audit",
     "experiments/jfr-start-policy-guard",
     "experiments/heap-dumper-sanitizer",
+    "experiments/heap-dumper-seam-probe",
+    "experiments/heap-dump-hijack",
+    "experiments/jfr-throttle-override",
+    "experiments/jit-logger",
+    "experiments/memory-pool-faker",
+    "experiments/thread-dump-spy",
+    "experiments/exception-suppressor",
 ]
 
 
@@ -71,7 +84,7 @@ def test_agent_builds(agent_name):
 def test_slot_descriptors_verified():
     """All canonical VtableSlot descriptors must pass against live libjvm."""
     import re
-    dylib = f"{REPO}/hotpatch/libhotpatch_test.dylib"
+    dylib = f"{REPO}/hotpatch/libhotpatch_test.{lib_ext()}"
     out, code = run([
         "java", f"-agentpath:{dylib}", "-version",
     ])
