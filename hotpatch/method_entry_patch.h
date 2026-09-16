@@ -1,0 +1,90 @@
+#pragma once
+
+#include "hotpatch.h"
+#include "vmstructs.h"
+
+#include <jni.h>
+
+#include <cstring>
+
+namespace hp {
+
+struct MethodEntryOffsets {
+    int i2i_entry = -1;
+    int from_interpreted_entry = -1;
+};
+
+using resolve_jmethod_id_fn = void* (*)(void* /*jmethodID*/);
+
+inline bool read_method_entry_offsets(MethodEntryOffsets& out) {
+    VMStructLayout layout;
+    if (!load_vmstruct_layout(layout)) {
+        HP_ERR("method_entry_patch: failed to load VMStruct metadata");
+        return false;
+    }
+
+    bool found_i2i = find_vmstruct_offset(layout, "Method", "_i2i_entry", out.i2i_entry);
+    bool found_interp = find_vmstruct_offset(layout, "Method", "_from_interpreted_entry",
+                                             out.from_interpreted_entry);
+
+    if (!found_i2i || !found_interp) {
+        HP_ERR("method_entry_patch: missing Method offsets (_i2i=%d _from_interp=%d)",
+               out.i2i_entry, out.from_interpreted_entry);
+        return false;
+    }
+    return true;
+}
+
+inline resolve_jmethod_id_fn find_resolve_jmethod_id() {
+    return reinterpret_cast<resolve_jmethod_id_fn>(
+        find_symbol("libjvm", "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID"));
+}
+
+struct MethodEntryPatch {
+    void* method_ptr = nullptr;
+    void* orig_i2i = nullptr;
+    void* orig_from_interpreted = nullptr;
+    bool active = false;
+
+    bool apply(jmethodID method_id,
+               const MethodEntryOffsets& offsets,
+               resolve_jmethod_id_fn resolver,
+               void* replacement_entry) {
+        if (!method_id || !resolver || !replacement_entry ||
+            offsets.i2i_entry < 0 || offsets.from_interpreted_entry < 0) {
+            HP_ERR("method_entry_patch: invalid apply arguments");
+            return false;
+        }
+        if (active) revert(offsets);
+
+        method_ptr = resolver((void*)method_id);
+        if (!method_ptr) {
+            HP_ERR("method_entry_patch: checked_resolve_jmethod_id returned null");
+            return false;
+        }
+
+        auto* i2i_slot = (void**)((char*)method_ptr + offsets.i2i_entry);
+        auto* interp_slot = (void**)((char*)method_ptr + offsets.from_interpreted_entry);
+        orig_i2i = *i2i_slot;
+        orig_from_interpreted = *interp_slot;
+
+        write_ptr_atomic(i2i_slot, replacement_entry);
+        write_ptr_atomic(interp_slot, replacement_entry);
+        active = true;
+        return true;
+    }
+
+    void revert(const MethodEntryOffsets& offsets) {
+        if (!active || !method_ptr) return;
+        auto* i2i_slot = (void**)((char*)method_ptr + offsets.i2i_entry);
+        auto* interp_slot = (void**)((char*)method_ptr + offsets.from_interpreted_entry);
+        write_ptr_atomic(i2i_slot, orig_i2i);
+        write_ptr_atomic(interp_slot, orig_from_interpreted);
+        method_ptr = nullptr;
+        orig_i2i = nullptr;
+        orig_from_interpreted = nullptr;
+        active = false;
+    }
+};
+
+} // namespace hp

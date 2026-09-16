@@ -32,6 +32,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "hotpatch/jit_memory.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -479,18 +480,13 @@ static void install_patches(JNIEnv* env) {
             continue;
         }
 
-        // Allocate stub page — MAP_JIT required on Apple Silicon for PROT_EXEC
-        void* page = mmap(nullptr, 4096, PROT_READ|PROT_WRITE|PROT_EXEC,
-                          MAP_PRIVATE|MAP_ANONYMOUS|MAP_JIT, -1, 0);
-        if (page == MAP_FAILED) {
-            perror("math_live: mmap stub page");
+        // Allocate executable stub page via shared helper.
+        void* page = hp::alloc_jit_page(4096);
+        if (!page) {
             continue;
         }
 
-        // Apple Silicon: disable write protection before writing JIT memory,
-        // then re-enable it after — required on M1/M2/M3 PPL.
-        pthread_jit_write_protect_np(false);
-        memset(page, 0, 4096);
+        hp::jit_write_begin(page, 4096);
 
         g_patches[i].method_ptr = method_ptr;
         g_patches[i].stub_page  = page;
@@ -500,8 +496,7 @@ static void install_patches(JNIEnv* env) {
                     &g_patches[i].stub_zero,
                     &g_patches[i].stub_swapped);
 
-        pthread_jit_write_protect_np(true);
-        __builtin___clear_cache((char*)page, (char*)page + 4096);
+        hp::jit_write_end(page, 4096);
 
         patch_method(i);
         fprintf(stderr, "math_live: patched Math.%s%s — Method* %p\n",
