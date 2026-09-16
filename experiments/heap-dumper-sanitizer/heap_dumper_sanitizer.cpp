@@ -362,8 +362,17 @@ static void JNICALL replacement_flush(void* self) {
         case PS::SEG_SUB: {
             if (s.top_rem == 0) { s.state = PS::TOP_TAG; break; }
             uint8_t sub = *p++; s.top_rem--;
-            // ROOT_* sub-records with known fixed body sizes
-            static const uint8_t root_sizes[10] = {0, 8, 16, 16, 16, 12, 8, 12, 8, 16};
+            // ROOT_* body sizes (tags 0x01–0x09, id_size=8):
+            //   0x01 JNI_GLOBAL:    id(8)+ref_id(8)           = 16
+            //   0x02 JNI_LOCAL:     id(8)+serial(4)+frame(4)  = 16
+            //   0x03 JAVA_FRAME:    id(8)+serial(4)+frame(4)  = 16
+            //   0x04 NATIVE_STACK:  id(8)+serial(4)           = 12
+            //   0x05 STICKY_CLASS:  id(8)                     =  8
+            //   0x06 THREAD_BLOCK:  id(8)+serial(4)           = 12
+            //   0x07 MONITOR_USED:  id(8)                     =  8
+            //   0x08 THREAD_OBJ:    id(8)+serial(4)+serial(4) = 16
+            //   0x09 (not used)                               = 16
+            static const uint8_t root_sizes[10] = {0, 16, 16, 16, 12, 8, 12, 8, 16, 16};
             if (sub >= 0x01 && sub <= 0x09) {
                 uint32_t sz = root_sizes[sub];
                 sz = std::min(sz, s.top_rem);
