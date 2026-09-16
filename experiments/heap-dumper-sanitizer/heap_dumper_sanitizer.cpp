@@ -82,7 +82,7 @@
 // Globals
 // ─────────────────────────────────────────────────────────────────────────────
 
-static jvmtiEnv*           g_jvmti  = nullptr;
+static hp::AgentContext    g_ctx;
 static hp::VtablePatch     g_doit_patch;
 static hp::VtablePatch     g_flush_patch;
 static pthread_mutex_t     g_mutex  = PTHREAD_MUTEX_INITIALIZER;
@@ -735,47 +735,22 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("zeroedBytes"),  const_cast<char*>("()J"), (void*)n_zeroed_bytes  },
 };
 
-static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* env, jthread, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
-    bool match = std::strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    env->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_doit_patch.revert();
-    HP_INFO("heap-dumper-sanitizer: reverted on VMDeath");
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Agent entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    hp::g_log_level = hp::parse_log_level(options);
-
-    jvmtiEnv* jvmti = nullptr;
-    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("heap-dumper-sanitizer: GetEnv(JVMTI) failed");
-        return JNI_ERR;
+    jint rc = g_ctx.init(vm, options, "heap-dumper-sanitizer")
+        .patch<doit_fn_t>(hp::slots::VM_HEAP_DUMPER_DOIT, replacement_doit)
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            HP_INFO("heap-dumper-sanitizer: reverted on VMDeath");
+        })
+        .commit();
+    if (rc == JNI_OK) {
+        g_doit_patch = g_ctx.patches_[0];   // keep reference for revert-on-error path
+        g_orig_doit = (doit_fn_t)g_ctx.patches_[0].orig_fn;
+        HP_INFO("heap-dumper-sanitizer: patched VM_HeapDumper::doit — HPROF prim-array stream sanitizer active");
     }
-    g_jvmti = jvmti;
-
-    jvmtiEventCallbacks cbs{};
-    cbs.ClassPrepare = on_class_prepare;
-    cbs.VMDeath      = on_vm_death;
-    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-
-    if (!g_doit_patch.apply(hp::slots::VM_HEAP_DUMPER_DOIT, (void*)replacement_doit)) {
-        HP_ERR("heap-dumper-sanitizer: VtablePatch of VM_HeapDumper::doit failed");
-        return JNI_ERR;
-    }
-    g_orig_doit = (doit_fn_t)g_doit_patch.orig_fn;
-
-    HP_INFO("heap-dumper-sanitizer: patched VM_HeapDumper::doit — HPROF prim-array stream sanitizer active");
-    return JNI_OK;
+    return rc;
 }
