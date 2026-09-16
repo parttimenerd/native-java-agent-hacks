@@ -32,20 +32,19 @@
  * Category: 🙂 Good-karma observability (annotations only, content intact)
  */
 
-#include "hotpatch/hotpatch.h"
-#include "slots.h"
-
 #include <jvmti.h>
 #include <jni.h>
 #include <atomic>
 #include <string.h>
 #include <time.h>
 
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
+
 // DCmdSource is a plain enum → int-sized in the ABI.
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static jvmtiEnv*             g_jvmti = nullptr;
-static hp::VtablePatch       g_patch;
+static hp::AgentContext      g_ctx;
 static execute_fn_t          g_orig = nullptr;
 
 static std::atomic<uint64_t> g_requests{0};
@@ -110,30 +109,9 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("maxLatencyMs"),   const_cast<char*>("()J"), (void*)n_max_latency_ms   },
 };
 
-static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread /*thread*/, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
-    bool match = strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-// ── JVMTI events ─────────────────────────────────────────────────────────────
-
-static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
-    g_patch.revert();
-    HP_INFO("thread-dump-annotator: patch reverted on VMDeath (%llu dumps annotated)",
-            (unsigned long long)g_requests.load());
-}
-
 // ── agent ────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
-    hp::g_log_level = hp::parse_log_level(options);
-
     // ctx=<string> option (max 63 chars)
     if (options) {
         const char* p = strstr(options, "ctx=");
@@ -148,23 +126,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (strcmp(g_context, "unset") == 0)
         snprintf(g_context, sizeof(g_context), "app=demo");
 
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("thread-dump-annotator: no JVMTI env");
-        return 1;
-    }
-    jvmtiEventCallbacks cbs{};
-    cbs.ClassPrepare = on_class_prepare;
-    cbs.VMDeath      = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-
-    if (!g_patch.apply(hp::slots::THREADDUMP_DCMD_EXECUTE, (void*)replacement_execute)) {
-        HP_ERR("thread-dump-annotator: vtable patch failed");
-        return 1;
-    }
-    g_orig = (execute_fn_t)g_patch.orig_fn;
-    HP_INFO("thread-dump-annotator: ThreadDumpDCmd::execute patched — dumps annotated with ctx '%s'",
-            g_context);
-    return 0;
+    jint rc = g_ctx.init(vm, options, "thread-dump-annotator")
+        .patch<execute_fn_t>(hp::slots::THREADDUMP_DCMD_EXECUTE, replacement_execute)
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            HP_INFO("thread-dump-annotator: patch reverted on VMDeath (%llu dumps annotated)",
+                    (unsigned long long)g_requests.load());
+        })
+        .commit();
+    if (rc == JNI_OK) g_orig = (execute_fn_t)g_ctx.patches_[0].orig_fn;
+    return rc;
 }

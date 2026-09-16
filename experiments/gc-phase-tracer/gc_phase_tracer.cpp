@@ -13,11 +13,11 @@
  * Category: 🎓 Educational tracer
  */
 
-#include "hotpatch/hotpatch.h"
-#include "slots.h"
-
 #include <jni.h>
 #include <jvmti.h>
+
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
 
 #include <atomic>
 #include <cstring>
@@ -26,9 +26,7 @@
 
 using vmop_doit_fn_t = void (*)(void* self);
 
-static jvmtiEnv* g_jvmti = nullptr;
-static hp::VtablePatch g_collect_for_alloc_patch;
-static hp::VtablePatch g_collect_full_patch;
+static hp::AgentContext g_ctx;
 
 static vmop_doit_fn_t g_orig_collect_for_alloc = nullptr;
 static vmop_doit_fn_t g_orig_collect_full = nullptr;
@@ -71,60 +69,22 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("vmopFullCalls"), const_cast<char*>("()J"), (void*)n_vmop_full_calls },
 };
 
-static bool install_patches() {
-    if (!g_collect_for_alloc_patch.apply(hp::slots::VMOP_G1_COLLECT_FOR_ALLOC_DOIT,
-                                         (void*)replacement_collect_for_allocation_doit) ||
-        !g_collect_full_patch.apply(hp::slots::VMOP_G1_COLLECT_FULL_DOIT,
-                                    (void*)replacement_collect_full_doit)) {
-        HP_ERR("gc-phase-tracer: failed to patch VM-op slots");
-        g_collect_for_alloc_patch.revert();
-        g_collect_full_patch.revert();
-        return false;
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
+    jint rc = g_ctx.init(vm, options, "gc-phase-tracer")
+        .patch<vmop_doit_fn_t>(hp::slots::VMOP_G1_COLLECT_FOR_ALLOC_DOIT,
+                                replacement_collect_for_allocation_doit)
+        .patch<vmop_doit_fn_t>(hp::slots::VMOP_G1_COLLECT_FULL_DOIT,
+                                replacement_collect_full_doit)
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            HP_INFO("gc-phase-tracer: reverted on VMDeath (vmop_young=%llu vmop_full=%llu)",
+                    (unsigned long long)g_vmop_young_calls.load(std::memory_order_relaxed),
+                    (unsigned long long)g_vmop_full_calls.load(std::memory_order_relaxed));
+        })
+        .commit();
+    if (rc == JNI_OK) {
+        g_orig_collect_for_alloc = (vmop_doit_fn_t)g_ctx.patches_[0].orig_fn;
+        g_orig_collect_full      = (vmop_doit_fn_t)g_ctx.patches_[1].orig_fn;
     }
-
-    g_orig_collect_for_alloc = (vmop_doit_fn_t)g_collect_for_alloc_patch.orig_fn;
-    g_orig_collect_full = (vmop_doit_fn_t)g_collect_full_patch.orig_fn;
-    HP_INFO("gc-phase-tracer: installed VM-op tracer patches");
-    return true;
-}
-
-static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
-    bool match = std::strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
-    install_patches();
-}
-
-static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_collect_for_alloc_patch.revert();
-    g_collect_full_patch.revert();
-    HP_INFO("gc-phase-tracer: reverted on VMDeath (vmop_young=%llu vmop_full=%llu)",
-            (unsigned long long)g_vmop_young_calls.load(std::memory_order_relaxed),
-            (unsigned long long)g_vmop_full_calls.load(std::memory_order_relaxed));
-}
-
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    hp::g_log_level = hp::parse_log_level(options);
-
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("gc-phase-tracer: no JVMTI env");
-        return JNI_ERR;
-    }
-
-    jvmtiEventCallbacks cbs{};
-    cbs.VMInit = on_vm_init;
-    cbs.VMDeath = on_vm_death;
-    cbs.ClassPrepare = on_class_prepare;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    return JNI_OK;
+    return rc;
 }

@@ -19,9 +19,6 @@
  * Category: 🎓 Educational sanitizer
  */
 
-#include "hotpatch/hotpatch.h"
-#include "slots.h"
-
 #include <jvmti.h>
 #include <jni.h>
 
@@ -29,10 +26,12 @@
 #include <cstdio>
 #include <cstring>
 
+#include "hotpatch/hotpatch.h"
+#include "slots.h"
+
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static jvmtiEnv*             g_jvmti = nullptr;
-static hp::VtablePatch       g_patch;
+static hp::AgentContext      g_ctx;
 static execute_fn_t          g_orig = nullptr;
 static std::atomic<uint64_t> g_redacted{0};
 
@@ -89,43 +88,16 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("redactedRequests"), const_cast<char*>("()J"), (void*)n_redacted_requests },
 };
 
-static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass klass) {
-    char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
-    bool match = std::strcmp(sig, "LDemo;") == 0;
-    g_jvmti->Deallocate((unsigned char*)sig);
-    if (!match) return;
-    jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-}
-
-static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_patch.revert();
-    HP_INFO("heap-dump-redactor: patch reverted on VMDeath (%llu requests redacted)",
-            (unsigned long long)g_redacted.load(std::memory_order_relaxed));
-}
-
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    hp::g_log_level = hp::parse_log_level(options);
-
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        HP_ERR("heap-dump-redactor: no JVMTI env");
-        return JNI_ERR;
-    }
-
-    jvmtiEventCallbacks cbs{};
-    cbs.ClassPrepare = on_class_prepare;
-    cbs.VMDeath      = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-
-    if (!g_patch.apply(hp::slots::HEAPDUMP_DCMD_EXECUTE, (void*)replacement_execute)) {
-        HP_ERR("heap-dump-redactor: vtable patch failed");
-        return JNI_ERR;
-    }
-    g_orig = (execute_fn_t)g_patch.orig_fn;
+    jint rc = g_ctx.init(vm, options, "heap-dump-redactor")
+        .patch<execute_fn_t>(hp::slots::HEAPDUMP_DCMD_EXECUTE, replacement_execute)
+        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
+        .on_death([] {
+            HP_INFO("heap-dump-redactor: patch reverted on VMDeath (%llu requests redacted)",
+                    (unsigned long long)g_redacted.load(std::memory_order_relaxed));
+        })
+        .commit();
+    if (rc == JNI_OK) g_orig = (execute_fn_t)g_ctx.patches_[0].orig_fn;
     (void)g_orig;
-    HP_INFO("heap-dump-redactor: HeapDumpDCmd::execute patched — heap dump requests now produce sanitized placeholder output");
-    return JNI_OK;
+    return rc;
 }
