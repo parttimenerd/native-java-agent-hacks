@@ -88,8 +88,10 @@ static Compress g_compress   = Compress::GZ9;  // default: gzip level 9
 static int      g_zstd_level = 0;              // 0 = use algorithm default
 
 // Zstd dictionary (loaded at startup from dict= option).
-static ZSTD_CDict* g_cdict    = nullptr;
-static ZSTD_CCtx*  g_cctx     = nullptr;  // reusable context (compressor thread only)
+static ZSTD_CDict*        g_cdict      = nullptr;
+static ZSTD_CCtx*         g_cctx       = nullptr;  // reusable context (compressor thread only)
+static std::vector<char>  g_dict_bytes;             // raw dict bytes, kept for emitdict
+static bool               g_emit_dict  = false;     // write FILE.dict alongside output
 
 // ── Navigate from doit 'this' → JfrChunkWriter* ──────────────────────────────
 
@@ -282,6 +284,16 @@ static void compress_chunk(CompressTask* t) {
         g_total_raw_bytes += (long long)extent;
         g_total_cmp_bytes += (long long)csize;
         g_total_chunks++;
+
+        // On the first successful compressed chunk, emit a .dict sidecar when requested.
+        static bool dict_emitted = false;
+        if (g_emit_dict && !dict_emitted && !g_dict_bytes.empty()) {
+            char dict_path[MAXPATHLEN];
+            snprintf(dict_path, sizeof(dict_path), "%s.dict", t->out_path);
+            if (write_file(dict_path, g_dict_bytes.data(), g_dict_bytes.size()))
+                HP_INFO("jfr-gz-writer: dict sidecar → %s (%zu B)", dict_path, g_dict_bytes.size());
+            dict_emitted = true;
+        }
     }
 }
 
@@ -488,6 +500,7 @@ static void uninstall() {
 
     if (g_cctx)  { ZSTD_freeCCtx(g_cctx);   g_cctx  = nullptr; }
     if (g_cdict) { ZSTD_freeCDict(g_cdict);  g_cdict = nullptr; }
+    g_dict_bytes.clear(); g_dict_bytes.shrink_to_fit();
 
     HP_INFO("jfr-gz-writer: uninstalled");
 }
@@ -522,6 +535,8 @@ static bool load_dict(const char* path) {
         HP_ERR("jfr-gz-writer: ZSTD_createCCtx failed");
         return false;
     }
+
+    g_dict_bytes = std::move(buf);  // keep raw bytes for emitdict
 
     HP_INFO("jfr-gz-writer: loaded zstd dictionary from %s (%lld B)", path, (long long)sz);
     return true;
@@ -585,6 +600,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
             } else {
                 HP_INFO("jfr-gz-writer: dict= ignored for non-zstd algorithm");
             }
+        }
+
+        if (strstr(options, "emitdict")) {
+            g_emit_dict = true;
+            HP_INFO("jfr-gz-writer: emitdict enabled — will write FILE.dict sidecar");
         }
     }
 
