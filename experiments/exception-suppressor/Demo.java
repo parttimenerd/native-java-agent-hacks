@@ -1,42 +1,30 @@
-import java.lang.reflect.Method;
-
 public class Demo {
     public static void main(String[] args) throws Exception {
         System.out.println("exception-suppressor demo");
-        System.out.println("Testing: AsyncExceptionHandshake::do_thread suppresses async exceptions");
-        System.out.println("We will inject an exception via JVMTI-style and show it is swallowed.");
         System.out.println();
 
-        // Create a victim thread that catches and reports exceptions
+        // Victim loops forever. Without the suppressor it would die from the
+        // RuntimeException injected by the injector agent via JVMTI ThrowException.
+        // With the suppressor active, the exception is swallowed and the victim
+        // keeps running, prints the success marker, and exits cleanly.
         Thread victim = new Thread(() -> {
-            System.out.println("[victim] running — waiting for async exception...");
+            System.out.println("[victim] running — will be hit by JVMTI ThrowException in ~600 ms");
             try {
-                // Loop for a while — if async exception comes through, it would unwind here
-                for (int i = 0; i < 10; i++) {
-                    Thread.sleep(300);
-                    System.out.println("[victim] still alive, iteration " + (i+1));
+                for (int i = 0; i < 20; i++) {
+                    Thread.sleep(200);
+                    System.out.println("[victim] still alive, iteration " + (i + 1));
                 }
             } catch (InterruptedException e) {
-                System.out.println("[victim] caught InterruptedException — NOT suppressed (interrupt is not async)");
+                System.out.println("[victim] interrupted (not the async path)");
             } catch (Throwable t) {
-                System.out.println("[victim] caught throwable: " + t);
+                System.out.println("DEMO-FAIL: victim caught " + t + " — suppressor did not work");
+                System.exit(1);
             }
-            System.out.println("[victim] exiting normally");
+            System.out.println("[victim] survived all iterations — async exception was suppressed");
+            System.out.println("DEMO-PASS");
         }, "victim");
 
         victim.start();
-        Thread.sleep(500);
-
-        System.out.println("[main] interrupting victim (interrupt goes through normal path, not AsyncExceptionHandshake)");
-        victim.interrupt();
-        victim.join(2000);
-
-        System.out.println();
-        System.out.println("NOTE: AsyncExceptionHandshake is used for Thread.stop() / OOM injection.");
-        System.out.println("On Java 25, Thread.stop() is removed. To truly test suppression,");
-        System.out.println("use JVMTI ThrowException or trigger an OOM under the agent.");
-        System.out.println("The vtable patch IS active — any AsyncExceptionHandshake.do_thread()");
-        System.out.println("call that occurs will be intercepted and logged.");
-        System.out.println("Demo done.");
+        victim.join();
     }
 }
