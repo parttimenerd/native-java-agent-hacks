@@ -58,17 +58,13 @@ def row(label, plain, csize, compress_ms):
 
 # ── load results ─────────────────────────────────────────────────────────────
 
-plain_jfr, _, plain_ms        = parse_log('/tmp/jfr-gz-bench-plain.log')
-_, gz9_out,  gz9_ms            = parse_log('/tmp/jfr-gz-bench-gz9.log')
-_, zmax_out, zmax_ms           = parse_log('/tmp/jfr-gz-bench-zstdmax.log')
-_, dict_out, dict_ms           = parse_log('/tmp/jfr-gz-bench-dict.log')
+plain_jfr, _, plain_ms = parse_log('/tmp/jfr-gz-bench-plain.log')
+_, gz9_out,  gz9_ms   = parse_log('/tmp/jfr-gz-bench-gz9.log')
+_, zmax_out, zmax_ms  = parse_log('/tmp/jfr-gz-bench-zstdmax.log')
 
 # Compression-only time from agent log (subtracts benchmark run time noise).
 gz9_ctime  = parse_agent_compress_time('/tmp/jfr-gz-bench-gz9.log')
 zmax_ctime = parse_agent_compress_time('/tmp/jfr-gz-bench-zstdmax.log')
-dict_ctime = parse_agent_compress_time('/tmp/jfr-gz-bench-dict.log')
-
-has_dict = dict_out > 0
 
 # ── print report ─────────────────────────────────────────────────────────────
 
@@ -78,10 +74,8 @@ print(f"  {'algorithm':<20}  {'compressed':>12}  {'size':>9}  "
 print(f"  {'-'*20}  {'-'*12}  {'-'*9}  {'-'*7}  {'-'*12}  {'-'*10}")
 plain_speed = f"{plain_jfr/1024/1024/(plain_ms/1000):.0f} MB/s" if plain_ms > 0 else "—"
 print(f"  {'plain .jfr':<20}  {plain_jfr:>12,}  {fmt_mb(plain_jfr):>9}  {'(baseline)':>7}  {'':12}  {plain_speed}")
-print(row("gzip-9",    plain_jfr, gz9_out,  gz9_ctime))
-print(row("zstd-max",  plain_jfr, zmax_out, zmax_ctime))
-if has_dict:
-    print(row("zstd-dict", plain_jfr, dict_out, dict_ctime))
+print(row("gzip-9",   plain_jfr, gz9_out,  gz9_ctime))
+print(row("zstd-max", plain_jfr, zmax_out, zmax_ctime))
 print()
 
 if not plain_jfr or not gz9_out or not zmax_out:
