@@ -9,7 +9,8 @@ AGENTS = gc-toggle thread-hider thread-namer math-random-override tty-hijack npe
 	experiments/gc-phase-tracer experiments/class-init-tracer experiments/vmstructs-probe \
 	experiments/structured-jvm-log-bridge experiments/attach-audit \
 	experiments/heap-dumper-seam-probe experiments/heap-dumper-sanitizer \
-	experiments/jfr-start-policy-guard
+	experiments/jfr-start-policy-guard \
+	experiments/jfr-gz-writer
 
 .PHONY: all build test check clean $(AGENTS)
 
