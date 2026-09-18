@@ -15,12 +15,17 @@ public class Demo {
         Files.deleteIfExists(jfrPath);
         Files.deleteIfExists(gzPath);
 
-        // Start a recording and generate load to produce JFR events.
+        // Start a recording and run for at least 2 s so JFR's periodic chunk
+        // flush fires at least once (default interval: 1 s).
         Recording rec = new Recording();
         rec.start();
 
         long sink = 0;
-        for (int i = 0; i < 2_000_000; i++) sink += i;
+        long end = System.currentTimeMillis() + 2500;
+        while (System.currentTimeMillis() < end) {
+            for (int i = 0; i < 100_000; i++) sink += i;
+            Thread.sleep(10);
+        }
         System.out.println("load done sink=" + sink);
 
         rec.stop();
