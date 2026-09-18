@@ -7,15 +7,22 @@ after JFR finalizes the chunk.
 
 ## How it works
 
-Hooks `JfrSafepointWriteVMOperation::doit` (vtable slot 0) via `hp::VtablePatch`.
-On the first `doit` invocation, the agent `dup()`s the JfrChunkWriter's fd (at
-`+72`), determines the chunk file path via `fcntl(F_GETPATH)`, then spawns a
-joinable background thread that polls `JfrChunkWriter.fd` until it becomes `-1`
-(the chunk is fully written and closed by `JfrChunkWriter::close()`). The thread
-then reads the completed chunk and compresses it to `<path>.gz` via zlib.
+Hooks two vtable slots via `hp::VtablePatch`:
 
-On VMDeath the background thread is signalled to stop and joined before JFR tears
-down its internal structs, preventing use-after-free.
+- **`JfrSafepointWriteVMOperation::doit`** (slot 0) — fires during each periodic
+  JFR flush. On the first invocation per chunk the agent `dup()`s the
+  JfrChunkWriter fd (`+72`), resolves the chunk file path via `fcntl(F_GETPATH)`,
+  and stores the task in a pre-allocated static struct (no heap allocation at
+  safepoint).
+
+- **`JfrSafepointClearVMOperation::doit`** (slot 0) — fires after
+  `post_safepoint_write` has called `JfrChunkWriter::close()`, so the chunk is
+  fully written. This hook `sem_post()`s a semaphore to wake the compressor
+  thread immediately — no polling required.
+
+A single persistent compressor thread (started at `VMInit`, joined at `VMDeath`)
+blocks on `sem_wait`. On wake it reads the completed chunk via the dup-fd and
+gzip-compresses it to `<path>.gz` via zlib.
 
 ## Usage
 
@@ -28,6 +35,24 @@ Agent options (comma-separated):
 
 - `output=<path>` — write gz to this fixed path (default: `<jfr_chunk_path>.gz`)
 - `info` / `debug` — increase logging verbosity
+
+## Benchmark
+
+Compare compressed vs uncompressed size against a [Renaissance](https://renaissance.dev) workload:
+
+```bash
+make bench                              # default: scrabble x3
+make bench BENCH_SUITE=dec-tree BENCH_REPS=5
+make bench RENAISSANCE_JAR=/path/to/renaissance.jar BENCH_SUITE=scrabble
+```
+
+Example output (scrabble x3, SapMachine 25 aarch64):
+
+```
+  plain .jfr   :      122,164 bytes  (0.12 MB)
+  agent .jfr.gz:       33,969 bytes  (0.03 MB)
+  ratio        : 27.8%  (72.2% saved)
+```
 
 ## Verified on
 

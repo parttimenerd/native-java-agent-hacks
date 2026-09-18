@@ -4,16 +4,22 @@
  *
  * Technique:
  *   Hook JfrSafepointWriteVMOperation::doit (vtable slot 0) via hp::VtablePatch.
+ *   Hook JfrSafepointClearVMOperation::doit  (vtable slot 0) via hp::VtablePatch.
  *
  *   On Write::doit():
  *     1. Navigate: this→service (+16)→storage (+32)→JfrChunkWriter (+32)
  *     2. Read the current fd at JfrChunkWriter+72.  If fd is valid (≥0), dup()
- *        it to keep a read reference, record the path, and spawn a compressor
- *        thread.
+ *        it to keep a read reference, record the path, and mark the chunk active.
  *     3. Call original doit — JFR writes safepoint checkpoint events.
- *     4. The compressor thread polls CW[72] until it becomes -1
- *        (JfrChunkWriter::close() called by post_safepoint_write), then reads
- *        and gzip-compresses the completed chunk to <path>.gz.
+ *
+ *   On Clear::doit():
+ *     JfrSafepointClearVMOperation fires after post_safepoint_write has called
+ *     JfrChunkWriter::close(), so CW[72] is already -1 and the chunk file is
+ *     complete.  Signal the compressor thread via semaphore — no polling needed.
+ *
+ *   Compressor thread (persistent, started at VMInit):
+ *     Blocks on sem_wait.  On wake: reads the completed chunk via dup_fd and
+ *     gzip-compresses it to <path>.gz.
  *
  * JfrChunkWriter layout verified by disassembly of SapMachine 25 aarch64:
  *   +0:  char*    buf_base
@@ -25,14 +31,6 @@
  *   service      = *(void**)(this + 16)
  *   storage      = *(void**)(service + 32)
  *   chunk_writer = *(void**)(storage + 32)
- *
- * Why this approach:
- *   JfrChunkWriter uses a 1MB in-memory write buffer (MallocAdapter<1048576>).
- *   Actual os::write() calls happen in ConcurrentWriteOp::process (called by
- *   JfrStorage::write in pre_safepoint_write, which runs BEFORE doit) and in
- *   JfrChunkWriter::flush_chunk / close (called from post_safepoint_write, which
- *   runs AFTER doit).  Swapping the fd inside doit therefore misses most data.
- *   The dup+poll approach reads the finalized file after JFR has fully closed it.
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  * Category: 🔬 Experimental internals
@@ -47,6 +45,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -104,85 +103,75 @@ static bool fd_to_path(int fd, char* buf, size_t buflen) {
     (void)buflen;
 }
 
-// ── Background compressor thread ─────────────────────────────────────────────
+// ── Compressor state ──────────────────────────────────────────────────────────
 
-// Pre-allocated static task — only one compressor active at a time, so no
-// heap allocation inside the doit hook (malloc at safepoint is forbidden).
 struct CompressTask {
-    int*  cw_fd_ptr;              // pointer into live CW struct
-    int   dup_fd;                 // our read-only dup of the original fd
+    int   dup_fd;                 // our read-only dup of the chunk fd
     char  jfr_path[MAXPATHLEN];   // path of the chunk file
     char  gz_path[MAXPATHLEN];    // output gz path
 };
-static CompressTask g_task;
-
-// Tracks the dup-fd of the active compressor (-1 = none active).
-static std::atomic<int>  g_active_dup_fd{-1};
-static std::atomic<bool> g_drain_stop{false};
+static CompressTask      g_task;
+static std::atomic<bool> g_task_ready{false};  // set by Clear::doit, cleared by compressor
+static sem_t             g_compress_sem;        // signalled by Clear::doit
+static std::atomic<bool> g_stop{false};
 static pthread_t         g_compress_tid = 0;
 
 static void* compress_thread(void* /*arg*/) {
-    CompressTask* t = &g_task;
+    while (true) {
+        sem_wait(&g_compress_sem);
+        if (g_stop.load(std::memory_order_acquire)) break;
+        if (!g_task_ready.load(std::memory_order_acquire)) continue;
 
-    // Poll CW[72] until JFR sets it to -1 or we're told to stop.
-    // post_safepoint_write calls close_chunk → JfrChunkWriter::close,
-    // which sets CW[72]=-1.  Typically < 50 ms.
-    for (int i = 0; i < 2000; i++) {
-        if (g_drain_stop.load(std::memory_order_acquire)) break;
-        if (*t->cw_fd_ptr == -1) break;
-        usleep(500);
-    }
-
-    if (g_drain_stop.load(std::memory_order_acquire)) {
-        HP_INFO("jfr-gz-writer: compress_thread: stopped by VMDeath, skipping");
-        close(t->dup_fd);
-        g_active_dup_fd.store(-1, std::memory_order_release);
-        return nullptr;
-    }
-
-    off_t extent = lseek(t->dup_fd, 0, SEEK_END);
-    if (extent <= 0) {
-        HP_ERR("jfr-gz-writer: compress_thread: chunk is empty (extent=%lld)", (long long)extent);
-        close(t->dup_fd);
-        g_active_dup_fd.store(-1, std::memory_order_release);
-        return nullptr;
-    }
-    lseek(t->dup_fd, 0, SEEK_SET);
-
-    gzFile gz = gzopen(t->gz_path, "wb");
-    if (!gz) {
-        HP_ERR("jfr-gz-writer: compress_thread: gzopen(%s) failed", t->gz_path);
-        close(t->dup_fd);
-        g_active_dup_fd.store(-1, std::memory_order_release);
-        return nullptr;
-    }
-
-    char buf[65536];
-    ssize_t n;
-    while ((n = read(t->dup_fd, buf, sizeof(buf))) > 0) {
-        if (gzwrite(gz, buf, (unsigned)n) == 0) {
-            HP_ERR("jfr-gz-writer: gzwrite failed");
-            break;
+        CompressTask* t = &g_task;
+        off_t extent = lseek(t->dup_fd, 0, SEEK_END);
+        if (extent <= 0) {
+            HP_ERR("jfr-gz-writer: chunk is empty (extent=%lld)", (long long)extent);
+            close(t->dup_fd);
+            g_task_ready.store(false, std::memory_order_release);
+            continue;
         }
+        lseek(t->dup_fd, 0, SEEK_SET);
+
+        gzFile gz = gzopen(t->gz_path, "wb");
+        if (!gz) {
+            HP_ERR("jfr-gz-writer: gzopen(%s) failed", t->gz_path);
+            close(t->dup_fd);
+            g_task_ready.store(false, std::memory_order_release);
+            continue;
+        }
+
+        char buf[65536];
+        ssize_t n;
+        while ((n = read(t->dup_fd, buf, sizeof(buf))) > 0) {
+            if (gzwrite(gz, buf, (unsigned)n) == 0) {
+                HP_ERR("jfr-gz-writer: gzwrite failed");
+                break;
+            }
+        }
+
+        gzclose(gz);
+        close(t->dup_fd);
+
+        HP_INFO("jfr-gz-writer: compressed %s → %s", t->jfr_path, t->gz_path);
+        g_task_ready.store(false, std::memory_order_release);
     }
-
-    gzclose(gz);
-    close(t->dup_fd);
-
-    HP_INFO("jfr-gz-writer: compressed %s → %s", t->jfr_path, t->gz_path);
-    g_active_dup_fd.store(-1, std::memory_order_release);
     return nullptr;
 }
 
-// ── Hook function ─────────────────────────────────────────────────────────────
+// ── Hook functions ────────────────────────────────────────────────────────────
 
 using doit_fn = void (*)(void* self);
-static doit_fn g_orig_write_doit = nullptr;
+static doit_fn        g_orig_write_doit = nullptr;
+static doit_fn        g_orig_clear_doit = nullptr;
 static hp::VtablePatch g_patch_write;
+static hp::VtablePatch g_patch_clear;
 
 static void hooked_write_doit(void* self) {
     // Always call original first — it writes safepoint checkpoint events.
     if (g_orig_write_doit) g_orig_write_doit(self);
+
+    // Skip if a task is already queued for this chunk.
+    if (g_task_ready.load(std::memory_order_acquire)) return;
 
     void* cw = get_chunk_writer(self);
     if (!cw) return;
@@ -191,13 +180,9 @@ static void hooked_write_doit(void* self) {
     int  cur_fd = *fd_ptr;
     if (cur_fd < 0) return;
 
-    // Skip if a compressor is already active for this chunk.
-    if (g_active_dup_fd.load(std::memory_order_acquire) >= 0) return;
-
     // Determine chunk file path — F_GETPATH uses no malloc.
     char jfr_path[MAXPATHLEN] = {};
     if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
-        // Fallback: JfrChunk::path()
         if (g_chunk_path) {
             void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
             if (chunk) {
@@ -225,65 +210,92 @@ static void hooked_write_doit(void* self) {
     }
 
     // Fill pre-allocated static task (no heap allocation at safepoint).
-    g_task.cw_fd_ptr = fd_ptr;
-    g_task.dup_fd    = dup_fd;
+    g_task.dup_fd = dup_fd;
     snprintf(g_task.jfr_path, sizeof(g_task.jfr_path), "%s", jfr_path);
     snprintf(g_task.gz_path,  sizeof(g_task.gz_path),  "%s", gz_path);
 
-    g_active_dup_fd.store(dup_fd, std::memory_order_release);
-    HP_INFO("jfr-gz-writer: spawning compressor for %s", g_task.jfr_path);
+    g_task_ready.store(true, std::memory_order_release);
+    HP_INFO("jfr-gz-writer: chunk ready for compression: %s", g_task.jfr_path);
+}
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-    if (pthread_create(&g_compress_tid, &attr, compress_thread, nullptr) != 0) {
-        HP_ERR("jfr-gz-writer: pthread_create failed");
-        pthread_attr_destroy(&attr);
-        close(dup_fd);
-        g_active_dup_fd.store(-1, std::memory_order_release);
-        g_compress_tid = 0;
-        return;
+static void hooked_clear_doit(void* self) {
+    // Always call original.
+    if (g_orig_clear_doit) g_orig_clear_doit(self);
+
+    // Clear::doit fires after post_safepoint_write closes the chunk.
+    // If a task is waiting, wake the compressor thread.
+    if (g_task_ready.load(std::memory_order_acquire)) {
+        HP_DBG("jfr-gz-writer: Clear::doit — signalling compressor");
+        sem_post(&g_compress_sem);
     }
-    pthread_attr_destroy(&attr);
 }
 
 // ── install / uninstall ───────────────────────────────────────────────────────
 
 static void install() {
-    g_drain_stop.store(false, std::memory_order_relaxed);
+    g_stop.store(false, std::memory_order_relaxed);
+
+    bool ok = true;
     if (g_patch_write.apply("libjvm",
                              hp::slots::JFR_SAFEPOINT_WRITE_DOIT.vtable_sym,
                              hp::slots::JFR_SAFEPOINT_WRITE_DOIT.expected_slot,
                              (void*)hooked_write_doit)) {
         g_orig_write_doit = (doit_fn)g_patch_write.orig_fn;
         HP_INFO("jfr-gz-writer: JfrSafepointWriteVMOperation::doit hooked");
-        HP_INFO("jfr-gz-writer: installed");
     } else {
         HP_ERR("jfr-gz-writer: failed to hook JfrSafepointWriteVMOperation::doit");
+        ok = false;
     }
+
+    if (g_patch_clear.apply("libjvm",
+                             hp::slots::JFR_SAFEPOINT_CLEAR_DOIT.vtable_sym,
+                             hp::slots::JFR_SAFEPOINT_CLEAR_DOIT.expected_slot,
+                             (void*)hooked_clear_doit)) {
+        g_orig_clear_doit = (doit_fn)g_patch_clear.orig_fn;
+        HP_INFO("jfr-gz-writer: JfrSafepointClearVMOperation::doit hooked");
+    } else {
+        HP_ERR("jfr-gz-writer: failed to hook JfrSafepointClearVMOperation::doit");
+        ok = false;
+    }
+
+    if (ok) HP_INFO("jfr-gz-writer: installed");
 }
 
 static void uninstall() {
-    // Signal compress thread to stop and join before JFR tears down its structs.
-    g_drain_stop.store(true, std::memory_order_release);
-    pthread_t tid = g_compress_tid;
-    if (tid != 0) {
-        pthread_join(tid, nullptr);
+    // Wake compressor thread so it can see g_stop and exit.
+    g_stop.store(true, std::memory_order_release);
+    sem_post(&g_compress_sem);
+    if (g_compress_tid != 0) {
+        pthread_join(g_compress_tid, nullptr);
         g_compress_tid = 0;
     }
     g_patch_write.revert();
+    g_patch_clear.revert();
     g_orig_write_doit = nullptr;
+    g_orig_clear_doit = nullptr;
     HP_INFO("jfr-gz-writer: uninstalled");
 }
 
 // ── JVMTI callbacks ───────────────────────────────────────────────────────────
 
 static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
+    sem_init(&g_compress_sem, 0, 0);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+    if (pthread_create(&g_compress_tid, &attr, compress_thread, nullptr) != 0) {
+        HP_ERR("jfr-gz-writer: failed to start compressor thread");
+        sem_destroy(&g_compress_sem);
+    }
+    pthread_attr_destroy(&attr);
+
     install();
 }
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
     uninstall();
+    sem_destroy(&g_compress_sem);
 }
 
 // ── agent entry ───────────────────────────────────────────────────────────────
