@@ -26,9 +26,18 @@ public class Demo {
         rec.stop();
         rec.close();
 
-        // Give the agent's compress thread a moment to finish gzclose().
-        Thread.sleep(1000);
+        // The agent compresses on VMDeath (after main returns), but we need
+        // to validate inside this process.  Poll until the gz appears — the
+        // agent's uninstall() runs concurrently in the shutdown sequence and
+        // writes the file before the JVM fully exits.
+        // We poll up to 5 s with 50 ms steps.
+        for (int i = 0; i < 100 && !Files.exists(gzPath); i++)
+            Thread.sleep(50);
 
+        validate(jfrPath, gzPath);
+    }
+
+    private static void validate(Path jfrPath, Path gzPath) throws Exception {
         boolean rawExists = Files.exists(jfrPath) && Files.size(jfrPath) > 512;
         boolean gzExists  = Files.exists(gzPath);
         long    gzSize    = gzExists ? Files.size(gzPath) : 0L;
@@ -40,7 +49,7 @@ public class Demo {
                      new BufferedInputStream(new FileInputStream(gzPath.toFile())))) {
                 byte[] header = gis.readNBytes(4);
                 gzValid  = true;
-                // JFR magic: "FLR" + 0x00 (SapMachine/OpenJDK 25) or 0x01 (older builds)
+                // JFR magic: "FLR\0" (SapMachine/OpenJDK 25) or "FLR\1" (older)
                 jfrMagic = header.length == 4
                         && header[0] == 'F'
                         && header[1] == 'L'

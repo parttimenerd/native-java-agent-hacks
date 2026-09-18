@@ -45,7 +45,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
-#include <semaphore.h>
+
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -106,21 +106,39 @@ static bool fd_to_path(int fd, char* buf, size_t buflen) {
 // ── Compressor state ──────────────────────────────────────────────────────────
 
 struct CompressTask {
+    int*  cw_fd_ptr;              // pointer into live CW struct — monitored for -1 (chunk closed)
     int   dup_fd;                 // our read-only dup of the chunk fd
     char  jfr_path[MAXPATHLEN];   // path of the chunk file
     char  gz_path[MAXPATHLEN];    // output gz path
 };
 static CompressTask      g_task;
 static std::atomic<bool> g_task_ready{false};  // set by Clear::doit, cleared by compressor
-static sem_t             g_compress_sem;        // signalled by Clear::doit
+static pthread_mutex_t   g_compress_mu  = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t    g_compress_cv  = PTHREAD_COND_INITIALIZER;
+static bool              g_compress_sig = false;  // protected by g_compress_mu
 static std::atomic<bool> g_stop{false};
 static pthread_t         g_compress_tid = 0;
 
 static void* compress_thread(void* /*arg*/) {
     while (true) {
-        sem_wait(&g_compress_sem);
+        // Wait for a signal, but wake every 50 ms to poll for chunk close
+        // when Clear::doit doesn't fire (e.g. final chunk on rec.close()).
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 50 * 1000000;  // +50 ms
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+
+        pthread_mutex_lock(&g_compress_mu);
+        if (!g_compress_sig)
+            pthread_cond_timedwait(&g_compress_cv, &g_compress_mu, &ts);
+        g_compress_sig = false;
+        pthread_mutex_unlock(&g_compress_mu);
+
         if (g_stop.load(std::memory_order_acquire)) break;
+
+        // If a task is ready and the chunk is closed, compress it.
         if (!g_task_ready.load(std::memory_order_acquire)) continue;
+        if (g_task.cw_fd_ptr && *g_task.cw_fd_ptr != -1) continue;  // not closed yet
 
         CompressTask* t = &g_task;
         off_t extent = lseek(t->dup_fd, 0, SEEK_END);
@@ -210,6 +228,7 @@ static void hooked_write_doit(void* self) {
     }
 
     // Fill pre-allocated static task (no heap allocation at safepoint).
+    g_task.cw_fd_ptr = fd_ptr;
     g_task.dup_fd = dup_fd;
     snprintf(g_task.jfr_path, sizeof(g_task.jfr_path), "%s", jfr_path);
     snprintf(g_task.gz_path,  sizeof(g_task.gz_path),  "%s", gz_path);
@@ -226,7 +245,10 @@ static void hooked_clear_doit(void* self) {
     // If a task is waiting, wake the compressor thread.
     if (g_task_ready.load(std::memory_order_acquire)) {
         HP_DBG("jfr-gz-writer: Clear::doit — signalling compressor");
-        sem_post(&g_compress_sem);
+        pthread_mutex_lock(&g_compress_mu);
+        g_compress_sig = true;
+        pthread_cond_signal(&g_compress_cv);
+        pthread_mutex_unlock(&g_compress_mu);
     }
 }
 
@@ -262,9 +284,11 @@ static void install() {
 }
 
 static void uninstall() {
-    // Wake compressor thread so it can see g_stop and exit.
     g_stop.store(true, std::memory_order_release);
-    sem_post(&g_compress_sem);
+    pthread_mutex_lock(&g_compress_mu);
+    g_compress_sig = true;
+    pthread_cond_signal(&g_compress_cv);
+    pthread_mutex_unlock(&g_compress_mu);
     if (g_compress_tid != 0) {
         pthread_join(g_compress_tid, nullptr);
         g_compress_tid = 0;
@@ -279,14 +303,11 @@ static void uninstall() {
 // ── JVMTI callbacks ───────────────────────────────────────────────────────────
 
 static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
-    sem_init(&g_compress_sem, 0, 0);
-
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
     if (pthread_create(&g_compress_tid, &attr, compress_thread, nullptr) != 0) {
         HP_ERR("jfr-gz-writer: failed to start compressor thread");
-        sem_destroy(&g_compress_sem);
     }
     pthread_attr_destroy(&attr);
 
@@ -295,7 +316,6 @@ static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
     uninstall();
-    sem_destroy(&g_compress_sem);
 }
 
 // ── agent entry ───────────────────────────────────────────────────────────────
