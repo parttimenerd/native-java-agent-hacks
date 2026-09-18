@@ -28,31 +28,18 @@ import glob
 import subprocess
 import shutil
 import datetime
-import tempfile
 from collections import defaultdict
 
 BLOCK_SIZE = 4096
 MIN_FILE_SIZE = 65536  # skip files smaller than 64KB (still collecting)
 
 
-def split_to_blocks(sources, outdir):
-    n = 0
-    for s in sources:
-        data = open(s, 'rb').read()
-        for i in range(0, len(data), BLOCK_SIZE):
-            with open(os.path.join(outdir, f'{n:06d}.bin'), 'wb') as f:
-                f.write(data[i:i + BLOCK_SIZE])
-            n += 1
-    return n
-
-
-def train_dict(sample_dir, out_path, dict_size):
-    bins = sorted(glob.glob(os.path.join(sample_dir, '*.bin')))
-    if not bins:
-        print(f"  ERROR: no sample blocks in {sample_dir}", file=sys.stderr)
-        return False
+def train_dict(sources, out_path, dict_size):
+    # Use -B<block_size> so zstd splits internally — avoids "arg list too long"
+    # for large source files (e.g. 92 MB JDK25 default JFR → 23 K blocks).
     result = subprocess.run(
-        ['zstd', '--train', *bins, '--maxdict', str(dict_size), '-o', out_path],
+        ['zstd', '--train', f'-B{BLOCK_SIZE}', *sources,
+         '--maxdict', str(dict_size), '-o', out_path],
         capture_output=True, text=True
     )
     for line in result.stdout.splitlines() + result.stderr.splitlines():
@@ -69,16 +56,13 @@ def emit(sources, pkg_dir, name, today, dict_size, indent=''):
     print(f"{indent}--- {name}  ({len(sources)} files, {total_kb} KB) ---")
     for s in sources:
         print(f"{indent}    {os.path.basename(s)} ({os.path.getsize(s)//1024} KB)")
-    with tempfile.TemporaryDirectory(prefix='jfr-train-') as tmp:
-        n = split_to_blocks(sources, tmp)
-        print(f"{indent}  {n} blocks of {BLOCK_SIZE} B")
-        versioned = os.path.join(pkg_dir, f'jfr-dict-{name}-{today}.zstd')
-        latest    = os.path.join(pkg_dir, f'jfr-dict-{name}-latest.zstd')
-        if train_dict(tmp, versioned, dict_size):
-            sz = os.path.getsize(versioned)
-            shutil.copy(versioned, latest)
-            print(f"{indent}  -> {os.path.basename(versioned)} ({sz//1024} KB)")
-            print(f"{indent}  -> {os.path.basename(latest)} (latest copy)")
+    versioned = os.path.join(pkg_dir, f'jfr-dict-{name}-{today}.zstd')
+    latest    = os.path.join(pkg_dir, f'jfr-dict-{name}-latest.zstd')
+    if train_dict(sources, versioned, dict_size):
+        sz = os.path.getsize(versioned)
+        shutil.copy(versioned, latest)
+        print(f"{indent}  -> {os.path.basename(versioned)} ({sz//1024} KB)")
+        print(f"{indent}  -> {os.path.basename(latest)} (latest copy)")
     print()
 
 
