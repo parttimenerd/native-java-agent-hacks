@@ -13,8 +13,7 @@ Demo.class: Demo.java
 
 test: libjfr_gz_writer.$(LIB_EXT) Demo.class
 	@rm -f /tmp/jfr-gz-writer-test.jfr /tmp/jfr-gz-writer-test.jfr.gz
-	@java -agentpath:$(CURDIR)/libjfr_gz_writer.$(LIB_EXT) \
-	  -XX:StartFlightRecording=filename=/tmp/jfr-gz-writer-test.jfr,duration=3s \
+	@java -agentpath:$(CURDIR)/libjfr_gz_writer.$(LIB_EXT)=info,output=/tmp/jfr-gz-writer-test.jfr.gz \
 	  -cp . Demo > /tmp/jfr_gz_writer_out.txt 2>&1 \
 	  || { cat /tmp/jfr_gz_writer_out.txt; echo "FAIL: jfr-gz-writer (demo exit)"; exit 1; }
 	@grep -q "DEMO-PASS" /tmp/jfr_gz_writer_out.txt \
