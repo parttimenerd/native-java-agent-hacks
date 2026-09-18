@@ -69,9 +69,11 @@ inline const VtableSlot ALL_SLOTS[] = {
     VM_THREADDUMP_DOIT,
     JFR_EVENT_THROTTLER_NEXT_WINDOW,
     G1EDEN_POOL_GET_MEMORY_USAGE,
+    JFR_SAFEPOINT_WRITE_DOIT,
+    JFR_SAFEPOINT_CLEAR_DOIT,
 };
 
-inline constexpr int N_ALL_SLOTS = 25;
+inline constexpr int N_ALL_SLOTS = 27;
 
 } // namespace slots
 } // namespace hp

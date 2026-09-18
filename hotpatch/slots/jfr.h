@@ -55,5 +55,23 @@ inline const VtableSlot JFR_EVENT_THROTTLER_NEXT_WINDOW = {
     "JfrEventThrottler::next_window_params(...)"
 };
 
+// ← used by experiments/jfr-gz-writer
+inline const VtableSlot JFR_SAFEPOINT_WRITE_DOIT = {
+    "libjvm",
+    "__ZTV28JfrSafepointWriteVMOperation",
+    0,
+    "__ZN28JfrSafepointWriteVMOperation4doitEv",
+    "JfrSafepointWriteVMOperation::doit() [slot 0]"
+};
+
+// ← used by experiments/jfr-gz-writer
+inline const VtableSlot JFR_SAFEPOINT_CLEAR_DOIT = {
+    "libjvm",
+    "__ZTV28JfrSafepointClearVMOperation",
+    0,
+    "__ZN28JfrSafepointClearVMOperation4doitEv",
+    "JfrSafepointClearVMOperation::doit() [slot 0]"
+};
+
 } // namespace slots
 } // namespace hp
