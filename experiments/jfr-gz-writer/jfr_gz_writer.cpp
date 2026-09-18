@@ -44,7 +44,6 @@
 #include "slots.h"
 #include <zlib.h>
 #include <zstd.h>
-#include <zdict.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -87,11 +86,7 @@ enum class Compress { GZ, GZ9, ZSTD, ZSTDMAX };
 static Compress g_compress   = Compress::GZ9;  // default: gzip level 9
 static int      g_zstd_level = 0;              // 0 = use algorithm default
 
-// Zstd dictionary (loaded at startup from dict= option).
-static ZSTD_CDict*        g_cdict      = nullptr;
-static ZSTD_CCtx*         g_cctx       = nullptr;  // reusable context (compressor thread only)
-static std::vector<char>  g_dict_bytes;             // raw dict bytes, kept for emitdict
-static bool               g_emit_dict  = false;     // write FILE.dict alongside output
+
 
 // ── Navigate from doit 'this' → JfrChunkWriter* ──────────────────────────────
 
@@ -254,18 +249,10 @@ static void compress_chunk(CompressTask* t) {
         size_t dst_cap = ZSTD_compressBound(src.size());
         std::vector<char> dst(dst_cap);
 
-        if (g_cdict && g_cctx) {
-            // Dictionary-assisted compression.
-            csize = ZSTD_compress_usingCDict(g_cctx,
-                                             dst.data(), dst_cap,
-                                             src.data(), src.size(),
-                                             g_cdict);
-        } else {
-            int level = g_zstd_level != 0 ? g_zstd_level
-                      : (g_compress == Compress::ZSTDMAX) ? ZSTD_maxCLevel()
-                      : ZSTD_defaultCLevel();
-            csize = ZSTD_compress(dst.data(), dst_cap, src.data(), src.size(), level);
-        }
+        int level = g_zstd_level != 0 ? g_zstd_level
+                  : (g_compress == Compress::ZSTDMAX) ? ZSTD_maxCLevel()
+                  : ZSTD_defaultCLevel();
+        csize = ZSTD_compress(dst.data(), dst_cap, src.data(), src.size(), level);
 
         if (ZSTD_isError(csize)) {
             HP_ERR("jfr-gz-writer: ZSTD_compress failed: %s", ZSTD_getErrorName(csize));
@@ -285,15 +272,6 @@ static void compress_chunk(CompressTask* t) {
         g_total_cmp_bytes += (long long)csize;
         g_total_chunks++;
 
-        // On the first successful compressed chunk, emit a .dict sidecar when requested.
-        static bool dict_emitted = false;
-        if (g_emit_dict && !dict_emitted && !g_dict_bytes.empty()) {
-            char dict_path[MAXPATHLEN];
-            snprintf(dict_path, sizeof(dict_path), "%s.dict", t->out_path);
-            if (write_file(dict_path, g_dict_bytes.data(), g_dict_bytes.size()))
-                HP_INFO("jfr-gz-writer: dict sidecar → %s (%zu B)", dict_path, g_dict_bytes.size());
-            dict_emitted = true;
-        }
     }
 }
 
@@ -498,49 +476,9 @@ static void uninstall() {
                 g_total_chunks, g_total_raw_bytes, g_total_cmp_bytes, ratio, saving);
     }
 
-    if (g_cctx)  { ZSTD_freeCCtx(g_cctx);   g_cctx  = nullptr; }
-    if (g_cdict) { ZSTD_freeCDict(g_cdict);  g_cdict = nullptr; }
-    g_dict_bytes.clear(); g_dict_bytes.shrink_to_fit();
-
     HP_INFO("jfr-gz-writer: uninstalled");
 }
 
-// ── Load zstd dictionary from a file ─────────────────────────────────────────
-
-static bool load_dict(const char* path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        HP_ERR("jfr-gz-writer: dict open(%s): %s", path, strerror(errno));
-        return false;
-    }
-    off_t sz = lseek(fd, 0, SEEK_END);
-    lseek(fd, 0, SEEK_SET);
-    if (sz <= 0) { close(fd); HP_ERR("jfr-gz-writer: dict file empty: %s", path); return false; }
-
-    std::vector<char> buf((size_t)sz);
-    ssize_t got = read(fd, buf.data(), buf.size());
-    close(fd);
-    if (got != sz) { HP_ERR("jfr-gz-writer: dict short read: %s", path); return false; }
-
-    int level = g_zstd_level != 0 ? g_zstd_level
-              : (g_compress == Compress::ZSTDMAX) ? ZSTD_maxCLevel()
-              : ZSTD_defaultCLevel();
-
-    g_cdict = ZSTD_createCDict(buf.data(), buf.size(), level);
-    if (!g_cdict) { HP_ERR("jfr-gz-writer: ZSTD_createCDict failed"); return false; }
-
-    g_cctx = ZSTD_createCCtx();
-    if (!g_cctx) {
-        ZSTD_freeCDict(g_cdict); g_cdict = nullptr;
-        HP_ERR("jfr-gz-writer: ZSTD_createCCtx failed");
-        return false;
-    }
-
-    g_dict_bytes = std::move(buf);  // keep raw bytes for emitdict
-
-    HP_INFO("jfr-gz-writer: loaded zstd dictionary from %s (%lld B)", path, (long long)sz);
-    return true;
-}
 
 // ── JVMTI callbacks ───────────────────────────────────────────────────────────
 
@@ -593,19 +531,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
             default:                cname = "gz";      break;
         }
         HP_INFO("jfr-gz-writer: compress = %s", cname);
-
-        if (parse_option(options, "dict=", val, sizeof(val))) {
-            if (g_compress == Compress::ZSTD || g_compress == Compress::ZSTDMAX) {
-                load_dict(val);
-            } else {
-                HP_INFO("jfr-gz-writer: dict= ignored for non-zstd algorithm");
-            }
-        }
-
-        if (strstr(options, "emitdict")) {
-            g_emit_dict = true;
-            HP_INFO("jfr-gz-writer: emitdict enabled — will write FILE.dict sidecar");
-        }
     }
 
     g_chunk_path = (chunk_path_fn)hp::find_symbol("libjvm", "__ZNK8JfrChunk4pathEv");
