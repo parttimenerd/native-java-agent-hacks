@@ -26,7 +26,6 @@
  * JfrChunkWriter layout verified by disassembly of SapMachine 25 aarch64:
  *   +0:  char*    buf_base
  *   +8:  char*    buf_cur
- *   +64: int64_t  file_offset
  *   +72: int      fd          ← swapped with memfd
  *   +80: JfrChunk*            ← path() returns const char*
  *
@@ -58,7 +57,6 @@
 // ── Verified struct offsets (SapMachine 25 aarch64, disassembly-confirmed) ───
 
 static constexpr int CW_OFFSET_FD           = 72;  // JfrChunkWriter: int fd
-static constexpr int CW_OFFSET_FILE_OFFSET  = 64;  // JfrChunkWriter: int64_t file_offset
 static constexpr int CW_OFFSET_CHUNK_PTR    = 80;  // JfrChunkWriter: JfrChunk*
 static constexpr int SERVICE_OFFSET_STORAGE = 32;  // JfrRecorderService: JfrStorage*
 static constexpr int STORAGE_OFFSET_CW      = 32;  // JfrStorage: JfrChunkWriter*
@@ -124,12 +122,14 @@ static gzFile ensure_gz_open(void* chunk_writer) {
 
 // ── Drain memfd → gzFile ─────────────────────────────────────────────────────
 
-static void drain_memfd_to_gz(gzFile gz, int64_t bytes_written) {
-    if (g_mem_fd < 0 || !gz || bytes_written <= 0) return;
+static void drain_memfd_to_gz(gzFile gz) {
+    if (g_mem_fd < 0 || !gz) return;
 
+    off_t extent = lseek(g_mem_fd, 0, SEEK_END);
+    if (extent <= 0) return;
     lseek(g_mem_fd, 0, SEEK_SET);
-    std::vector<char> buf((size_t)bytes_written);
-    ssize_t got = read(g_mem_fd, buf.data(), (size_t)bytes_written);
+    std::vector<char> buf((size_t)extent);
+    ssize_t got = read(g_mem_fd, buf.data(), (size_t)extent);
     if (got > 0)
         gzwrite(gz, buf.data(), (unsigned)got);
 
@@ -157,7 +157,6 @@ static void hooked_write_doit(void* self) {
     }
 
     int*     fd_ptr     = (int*)    ((uint8_t*)cw + CW_OFFSET_FD);
-    int64_t* offset_ptr = (int64_t*)((uint8_t*)cw + CW_OFFSET_FILE_OFFSET);
 
     if (g_mem_fd < 0) {
         g_mem_fd = make_anon_fd();
@@ -168,31 +167,39 @@ static void hooked_write_doit(void* self) {
         }
     }
 
-    // Save original fd and file_offset; redirect writes to memfd at offset 0.
+    // Save original fd; redirect writes to memfd.
     if (g_orig_fd < 0) g_orig_fd = *fd_ptr;
-    int64_t saved_offset = *offset_ptr;
-    *fd_ptr     = g_mem_fd;
-    *offset_ptr = 0;
+    *fd_ptr = g_mem_fd;
 
     if (g_orig_write_doit) g_orig_write_doit(self);
 
-    // After the original call, file_offset reflects bytes written to memfd.
-    int64_t bytes_written = *offset_ptr;
-
-    // Restore originals.
-    *fd_ptr     = g_orig_fd;
-    *offset_ptr = saved_offset + bytes_written;
+    // Restore original fd.
+    *fd_ptr = g_orig_fd;
 
     gzFile gz = ensure_gz_open(cw);
-    if (gz) drain_memfd_to_gz(gz, bytes_written);
+    if (gz) drain_memfd_to_gz(gz);
 }
 
 static void hooked_clear_doit(void* self) {
     std::lock_guard<std::mutex> lk(g_state_mu);
 
+    void* cw = get_chunk_writer(self);
+    int* fd_ptr = cw ? (int*)((uint8_t*)cw + CW_OFFSET_FD) : nullptr;
+
+    // Redirect final write (chunk footer/size) to memfd so it's captured in gz.
+    if (fd_ptr && g_mem_fd >= 0) {
+        if (g_orig_fd < 0) g_orig_fd = *fd_ptr;
+        *fd_ptr = g_mem_fd;
+    }
+
     if (g_orig_clear_doit) g_orig_clear_doit(self);
 
+    // Restore fd before draining.
+    if (fd_ptr && g_orig_fd >= 0) *fd_ptr = g_orig_fd;
+
+    // Drain any final bytes to gz, then close.
     if (g_gz) {
+        drain_memfd_to_gz(g_gz);
         gzclose(g_gz);
         HP_INFO("jfr-gz-writer: finalised %s", g_gz_path.c_str());
         g_gz = nullptr;
