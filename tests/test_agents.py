@@ -66,6 +66,7 @@ AGENTS = [
     "experiments/heap-dumper-seam-probe",
     "experiments/heap-dump-hijack",
     "experiments/jfr-throttle-override",
+    "experiments/jfr-gz-writer",
     "experiments/jit-logger",
     "experiments/memory-pool-faker",
     "experiments/thread-dump-spy",
@@ -332,6 +333,23 @@ def test_jfr_start_policy_guard():
         f"Expected explicit patch install evidence:\n{out}"
     assert "patch reverted on VMDeath (blocked starts=2)" in out, \
         f"Expected VMDeath cleanup evidence:\n{out}"
+
+
+# ── experiments/jfr-gz-writer ─────────────────────────────────────────────────
+
+def test_jfr_gz_writer():
+    out, code = run(["make", "-C", f"{REPO}/experiments/jfr-gz-writer", "test"],
+                    timeout=120)
+    assert code == 0, f"jfr-gz-writer demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "JFR-GZ-WRITER gzExists=true" in out, \
+        f"Expected gz output file to exist:\n{out}"
+    assert "JFR-GZ-WRITER rawExists=false" in out, \
+        f"Expected raw .jfr NOT to have bulk data:\n{out}"
+    assert "JFR-GZ-WRITER gzValid=true" in out, \
+        f"Expected .jfr.gz to be valid gzip:\n{out}"
+    assert "JFR-GZ-WRITER jfrMagic=true" in out, \
+        f"Expected JFR FLR magic inside the gz:\n{out}"
 
 
 # ── experiments/gc-cause-logger ────────────────────────────────────────────────
