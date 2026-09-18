@@ -1,63 +1,137 @@
 import jdk.jfr.Recording;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.*;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.file.*;
+import java.util.*;
 
 /**
- * Runs a JFR recording around a Renaissance benchmark invocation and prints
- * the resulting file sizes.  Used by the Makefile bench target.
+ * Runs a JFR recording around a Renaissance benchmark invocation and reports sizes.
  *
  * Usage:
- *   # with agent (gz output):
- *   java -agentpath:... Bench gz <renaissance.jar> <benchmark> <reps> <jfr_path> <gz_path>
- *   # plain JFR (no agent):
- *   java Bench plain <renaissance.jar> <benchmark> <reps> <jfr_path>
+ *   plain <jar> <benchmark|all> <reps> <jfr_path>
+ *   agent <jar> <benchmark|all> <reps> <jfr_path> <out_path>
+ *
+ * "all" passes "all" directly to Renaissance's Launcher, which runs every benchmark
+ * at its own default repetition count in a single JVM invocation.
+ * <reps> is ignored when benchmark=all.
+ *
+ * Output line:
+ *   BENCH mode=<mode> benchmark=<name> jfr_bytes=<N> out_bytes=<N> ms=<N>
+ *
+ * NOTE: When benchmark=all, Renaissance calls System.exit(1) if any benchmarks fail
+ * (e.g. Spark benchmarks on JDK 25). The BENCH line is printed via a shutdown hook
+ * so it is always emitted regardless of exit code.
  */
 public class Bench {
+
     public static void main(String[] args) throws Exception {
         if (args.length < 5) {
-            System.err.println("usage: Bench gz|plain <jar> <benchmark> <reps> <jfr_path> [gz_path]");
+            System.err.println("usage: Bench plain|agent <jar> <benchmark|all> <reps> <jfr_path> [out_path]");
             System.exit(1);
         }
         String mode      = args[0];
-        String jar       = args[1];
         String benchmark = args[2];
         int    reps      = Integer.parseInt(args[3]);
         Path   jfrPath   = Path.of(args[4]);
-        Path   gzPath    = args.length > 5 ? Path.of(args[5]) : null;
+        Path   outPath   = args.length > 5 ? Path.of(args[5]) : null;
+
+        boolean agent = "agent".equals(mode);
+        boolean all   = "all".equals(benchmark);
 
         Files.deleteIfExists(jfrPath);
-        if (gzPath != null) Files.deleteIfExists(gzPath);
+        if (outPath != null) Files.deleteIfExists(outPath);
 
         Recording rec = new Recording();
-        if ("plain".equals(mode)) {
-            rec.setDestination(jfrPath);
-        }
+        if (!agent) rec.setDestination(jfrPath);
         rec.start();
 
-        // Load and run the Renaissance benchmark via reflection so we don't
-        // need it on the compile-time classpath.
+        long t0 = System.currentTimeMillis();
+
+        // Install shutdown hook BEFORE invoking launcher so it fires even on System.exit().
+        // Captures timing and file sizes at JVM shutdown time.
+        final long startTime  = t0;
+        final Path jfrPathFin = jfrPath;
+        final Path outPathFin = outPath;
+        final String modeFin  = mode;
+        final String benchFin = benchmark;
+        final boolean agentFin = agent;
+        Thread shutdownHook = new Thread(() -> {
+            try {
+                // In agent mode, wait for the compressor thread to finish (up to 30s).
+                // rec.stop()/close() may not have been called yet if System.exit() fired
+                // during Launcher.main() — the agent's VMDeath callback joins the thread,
+                // so by the time shutdown hooks run the file should already be stable.
+                // awaitFile provides a safety net in case timing is tight.
+                if (agentFin && outPathFin != null)
+                    awaitFile(outPathFin, 30_000);
+
+                long elapsed = System.currentTimeMillis() - startTime;
+                long jfrSize = Files.exists(jfrPathFin) ? Files.size(jfrPathFin) : 0L;
+                long outSize = (outPathFin != null && Files.exists(outPathFin)) ? Files.size(outPathFin) : 0L;
+                System.out.println("BENCH"
+                        + " mode="      + modeFin
+                        + " benchmark=" + benchFin
+                        + " jfr_bytes=" + jfrSize
+                        + " out_bytes=" + outSize
+                        + " ms="        + elapsed);
+            } catch (Exception e) {
+                System.err.println("Bench shutdown hook error: " + e);
+            }
+        }, "bench-shutdown-hook");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+
+        String jar = args[1];
+        String[] launcherArgs = all
+                ? new String[]{ "all" }
+                : new String[]{ "--repetitions", String.valueOf(reps), benchmark };
+
         ClassLoader cl = new java.net.URLClassLoader(
-            new java.net.URL[]{ Path.of(jar).toUri().toURL() },
-            ClassLoader.getSystemClassLoader());
+                new java.net.URL[]{ Path.of(jar).toUri().toURL() },
+                ClassLoader.getSystemClassLoader());
         Class<?> launcher = cl.loadClass("org.renaissance.core.Launcher");
-        // Renaissance's main() accepts String[] args
-        launcher.getMethod("main", String[].class)
-                .invoke(null, (Object) new String[]{ "--repetitions", String.valueOf(reps), benchmark });
+        launcher.getMethod("main", String[].class).invoke(null, (Object) launcherArgs);
+
+        long elapsed = System.currentTimeMillis() - t0;
 
         rec.stop();
         rec.close();
 
-        if ("gz".equals(mode)) {
-            // Give the agent's compressor thread a moment to finish.
-            Thread.sleep(2000);
-        }
+        // Wait for the agent's compressor thread to finish writing.
+        if (agent && outPath != null)
+            awaitFile(outPath, 30_000);
+
+        // Deregister the shutdown hook — we'll print the BENCH line ourselves below.
+        // (If System.exit() was called during launcher.invoke(), we never reach here
+        //  and the shutdown hook fires instead.)
+        Runtime.getRuntime().removeShutdownHook(shutdownHook);
 
         long jfrSize = Files.exists(jfrPath) ? Files.size(jfrPath) : 0L;
-        long gzSize  = (gzPath != null && Files.exists(gzPath)) ? Files.size(gzPath) : 0L;
+        long outSize = (outPath != null && Files.exists(outPath)) ? Files.size(outPath) : 0L;
 
-        System.out.println("BENCH mode=" + mode + " benchmark=" + benchmark
-                + " reps=" + reps
+        System.out.println("BENCH"
+                + " mode="      + mode
+                + " benchmark=" + benchmark
                 + " jfr_bytes=" + jfrSize
-                + " gz_bytes=" + gzSize);
+                + " out_bytes=" + outSize
+                + " ms="        + elapsed);
+    }
+
+    /** Poll until the output file exists and is stable (size unchanged for 200 ms). */
+    private static void awaitFile(Path p, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        long lastSize = -1;
+        int  stable   = 0;
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(100);
+            if (!Files.exists(p)) { stable = 0; continue; }
+            long sz;
+            try { sz = Files.size(p); } catch (Exception e) { continue; }
+            if (sz > 0 && sz == lastSize) {
+                if (++stable >= 2) return;
+            } else {
+                stable   = 0;
+                lastSize = sz;
+            }
+        }
     }
 }
