@@ -10,6 +10,9 @@ TEST_CASE("find_symbol null lib: no crash") {
 TEST_CASE("find_symbol null sym: no crash") {
     CHECK(hp::find_symbol("libc", nullptr) == nullptr);
 }
+TEST_CASE("find_symbol both args null: no crash") {
+    CHECK(hp::find_symbol(nullptr, nullptr) == nullptr);
+}
 TEST_CASE("scan_vtable_base null base: -1, no crash") {
     CHECK(hp::scan_vtable_base(nullptr, (void*)1, 16, "rob") == -1);
 }
@@ -17,8 +20,25 @@ TEST_CASE("scan_vtable_base null target: -1, no crash") {
     void* arr[4] = {(void*)1,(void*)2,(void*)3,(void*)4};
     CHECK(hp::scan_vtable_base(arr, nullptr, 4, "rob") == -1);
 }
+TEST_CASE("scan_vtable_base both null: -1, no crash") {
+    CHECK(hp::scan_vtable_base(nullptr, nullptr, 16, "rob") == -1);
+}
+TEST_CASE("scan_vtable_base max_scan negative: -1, no crash") {
+    void* arr[4] = {(void*)1,(void*)2,(void*)3,(void*)4};
+    CHECK(hp::scan_vtable_base(arr, (void*)1, -1, "rob") == -1);
+}
 TEST_CASE("make_writable null: returns false, no crash") {
     CHECK_FALSE(hp::make_writable(nullptr, 64));
+}
+TEST_CASE("make_text_writable null: returns false, no crash") {
+    CHECK_FALSE(hp::make_text_writable(nullptr, 64));
+}
+TEST_CASE("restore_protection null: returns false, no crash") {
+#ifdef __APPLE__
+    CHECK_FALSE(hp::restore_protection(nullptr, 64, VM_PROT_READ | VM_PROT_WRITE));
+#else
+    CHECK_FALSE(hp::restore_protection(nullptr, 64, PROT_READ | PROT_WRITE));
+#endif
 }
 
 TEST_CASE("make_writable + restore round-trip 10000x") {
@@ -35,6 +55,9 @@ TEST_CASE("make_writable + restore round-trip 10000x") {
     munmap(p, 4096);
 }
 
+static int rob_hook_42(void*) { return 42; }
+static int rob_hook_99(void*) { return 99; }
+
 TEST_CASE("AgentContext 64 patches apply and revert cleanly") {
     struct Tiny { virtual void f(){} virtual ~Tiny(){} };
     static Tiny arr[64];
@@ -43,6 +66,58 @@ TEST_CASE("AgentContext 64 patches apply and revert cleanly") {
     for (int i = 0; i < 64; i++)
         ctx.patch_instance_vtable(&arr[i], 0, (void*)H::fn, 4);
     CHECK(true);  // ~AgentContext reverts all — no crash = pass
+}
+
+TEST_CASE("InstanceVtablePatch: 1000 apply/revert cycles same object, no corruption") {
+    struct Tiny { virtual int v() { return 1; } virtual ~Tiny(){} };
+    Tiny obj;
+    void* orig = (*(void***)((char*)&obj))[0];
+    for (int i = 0; i < 1000; i++) {
+        hp::InstanceVtablePatch p;
+        REQUIRE(p.prepare(&obj, 4));
+        REQUIRE(p.patch_slot(0, (void*)rob_hook_42));
+        p.commit(&obj);
+        CHECK(p.is_active());
+        p.revert();
+        CHECK_FALSE(p.is_active());
+        // vtable must be restored each time
+        CHECK((*(void***)((char*)&obj))[0] == orig);
+    }
+}
+
+TEST_CASE("InstanceVtablePatch double-revert same patch is safe") {
+    struct Tiny { virtual int v() { return 7; } virtual ~Tiny(){} };
+    Tiny obj;
+    hp::InstanceVtablePatch p;
+    REQUIRE(p.prepare(&obj, 4));
+    REQUIRE(p.patch_slot(0, (void*)rob_hook_99));
+    p.commit(&obj);
+    p.revert();
+    p.revert();  // second revert on already-reverted patch — must not crash
+    CHECK_FALSE(p.is_active());
+}
+
+TEST_CASE("InlinePatch default-constructed: not active, no crash on revert") {
+    hp::InlinePatch<void(*)()> p;
+    CHECK_FALSE(p.is_active());
+    p.revert();
+    CHECK_FALSE(p.is_active());
+}
+
+TEST_CASE("VtablePatch default-constructed: not active, no crash on revert/apply") {
+    hp::VtablePatch<void(*)()> p;
+    CHECK_FALSE(p.is_active());
+    p.revert();
+    CHECK_FALSE(p.apply());  // apply() with no saved state returns false
+    CHECK_FALSE(p.is_active());
+}
+
+TEST_CASE("InstanceVtablePatch default-constructed: not active, no crash on revert/apply") {
+    hp::InstanceVtablePatch p;
+    CHECK_FALSE(p.is_active());
+    p.revert();
+    CHECK_FALSE(p.apply());  // no saved state → false
+    CHECK_FALSE(p.is_active());
 }
 
 #endif // !HOTPATCH_TEST_AGENT

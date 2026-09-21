@@ -33,14 +33,60 @@ TEST_CASE("parse_log_level: HOTPATCH_LOG=trace -> 3") {
     CHECK(hp::parse_log_level(nullptr) == 3);
     unsetenv("HOTPATCH_LOG");
 }
+TEST_CASE("parse_log_level: HOTPATCH_LOG=warn -> 0") {
+    setenv("HOTPATCH_LOG", "warn", 1);
+    CHECK(hp::parse_log_level(nullptr) == 0);
+    unsetenv("HOTPATCH_LOG");
+}
+TEST_CASE("parse_log_level: HOTPATCH_LOG=info -> 1") {
+    setenv("HOTPATCH_LOG", "info", 1);
+    CHECK(hp::parse_log_level(nullptr) == 1);
+    unsetenv("HOTPATCH_LOG");
+}
 TEST_CASE("parse_log_level: agent options override HOTPATCH_LOG") {
     setenv("HOTPATCH_LOG", "error", 1);
     CHECK(hp::parse_log_level("verbose") == 2);
     unsetenv("HOTPATCH_LOG");
 }
+TEST_CASE("parse_log_level: unknown HOTPATCH_LOG value -> 1 (default)") {
+    setenv("HOTPATCH_LOG", "unknown_level_xyz", 1);
+    CHECK(hp::parse_log_level(nullptr) == 1);
+    unsetenv("HOTPATCH_LOG");
+}
+TEST_CASE("parse_log_level: empty string options -> reads env (default 1)") {
+    unsetenv("HOTPATCH_LOG");
+    CHECK(hp::parse_log_level("") == 1);
+}
+TEST_CASE("parse_log_level: empty HOTPATCH_LOG string -> 1 (default)") {
+    setenv("HOTPATCH_LOG", "", 1);
+    CHECK(hp::parse_log_level(nullptr) == 1);
+    unsetenv("HOTPATCH_LOG");
+}
 
-TEST_CASE("log_patch_inventory: no crash") {
+TEST_CASE("log_patch_inventory: no crash when no active patches") {
     hp::log_patch_inventory();
+}
+
+static void log_inv_hook(void*) {}
+
+TEST_CASE("log_patch_inventory: no crash with active instance patches") {
+    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    static Tiny obj1, obj2;
+    hp::AgentContext ctx("test-inventory-active");
+    ctx.patch_instance_vtable(&obj1, 0, (void*)log_inv_hook, 4);
+    ctx.patch_instance_vtable(&obj2, 0, (void*)log_inv_hook, 4);
+    hp::log_patch_inventory();  // should log 2 active patches, no crash
+}
+
+TEST_CASE("log_patch_inventory: no crash after revert_all") {
+    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    Tiny obj;
+    {
+        hp::AgentContext ctx("test-inventory-reverted");
+        ctx.patch_instance_vtable(&obj, 0, (void*)log_inv_hook, 4);
+        ctx.revert_all();
+        hp::log_patch_inventory();  // registry shows deactivated entries — no crash
+    }
 }
 
 TEST_CASE("patch registry: 64 patches accepted") {
