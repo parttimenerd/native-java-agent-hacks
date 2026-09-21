@@ -766,6 +766,11 @@ struct InstanceVtablePatch : detail::PatchBase {
     int     nslots_       = 0;
     void*   orig          = nullptr;  // original fn at the patched slot (single-slot convenience)
 
+    ~InstanceVtablePatch() {
+        free(fake_vtable);
+        fake_vtable = nullptr;
+    }
+
     void revert_base() override { revert(); }
 
     // Re-apply after revert() — uses saved vptr_loc and existing fake_vtable
@@ -842,11 +847,10 @@ struct InstanceVtablePatch : detail::PatchBase {
             detail::atomic_store_ptr(vptr_loc, orig_vtable);
             HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", orig_vtable);
         }
-        free(fake_vtable);
-        fake_vtable = nullptr;
         orig_vtable = nullptr;
         vptr_loc    = nullptr;
         // vptr_loc_saved_ intentionally NOT cleared — needed for apply()
+        // fake_vtable intentionally NOT freed here — freed in destructor, needed for re-apply
         nslots_     = 0;
     }
 
@@ -1129,11 +1133,7 @@ private:
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 7.  AgentContext — fluent RAII wrapper for JVMTI agent boilerplate
-// ─────────────────────────────────────────────────────────────────────────────
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 7.  AgentContext — RAII patch manager
+// 7.  AgentContext — RAII patch manager (constructor-only, no JVMTI dependency)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
@@ -1221,8 +1221,11 @@ private:
         if (npatch_ < kMaxPatches) {
             patches_[npatch_++] = p;
         } else {
-            HP_ERR("%s: patch limit (%d) exceeded, dropping %s", name_, kMaxPatches, sym);
-            delete p;
+            HP_ERR("%s: patch limit (%d) exceeded for %s — patch will leak (programming error)",
+                   name_, kMaxPatches, sym ? sym : "?");
+            // Don't delete p — caller holds a reference to it. Intentional leak.
+            // Mark context as failed.
+            if (ok_) { ok_ = false; error_msg_ = sym ? sym : "limit exceeded"; }
             return;
         }
         if (!patch_ok && ok_) {
