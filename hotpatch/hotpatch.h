@@ -47,6 +47,8 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <functional>
+#include <string_view>
+#include <type_traits>
 
 #ifdef __APPLE__
 #  include <mach-o/dyld.h>
@@ -81,10 +83,19 @@ static int g_log_level = 1;  // 0=errors 1=info 2=debug
  *   hp::g_log_level = hp::parse_log_level(options);
  */
 inline int parse_log_level(const char* options) {
-    if (!options) return 1;
-    if (strstr(options, "quiet"))   return 0;
-    if (strstr(options, "verbose")) return 2;
-    return 1;
+    if (options) {
+        if (strstr(options, "quiet"))   return 0;
+        if (strstr(options, "verbose")) return 2;
+        if (strstr(options, "trace"))   return 3;
+    }
+    const char* env = getenv("HOTPATCH_LOG");
+    if (env) {
+        if (strcmp(env, "error") == 0 || strcmp(env, "warn") == 0) return 0;
+        if (strcmp(env, "info")  == 0) return 1;
+        if (strcmp(env, "debug") == 0) return 2;
+        if (strcmp(env, "trace") == 0) return 3;
+    }
+    return 1;  // default: info
 }
 
 } // namespace hp  (macros must be outside namespace)
@@ -97,6 +108,8 @@ inline int parse_log_level(const char* options) {
     fprintf(stderr, "[hotpatch] " fmt "\n", ##__VA_ARGS__); } while(0)
 #define HP_DBG(fmt, ...)  do { if (hp::g_log_level >= 2) \
     fprintf(stderr, "[hotpatch] DBG  " fmt "\n", ##__VA_ARGS__); } while(0)
+#define HP_TRACE(fmt, ...) do { if (hp::g_log_level >= 3) \
+    fprintf(stderr, "[hotpatch] TRACE " fmt "\n", ##__VA_ARGS__); } while(0)
 
 namespace hp {
 
@@ -512,25 +525,23 @@ inline void atomic_store_ptr(void*** loc, void** value) {
     __atomic_store_n(loc, value, __ATOMIC_SEQ_CST);
 }
 
+// For writing a function pointer into a vtable slot
+inline void atomic_store_ptr(void** loc, void* value) {
+    __atomic_store_n(loc, value, __ATOMIC_SEQ_CST);
+}
+
 // Itanium ABI: [offset-to-top][RTTI ptr][vfunc0][vfunc1]...
 //                ^vtable_sym              ^vptr
 inline void** vptr_base_of(void* vtable_sym_addr) {
     return (void**)((char*)vtable_sym_addr + 2 * sizeof(void*));
 }
 
-// ── AgentContext helpers ──────────────────────────────────────────────────────
+// ── Patch base class ──────────────────────────────────────────────────────────
 
-static constexpr int kMaxPatches  = 16;
-static constexpr int kMaxNatives  = 8;
-static constexpr int kMaxDeathCbs = 8;
-
-#ifdef _JAVA_JVMTI_H_
-struct NativeEntry {
-    const char*            class_sig;
-    const JNINativeMethod* methods;
-    int                    count;
+struct PatchBase {
+    virtual void revert_base() = 0;
+    virtual ~PatchBase() = default;
 };
-#endif // _JAVA_JVMTI_H_
 
 } // namespace detail
 
@@ -564,7 +575,7 @@ inline int scan_vtable_base(void** base, void* method_addr,
                             int max_scan, const char* description) {
     if (!base || !method_addr || max_scan <= 0) return -1;
 
-    HP_DBG("find_vtable_slot: %s scanning 0..%d", description, max_scan - 1);
+    HP_DBG("scan_vtable_base: %s scanning 0..%d", description, max_scan - 1);
 
     for (int i = 0; i < max_scan; i++) {
         if (!base[i]) continue;  // null slot — vtable padding or unresolved thunk
@@ -572,8 +583,6 @@ inline int scan_vtable_base(void** base, void* method_addr,
             return i;
         }
     }
-    HP_ERR("find_vtable_slot: %s not found in vtable slots 0..%d — JVM version incompatible?",
-           description, max_scan - 1);
     return -1;
 }
 
@@ -633,50 +642,81 @@ inline bool verify_slot(const char* lib, const char* vtable_sym,
 }
 
 /*
- * VtablePatch — patch one slot of a C++ vtable in-place.
+ * VtablePatch<Fn> — typed patch of one slot in a C++ vtable in-place.
  *
  * The vtable lives in __DATA_CONST and is shared by all instances of the class.
  * Patching it affects every object of that type simultaneously.
  * Requires make_writable (vm_protect) because __DATA_CONST is read-only.
  *
- * Usage — VtableSlot descriptor (preferred, slot auto-discovered):
- *   hp::VtablePatch p;
- *   p.apply(my_slot_descriptor, (void*)my_doit);
- *   p.revert();
+ * `orig` is set on success and can be called from the hook to reach the original.
+ * `slot_ptr` is nullptr after revert() but apply() can restore from slot_ptr_saved_.
+ *
+ * Use via AgentContext::patch_vtable<Fn>(...).
  */
-struct VtablePatch {
-    void** slot_addr = nullptr;
-    void*  orig_fn   = nullptr;
+template<typename Fn>
+struct VtablePatch : detail::PatchBase {
+    static_assert(std::is_pointer<Fn>::value, "VtablePatch: Fn must be a function pointer type");
 
-    // Preferred: resolve slot via VtableSlot descriptor
-    bool apply(const VtableSlot& slot, void* replacement) {
-        int actual = find_vtable_slot(slot);
-        if (actual < 0) return false;
-        void* sym = find_symbol(slot.lib, slot.vtable_sym);
-        if (!sym) return false;
-        void** base = detail::vptr_base_of(sym);
-        slot_addr   = &base[actual];
-        orig_fn     = *slot_addr;
-        if (!make_writable(slot_addr, sizeof(void*))) return false;
-        *slot_addr = replacement;
-#ifdef __aarch64__
-        __asm__ volatile("dmb ish" ::: "memory");
+    Fn     orig            = nullptr;  // Original fn — non-null on success, callable from hook
+    void** slot_ptr        = nullptr;  // nullptr after revert()
+    void** slot_ptr_saved_ = nullptr;  // never cleared — used by apply()
+    Fn     repl_           = nullptr;
+
+    bool is_active() const { return slot_ptr != nullptr; }
+
+    void revert_base() override { revert(); }
+
+    void revert() {
+        if (!slot_ptr || !orig) return;
+        if (make_writable(slot_ptr, sizeof(void*))) {
+            detail::atomic_store_ptr(slot_ptr, (void*)orig);
+#ifdef __APPLE__
+            restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+#else
+            restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
 #endif
-        HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", slot.vtable_sym, actual, replacement, orig_fn);
+        }
+        slot_ptr = nullptr;
+        HP_INFO("VtablePatch: reverted");
+    }
+
+    bool apply() {
+        if (is_active()) { HP_ERR("VtablePatch::apply: already active — call revert() first"); return false; }
+        if (!slot_ptr_saved_ || !repl_) return false;
+        slot_ptr = slot_ptr_saved_;
+        if (!make_writable(slot_ptr, sizeof(void*))) { slot_ptr = nullptr; return false; }
+        detail::atomic_store_ptr(slot_ptr, (void*)repl_);
+#ifdef __APPLE__
+        restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+#else
+        restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
+#endif
         return true;
     }
 
-    void revert() {
-        if (!slot_addr || !orig_fn) return;
-        if (make_writable(slot_addr, sizeof(void*))) {
-            *slot_addr = orig_fn;
-#ifdef __aarch64__
-            __asm__ volatile("dmb ish" ::: "memory");
-#endif
-            HP_DBG("VtablePatch: reverted");
+    bool _init(const char* lib, const char* vtable_sym, const char* method_sym, Fn replacement) {
+        VtableSlot s{ lib, vtable_sym, method_sym, method_sym };
+        int slot = find_vtable_slot(s);
+        if (slot < 0) return false;
+        void* vtable = find_symbol(lib, vtable_sym);
+        if (!vtable) return false;
+        void** base = (void**)vtable + 2;
+        slot_ptr        = base + slot;
+        slot_ptr_saved_ = slot_ptr;
+        orig   = (Fn)*slot_ptr;
+        repl_  = replacement;
+        if (!make_writable(slot_ptr, sizeof(void*))) {
+            slot_ptr = nullptr; slot_ptr_saved_ = nullptr; orig = nullptr;
+            return false;
         }
-        slot_addr = nullptr;
-        orig_fn   = nullptr;
+        detail::atomic_store_ptr(slot_ptr, (void*)replacement);
+#ifdef __APPLE__
+        restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+#else
+        restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
+#endif
+        HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", vtable_sym, slot, (void*)replacement, (void*)orig);
+        return true;
     }
 };
 
@@ -718,16 +758,30 @@ struct VtablePatch {
  *   }
  *   p.revert();
  */
-struct InstanceVtablePatch {
-    void** fake_vtable = nullptr;
-    void** orig_vtable = nullptr;
-    void*** vptr_loc   = nullptr;
-    int    nslots_     = 0;
+struct InstanceVtablePatch : detail::PatchBase {
+    void**  fake_vtable   = nullptr;
+    void**  orig_vtable   = nullptr;
+    void*** vptr_loc      = nullptr;
+    void*** vptr_loc_saved_ = nullptr;  // never cleared — used by apply()
+    int     nslots_       = 0;
+    void*   orig          = nullptr;  // original fn at the patched slot (single-slot convenience)
+
+    void revert_base() override { revert(); }
+
+    // Re-apply after revert() — uses saved vptr_loc and existing fake_vtable
+    bool apply() {
+        if (is_active()) { HP_ERR("InstanceVtablePatch::apply: already active"); return false; }
+        if (!fake_vtable || !vptr_loc_saved_) return false;
+        vptr_loc = vptr_loc_saved_;
+        detail::atomic_store_ptr((void***)vptr_loc, fake_vtable);
+        return true;
+    }
 
     // Single-slot convenience, raw slot number
     bool apply(void* obj, int slot, void* replacement, int nslots = 64) {
         if (!prepare(obj, nslots)) return false;
         if (!patch_slot(slot, replacement)) { free(fake_vtable); fake_vtable = nullptr; return false; }
+        orig = orig_vtable ? orig_vtable[slot] : nullptr;
         commit(obj);
         return true;
     }
@@ -777,7 +831,8 @@ struct InstanceVtablePatch {
 
     void commit(void* obj) {
         if (!fake_vtable) return;
-        vptr_loc = (void***)obj;
+        vptr_loc        = (void***)obj;
+        vptr_loc_saved_ = vptr_loc;
         detail::atomic_store_ptr((void***)obj, fake_vtable);
         HP_DBG("InstanceVtablePatch::commit: obj=%p vptr → %p", obj, fake_vtable);
     }
@@ -791,6 +846,7 @@ struct InstanceVtablePatch {
         fake_vtable = nullptr;
         orig_vtable = nullptr;
         vptr_loc    = nullptr;
+        // vptr_loc_saved_ intentionally NOT cleared — needed for apply()
         nslots_     = 0;
     }
 
@@ -845,84 +901,92 @@ struct InstanceVtablePatch {
  *       same 16KB page (which vm_protect(RW) would do, causing SIGBUS on callers
  *       of functions near the patched symbol).
  */
-struct InlinePatch {
-    void*   fn_       = nullptr;
-    void*   bounce_   = nullptr;
-    uint8_t saved_[16] = {};
+/*
+ * InlinePatch<Fn> — typed trampoline patch for a non-virtual function.
+ *
+ * Overwrites the first 16 bytes of the target function with a trampoline
+ * and allocates a bounce stub so callers can invoke the original.
+ *
+ * `orig` is always set to the bounce stub on success; call orig(...) to reach
+ * the original function from inside the replacement.
+ *
+ * Trampoline layout — aarch64:
+ *   [+0]  ldr x9, #8       ; load 64-bit address from PC+8
+ *   [+4]  br  x9           ; branch to replacement
+ *   [+8]  .quad <replacement>
+ *
+ * Trampoline layout — x86_64 (12 bytes active, 4 NOP padding):
+ *   [+0]  movabs rax, <replacement>   ; 48 B8 <8 bytes>
+ *   [+10] jmp rax                     ; FF E0
+ *
+ * Bounce stub (always allocated):
+ *   Allocated in vm_allocate(RX) page on macOS, mmap(RX) on Linux.
+ *   Layout (32 bytes):
+ *     [+0 ..+15]  saved original 16 bytes
+ *     [+16..+27]  trampoline back to fn+16
+ *
+ * Use via AgentContext::patch_inline<Fn>(...).
+ */
+template<typename Fn>
+struct InlinePatch : detail::PatchBase {
+    static_assert(std::is_pointer<Fn>::value, "InlinePatch: Fn must be a function pointer type");
 
-    bool apply(const char* lib, const char* sym, void* replacement,
-               bool with_bounce = false) {
+    Fn      orig        = nullptr;  // bounce stub typed as Fn — call to reach original
+    void*   fn_         = nullptr;  // patched function address (nullptr after revert)
+    void*   fn_saved_   = nullptr;  // permanent copy for re-apply
+    void*   repl_saved_ = nullptr;  // replacement stored for re-apply
+    void*   bounce_     = nullptr;  // bounce stub page
+    uint8_t saved_[16]  = {};       // original first 16 bytes
+
+    bool is_active() const { return fn_ != nullptr; }
+    void revert_base() override { revert(); }
+
+    bool _init(const char* lib, const char* sym, Fn replacement) {
         fn_ = find_symbol(lib, sym);
         if (!fn_) {
             HP_ERR("InlinePatch: symbol '%s' not found in '%s'", sym, lib);
             return false;
         }
+        fn_saved_   = fn_;
+        repl_saved_ = (void*)replacement;
 
-        if (with_bounce) {
+        // Always allocate bounce stub
 #ifdef __APPLE__
-            mach_port_t  task = mach_task_self();
-            vm_address_t addr = 0;
-            kern_return_t kr  = vm_allocate(task, &addr, 4096, VM_FLAGS_ANYWHERE);
-            if (kr != KERN_SUCCESS) {
-                HP_ERR("InlinePatch: vm_allocate for bounce stub failed: %d", kr);
-                return false;
-            }
-            bounce_ = (void*)addr;
-#else
-            void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) {
-                HP_ERR("InlinePatch: mmap for bounce stub failed: %d", errno);
-                return false;
-            }
-            bounce_ = p;
-#endif
+        mach_port_t  task = mach_task_self();
+        vm_address_t addr = 0;
+        kern_return_t kr  = vm_allocate(task, &addr, 4096, VM_FLAGS_ANYWHERE);
+        if (kr != KERN_SUCCESS) {
+            HP_ERR("InlinePatch: vm_allocate for bounce stub failed: %d", kr);
+            fn_ = nullptr;
+            return false;
         }
+        bounce_ = (void*)addr;
+#else
+        void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            HP_ERR("InlinePatch: mmap for bounce stub failed: %d", errno);
+            fn_ = nullptr;
+            return false;
+        }
+        bounce_ = p;
+#endif
 
-        // Save + patch the inline trampoline.
-        // We need to write into libjvm __TEXT.  On Apple Silicon:
-        //   - pthread_jit_write_protect_np only works for MAP_JIT regions (not __TEXT).
-        //   - vm_protect(RWX) works when the process has the com.apple.security.cs.allow-jit
-        //     entitlement (which the JVM has for its JIT). This is the approach async-profiler
-        //     and the JVM's own patcher use.
-        //   - We must NOT fall back to vm_protect(RW): stripping execute from a 16KB page
-        //     causes SIGBUS for any function on the same page (e.g. elapsed_counter).
         if (!make_text_writable(fn_, 16)) {
 #ifdef __APPLE__
-            if (bounce_) vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
 #else
-            if (bounce_) munmap(bounce_, 4096);
+            munmap(bounce_, 4096);
 #endif
             bounce_ = nullptr;
+            fn_     = nullptr;
             return false;
         }
         memcpy(saved_, fn_, 16);
+        _write_trampoline((void*)replacement);
 
-        uint8_t stub[16];
-#if defined(__aarch64__)
-        // aarch64: LDR x9, #8 ; BR x9 ; <u64 addr>
-        uint32_t ldr_x9 = 0x58000049u;
-        uint32_t br_x9  = 0xD61F0120u;
-        uint64_t target = (uint64_t)replacement;
-        memcpy(stub + 0, &ldr_x9, 4);
-        memcpy(stub + 4, &br_x9,  4);
-        memcpy(stub + 8, &target, 8);
-#elif defined(__x86_64__)
-        // x86_64: movabs rax, <u64 addr> ; jmp rax  (12 bytes, pad with NOPs)
-        stub[0]  = 0x48; stub[1] = 0xB8;            // REX.W MOV rax, imm64
-        uint64_t target = (uint64_t)replacement;
-        memcpy(stub + 2, &target, 8);
-        stub[10] = 0xFF; stub[11] = 0xE0;            // JMP rax
-        stub[12] = 0x90; stub[13] = 0x90;            // NOP NOP (pad to 14)
-        stub[14] = 0x90; stub[15] = 0x90;            // NOP NOP
-#else
-#  error "InlinePatch: unsupported architecture"
-#endif
-        memcpy(fn_, stub, 16);
 #ifdef __APPLE__
         sys_icache_invalidate(fn_, 16);
-        // Restore execute. If RX fails (kr=2 on some kernel configs) try RWX.
-        // Never leave as RW-only — that strips execute from the whole 16KB page.
         if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
             restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
 #else
@@ -930,12 +994,11 @@ struct InlinePatch {
         restore_protection(fn_, 16, PROT_READ | PROT_EXEC);
 #endif
 
-        HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, replacement);
+        HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, (void*)replacement);
 
-        if (bounce_) {
-            _write_bounce();
-            HP_DBG("InlinePatch: bounce stub @ %p", bounce_);
-        }
+        _write_bounce();
+        orig = (Fn)bounce_;
+        HP_DBG("InlinePatch: bounce stub @ %p", bounce_);
         return true;
     }
 
@@ -961,16 +1024,76 @@ struct InlinePatch {
 #endif
             bounce_ = nullptr;
         }
-        fn_ = nullptr;
+        orig = nullptr;
+        fn_  = nullptr;
+        // fn_saved_ and repl_saved_ intentionally kept for re-apply
     }
 
-    // Returns the bounce stub address (callable as the original function).
-    // Only valid after apply(..., true).  nullptr if no bounce was requested.
-    void* orig_stub() const { return bounce_; }
+    bool apply() {
+        if (is_active()) { HP_ERR("InlinePatch::apply: already active — call revert() first"); return false; }
+        if (!fn_saved_ || !repl_saved_) return false;
+        fn_ = fn_saved_;
 
-    bool is_active() const { return fn_ != nullptr; }
+        // Re-allocate bounce stub
+#ifdef __APPLE__
+        mach_port_t  task = mach_task_self();
+        vm_address_t addr = 0;
+        kern_return_t kr  = vm_allocate(task, &addr, 4096, VM_FLAGS_ANYWHERE);
+        if (kr != KERN_SUCCESS) { fn_ = nullptr; return false; }
+        bounce_ = (void*)addr;
+#else
+        void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) { fn_ = nullptr; return false; }
+        bounce_ = p;
+#endif
+
+        if (!make_text_writable(fn_, 16)) {
+#ifdef __APPLE__
+            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+#else
+            munmap(bounce_, 4096);
+#endif
+            bounce_ = nullptr; fn_ = nullptr;
+            return false;
+        }
+        _write_trampoline(repl_saved_);
+#ifdef __APPLE__
+        sys_icache_invalidate(fn_, 16);
+        if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
+            restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+        __builtin___clear_cache((char*)fn_, (char*)fn_ + 16);
+        restore_protection(fn_, 16, PROT_READ | PROT_EXEC);
+#endif
+        _write_bounce();
+        orig = (Fn)bounce_;
+        return true;
+    }
 
 private:
+    void _write_trampoline(void* replacement) {
+        uint8_t stub[16];
+#if defined(__aarch64__)
+        uint32_t ldr_x9 = 0x58000049u;
+        uint32_t br_x9  = 0xD61F0120u;
+        uint64_t target = (uint64_t)replacement;
+        memcpy(stub + 0, &ldr_x9, 4);
+        memcpy(stub + 4, &br_x9,  4);
+        memcpy(stub + 8, &target, 8);
+#elif defined(__x86_64__)
+        stub[0]  = 0x48; stub[1] = 0xB8;
+        uint64_t target = (uint64_t)replacement;
+        memcpy(stub + 2, &target, 8);
+        stub[10] = 0xFF; stub[11] = 0xE0;
+        stub[12] = 0x90; stub[13] = 0x90;
+        stub[14] = 0x90; stub[15] = 0x90;
+#else
+#  error "InlinePatch: unsupported architecture"
+#endif
+        memcpy(fn_, stub, 16);
+    }
+
     void _write_bounce() {
 #ifdef __APPLE__
         mach_port_t task = mach_task_self();
@@ -980,20 +1103,20 @@ private:
 #endif
 
         uint8_t* p = (uint8_t*)bounce_;
-        memcpy(p, saved_, 16);                       // original first 16 bytes
+        memcpy(p, saved_, 16);  // original first 16 bytes
 
 #if defined(__aarch64__)
         uint32_t ldr_x9 = 0x58000049u;
         uint32_t br_x9  = 0xD61F0120u;
-        uint64_t resume = (uint64_t)fn_ + 16;        // continue in libjvm after trampoline
+        uint64_t resume = (uint64_t)fn_ + 16;
         memcpy(p + 16, &ldr_x9, 4);
         memcpy(p + 20, &br_x9,  4);
         memcpy(p + 24, &resume, 8);
 #elif defined(__x86_64__)
         uint64_t resume = (uint64_t)fn_ + 16;
-        p[16] = 0x48; p[17] = 0xB8;                  // movabs rax, imm64
+        p[16] = 0x48; p[17] = 0xB8;
         memcpy(p + 18, &resume, 8);
-        p[26] = 0xFF; p[27] = 0xE0;                  // jmp rax
+        p[26] = 0xFF; p[27] = 0xE0;
 #endif
 
         __builtin___clear_cache((char*)bounce_, (char*)bounce_ + 32);
@@ -1009,171 +1132,104 @@ private:
 // 7.  AgentContext — fluent RAII wrapper for JVMTI agent boilerplate
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 7.  AgentContext — RAII patch manager
+// ─────────────────────────────────────────────────────────────────────────────
+
 /*
- * AgentContext — owns jvmtiEnv, manages VtablePatch list, native registration
- * queue, and on_death callbacks.  Designed to be declared at file scope and
- * initialized in Agent_OnLoad via a fluent chain.
+ * AgentContext — owns typed VtablePatch<Fn>, InlinePatch<Fn>, and
+ * InstanceVtablePatch objects.  Patches are applied immediately via
+ * patch_vtable<Fn>(), patch_inline<Fn>(), or patch_instance_vtable().
+ * All patches are reverted and deleted in the destructor (RAII).
+ *
+ * ok() returns false after the first failed patch.  error_message() names
+ * the failing symbol.  Subsequent patch calls still execute (best effort).
  *
  * Typical usage:
  *
- *   static hp::AgentContext g_ctx;
+ *   static hp::AgentContext g_ctx("my-agent");
  *
  *   JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
- *       return g_ctx.init(vm, options, "my-agent")
- *           .patch<execute_fn_t>(my_slot_descriptor, replacement)
- *           .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
- *           .on_death([] { fprintf(stderr, "bye\n"); })
- *           .commit();
+ *       hp::g_log_level = hp::parse_log_level(options);
+ *       auto& p = g_ctx.patch_vtable<execute_fn_t>(
+ *           "libjvm", "__ZTV25VM_GC", "__ZN25VM_GC4doitEv", my_doit);
+ *       if (!g_ctx.ok()) return JNI_ERR;
+ *       g_orig_execute = p.orig;
+ *       return JNI_OK;
  *   }
- *
- * The VMDeath and ClassPrepare callbacks are static functions that retrieve the
- * AgentContext* via JVMTI environment-local storage (set by commit()).  No file-
- * scope globals or extern declarations are needed — the pointer travels through
- * the jvmtiEnv itself.  Agents may name their context anything they like.
- *
- * If any step fails, ok() is false and subsequent calls are no-ops.
- * commit() reverts any patches applied so far and returns JNI_ERR on failure.
- *
- * NOTE: AgentContext requires JVMTI headers (jvmti.h / jni.h).  It is only
- * compiled when _JAVA_JVMTI_H_ is defined, i.e. when the including TU has
- * already included <jvmti.h>.  Agent source files naturally satisfy this because
- * they include jvmti.h before hotpatch.h.
  */
-
-#ifdef _JAVA_JVMTI_H_
-
 struct AgentContext {
-    jvmtiEnv*  jvmti_   = nullptr;
-    bool       ok_      = true;
-    const char* name_   = nullptr;
+    explicit AgentContext(const char* name) : name_(name) {}
 
-    VtablePatch              patches_[detail::kMaxPatches];
-    int                      npatch_  = 0;
-    detail::NativeEntry      natives_[detail::kMaxNatives];
-    int                      nnative_ = 0;
-    std::function<void()>    death_cbs_[detail::kMaxDeathCbs];
-    int                      ndeath_  = 0;
+    ~AgentContext() {
+        revert_all();
+        for (int i = 0; i < npatch_; i++) { delete patches_[i]; patches_[i] = nullptr; }
+        npatch_ = 0;
+    }
 
-    AgentContext& init(JavaVM* vm, const char* options, const char* agent_name) {
-        if (!ok_) return *this;
-        name_ = agent_name;
-        hp::g_log_level = hp::parse_log_level(options);
-        if (vm->GetEnv((void**)&jvmti_, JVMTI_VERSION_1_2) != JNI_OK) {
-            HP_ERR("%s: failed to get JVMTI env", name_);
-            ok_ = false;
-        }
-        return *this;
+    AgentContext(const AgentContext&)            = delete;
+    AgentContext& operator=(const AgentContext&) = delete;
+    AgentContext(AgentContext&&)            = delete;
+    AgentContext& operator=(AgentContext&&) = delete;
+
+    template<typename Fn>
+    VtablePatch<Fn>& patch_vtable(const char* lib, const char* vtable_sym,
+                                  const char* method_sym, Fn replacement) {
+        static_assert(std::is_pointer<Fn>::value, "patch_vtable: Fn must be a function pointer");
+        auto* p = new VtablePatch<Fn>();
+        bool ok = p->_init(lib, vtable_sym, method_sym, replacement);
+        _register(p, ok, vtable_sym);
+        return *p;
+    }
+
+    template<typename Fn>
+    InlinePatch<Fn>& patch_inline(const char* lib, const char* sym, Fn replacement) {
+        static_assert(std::is_pointer<Fn>::value, "patch_inline: Fn must be a function pointer");
+        auto* p = new InlinePatch<Fn>();
+        bool ok = p->_init(lib, sym, replacement);
+        _register(p, ok, sym);
+        return *p;
+    }
+
+    InstanceVtablePatch& patch_instance_vtable(void* obj, int slot,
+                                               void* replacement, int nslots = 64) {
+        auto* p = new InstanceVtablePatch();
+        bool ok = p->apply(obj, slot, replacement, nslots);
+        _register(p, ok, "InstanceVtablePatch");
+        return *p;
     }
 
     bool ok() const { return ok_; }
-
-    template<typename Fn>
-    AgentContext& patch(const VtableSlot& slot, Fn replacement, Fn* out_orig = nullptr) {
-        if (!ok_) return *this;
-        if (npatch_ >= detail::kMaxPatches) {
-            HP_ERR("%s: too many patches (max %d)", name_, detail::kMaxPatches);
-            ok_ = false;
-            return *this;
-        }
-        VtablePatch& p = patches_[npatch_];
-        if (!p.apply(slot, (void*)replacement)) {
-            HP_ERR("%s: patch failed for %s", name_, slot.description);
-            ok_ = false;
-            return *this;
-        }
-        if (out_orig) *out_orig = (Fn)p.orig_fn;
-        npatch_++;
-        return *this;
-    }
-
-    AgentContext& natives(const char* class_sig,
-                          const JNINativeMethod* methods, int count) {
-        if (!ok_) return *this;
-        if (nnative_ >= detail::kMaxNatives) {
-            HP_ERR("%s: too many native registrations (max %d)", name_, detail::kMaxNatives);
-            ok_ = false;
-            return *this;
-        }
-        natives_[nnative_++] = { class_sig, methods, count };
-        return *this;
-    }
-
-    AgentContext& on_death(std::function<void()> fn) {
-        if (!ok_) return *this;
-        if (ndeath_ >= detail::kMaxDeathCbs) {
-            HP_ERR("%s: too many on_death callbacks (max %d) — ignoring extra", name_, detail::kMaxDeathCbs);
-            return *this;  // cosmetic callback overflow: warn and drop, don't abort
-        }
-        death_cbs_[ndeath_++] = std::move(fn);
-        return *this;
-    }
-
-    jint commit() {
-        if (!ok_) {
-            revert_all();
-            return JNI_ERR;
-        }
-        if (!jvmti_) return JNI_ERR;
-
-        // Store this pointer in JVMTI env-local storage so static callbacks can reach it
-        // without file-scope globals or extern declarations.
-        jvmti_->SetEnvironmentLocalStorage(this);
-
-        jvmtiEventCallbacks cbs{};
-        cbs.ClassPrepare = _on_class_prepare;
-        cbs.VMDeath      = _on_vm_death;
-        jvmti_->SetEventCallbacks(&cbs, sizeof(cbs));
-
-        if (nnative_ > 0) {
-            jvmti_->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-        }
-        jvmti_->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-
-        HP_INFO("%s: initialized (%d patches, %d native registrations)",
-                name_, npatch_, nnative_);
-        return JNI_OK;
-    }
+    std::string_view error_message() const { return error_msg_; }
 
     void revert_all() {
-        for (int i = npatch_ - 1; i >= 0; i--) patches_[i].revert();
-        npatch_ = 0;
-        HP_DBG("%s: all patches reverted", name_ ? name_ : "?");
+        for (int i = npatch_ - 1; i >= 0; i--) {
+            if (patches_[i]) patches_[i]->revert_base();
+        }
+        HP_INFO("%s: %d patches reverted", name_, npatch_);
     }
-
-    jvmtiEnv* jvmti() const { return jvmti_; }
 
 private:
-    static AgentContext* _from_env(jvmtiEnv* jvmti) {
-        void* p = nullptr;
-        jvmti->GetEnvironmentLocalStorage(&p);
-        return static_cast<AgentContext*>(p);
-    }
+    static constexpr int kMaxPatches = 64;
+    const char*          name_;
+    bool                 ok_        = true;
+    const char*          error_msg_ = "";
+    detail::PatchBase*   patches_[kMaxPatches] = {};
+    int                  npatch_    = 0;
 
-    static void JNICALL _on_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni,
-                                          jthread, jclass klass) {
-        AgentContext* ctx = _from_env(jvmti);
-        if (!ctx) return;
-        char* sig = nullptr;
-        if (jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
+    void _register(detail::PatchBase* p, bool patch_ok, const char* sym) {
+        if (npatch_ < kMaxPatches) {
+            patches_[npatch_++] = p;
+        } else {
+            HP_ERR("%s: patch limit (%d) exceeded, dropping %s", name_, kMaxPatches, sym);
+            delete p;
             return;
-        for (int i = 0; i < ctx->nnative_; i++) {
-            if (strcmp(sig, ctx->natives_[i].class_sig) == 0) {
-                jni->RegisterNatives(klass,
-                                     ctx->natives_[i].methods,
-                                     ctx->natives_[i].count);
-            }
         }
-        jvmti->Deallocate((unsigned char*)sig);
-    }
-
-    static void JNICALL _on_vm_death(jvmtiEnv* jvmti, JNIEnv*) {
-        AgentContext* ctx = _from_env(jvmti);
-        if (!ctx) return;
-        ctx->revert_all();
-        for (int i = 0; i < ctx->ndeath_; i++) ctx->death_cbs_[i]();
+        if (!patch_ok && ok_) {
+            ok_        = false;
+            error_msg_ = sym ? sym : "unknown";
+        }
     }
 };
-
-#endif // _JAVA_JVMTI_H_
 
 } // namespace hp
