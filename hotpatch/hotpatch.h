@@ -538,70 +538,37 @@ struct NativeEntry {
 // 3.  VtableSlot descriptor  +  find_vtable_slot()
 // ─────────────────────────────────────────────────────────────────────────────
 
-/*
- * VtableSlot — a self-describing vtable slot.
- *
- * Carrying the expected slot number *and* the method symbol name lets
- * find_vtable_slot() verify the slot at runtime and auto-recover if the JVM
- * build reordered the vtable.
- *
- * Example:
- *   constexpr hp::VtableSlot JAVATHREAD_NAME = {
- *       "libjvm", "__ZTV10JavaThread", 22,
- *       "__ZNK10JavaThread4nameEv", "JavaThread::name()"
- *   };
- */
+/// Descriptor for a virtual dispatch slot to be located at runtime by scanning
+/// the vtable. No slot number is stored — scanning is fast (~75 ns worst case)
+/// and slot numbers change between JDK versions, so hardcoding them is fragile.
 struct VtableSlot {
-    const char* lib;            // library containing the vtable, e.g. "libjvm"
-    const char* vtable_sym;     // mangled vtable symbol, e.g. "__ZTV10JavaThread"
-    int         expected_slot;  // expected slot index (0-based); -1 = unknown, always scan
-    const char* method_sym;     // mangled method symbol used to locate the slot
-    const char* description;    // human-readable, e.g. "JavaThread::name()"
+    const char* lib;         ///< Library path substring, e.g. "libjvm"
+    const char* vtable_sym;  ///< Mangled vtable symbol, e.g. "__ZTV25VM_G1CollectForAllocation"
+    const char* method_sym;  ///< Mangled method symbol, e.g. "_ZN25VM_G1CollectForAllocation4doitEv"
+    const char* description; ///< Human-readable name for logs, e.g. "VM_G1CollectForAllocation::doit()"
 };
 
 /*
- * scan_vtable_base(base, method_addr, expected_slot, max_scan, description)
+ * scan_vtable_base(base, method_addr, max_scan, description)
  *
  * Core vtable scan logic, exposed for testing without a JVM.
  *
- * `base`          — pointer to vfunc[0] (result of vptr_base_of, or a synthetic array)
- * `method_addr`   — function pointer to search for
- * `expected_slot` — hint (≥0) or -1 to always scan
- * `max_scan`      — scan slots [0, max_scan)  — i.e. max_scan is exclusive
- * `description`   — human-readable name for log messages
+ * `base`        — pointer to vfunc[0] (result of vptr_base_of, or a synthetic array)
+ * `method_addr` — function pointer to search for
+ * `max_scan`    — scan slots [0, max_scan)  — i.e. max_scan is exclusive
+ * `description` — human-readable name for log messages
  *
  * Returns the slot index (≥0) or -1 if not found.
  */
 inline int scan_vtable_base(void** base, void* method_addr,
-                            int expected_slot, int max_scan,
-                            const char* description) {
+                            int max_scan, const char* description) {
     if (!base || !method_addr || max_scan <= 0) return -1;
 
-    // Fast path: expected_slot >= 0 and it holds the method.
-    if (expected_slot >= 0 && expected_slot < max_scan) {
-        if (base[expected_slot] == method_addr) {
-            HP_DBG("find_vtable_slot: %s confirmed at slot %d", description, expected_slot);
-            return expected_slot;
-        }
-    }
-
-    // Scan [0, max_scan).
-    if (expected_slot >= 0)
-        HP_DBG("find_vtable_slot: %s not at expected slot %d (got %p, want %p) — scanning...",
-               description, expected_slot,
-               expected_slot < max_scan ? base[expected_slot] : nullptr, method_addr);
-    else
-        HP_DBG("find_vtable_slot: %s expected_slot=-1, scanning 0..%d", description, max_scan - 1);
+    HP_DBG("find_vtable_slot: %s scanning 0..%d", description, max_scan - 1);
 
     for (int i = 0; i < max_scan; i++) {
         if (!base[i]) continue;  // null slot — vtable padding or unresolved thunk
         if (base[i] == method_addr) {
-            if (expected_slot < 0)
-                HP_INFO("find_vtable_slot: %s discovered at slot %d (no hint provided)",
-                        description, i);
-            else if (i != expected_slot)
-                HP_INFO("find_vtable_slot: %s moved from slot %d to %d in this JVM build — auto-recovering",
-                        description, expected_slot, i);
             return i;
         }
     }
@@ -613,34 +580,32 @@ inline int scan_vtable_base(void** base, void* method_addr,
 /*
  * find_vtable_slot(slot_desc, max_scan)
  *
- * If expected_slot >= 0: check that vtable[expected_slot] == method_sym (fast
- * path, one comparison).  If not, scan slots [0, max_scan) for method_sym.
- * If expected_slot == -1: skip the fast path and scan immediately.
- *   - Found at expected slot: return it immediately.
- *   - Found at different slot N: log a warning, return N (auto-recover).
- *   - Not found anywhere: log an error, return -1.
+ * Locate the vtable slot for the given VtableSlot descriptor by scanning the
+ * vtable for the method symbol. max_scan is exclusive: slots [0, max_scan)
+ * are checked. Default covers vtables up to 512 entries.
  *
- * max_scan is exclusive: slots [0, max_scan) are checked.
- * Default covers vtables up to 512 entries (largest in libjvm is ~172 slots).
- *
- * Returns the actual slot index (≥ 0) or -1 on complete failure.
+ * Returns the actual slot index (≥ 0) or -1 on failure.
  *
  * Agents use this once at startup via the apply() overloads below.
  */
 inline int find_vtable_slot(const VtableSlot& s, int max_scan = 512) {
-    void* vtable_sym = find_symbol(s.lib, s.vtable_sym);
-    if (!vtable_sym) {
-        HP_ERR("find_vtable_slot: vtable symbol '%s' not found — wrong library?", s.vtable_sym);
+    void* vtable = find_symbol(s.lib, s.vtable_sym);
+    if (!vtable) {
+        HP_ERR("find_vtable_slot: vtable symbol '%s' not found", s.vtable_sym);
         return -1;
     }
-    void* method_addr = find_symbol(s.lib, s.method_sym);
-    if (!method_addr) {
-        HP_ERR("find_vtable_slot: method symbol '%s' not found — wrong JVM build?", s.method_sym);
+    void* method = find_symbol(s.lib, s.method_sym);
+    if (!method) {
+        HP_ERR("find_vtable_slot: method symbol '%s' not found", s.method_sym);
         return -1;
     }
-
-    void** base = detail::vptr_base_of(vtable_sym);
-    return scan_vtable_base(base, method_addr, s.expected_slot, max_scan, s.description);
+    void** base = (void**)vtable + 2;
+    int slot = scan_vtable_base(base, method, max_scan, s.description);
+    if (slot >= 0)
+        HP_INFO("find_vtable_slot: %s found at slot %d", s.description, slot);
+    else
+        HP_ERR("find_vtable_slot: %s not found in 0..%d", s.description, max_scan - 1);
+    return slot;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -674,38 +639,14 @@ inline bool verify_slot(const char* lib, const char* vtable_sym,
  * Patching it affects every object of that type simultaneously.
  * Requires make_writable (vm_protect) because __DATA_CONST is read-only.
  *
- * Usage — raw slot number (requires #define HP_ALLOW_RAW_SLOT, UNSAFE):
- *   hp::VtablePatch p;
- *   p.apply("libjvm", "__ZTV25VM_G1CollectForAllocation", 0, (void*)my_doit);
- *   p.revert();
- *
  * Usage — VtableSlot descriptor (preferred, slot auto-discovered):
  *   hp::VtablePatch p;
- *   p.apply(hp::slots::VMOP_G1_COLLECT_FOR_ALLOC_DOIT, (void*)my_doit);
+ *   p.apply(my_slot_descriptor, (void*)my_doit);
  *   p.revert();
  */
 struct VtablePatch {
     void** slot_addr = nullptr;
     void*  orig_fn   = nullptr;
-
-#ifdef HP_ALLOW_RAW_SLOT
-    // UNSAFE: raw slot number — prefer the VtableSlot overload below.
-    // Gate with #define HP_ALLOW_RAW_SLOT before including this header.
-    bool apply(const char* lib, const char* vtable_sym, int slot, void* replacement) {
-        void* sym = find_symbol(lib, vtable_sym);
-        if (!sym) return false;
-        void** base = detail::vptr_base_of(sym);
-        slot_addr   = &base[slot];
-        orig_fn     = *slot_addr;
-        if (!make_writable(slot_addr, sizeof(void*))) return false;
-        *slot_addr = replacement;
-#ifdef __aarch64__
-        __asm__ volatile("dmb ish" ::: "memory");
-#endif
-        HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", vtable_sym, slot, replacement, orig_fn);
-        return true;
-    }
-#endif // HP_ALLOW_RAW_SLOT
 
     // Preferred: resolve slot via VtableSlot descriptor
     bool apply(const VtableSlot& slot, void* replacement) {
@@ -765,7 +706,7 @@ struct VtablePatch {
  *
  * Usage — single slot, VtableSlot descriptor (preferred):
  *   hp::InstanceVtablePatch p;
- *   p.apply(java_thread, hp::slots::JAVATHREAD_IS_HIDDEN, (void*)always_hidden, 35);
+ *   p.apply(java_thread, my_slot_descriptor, (void*)always_hidden, 35);
  *   p.revert();
  *
  * Usage — multiple slots (staged):
@@ -1079,7 +1020,7 @@ private:
  *
  *   JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
  *       return g_ctx.init(vm, options, "my-agent")
- *           .patch<execute_fn_t>(hp::slots::SYSTEMGC_DCMD_EXECUTE, replacement)
+ *           .patch<execute_fn_t>(my_slot_descriptor, replacement)
  *           .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
  *           .on_death([] { fprintf(stderr, "bye\n"); })
  *           .commit();

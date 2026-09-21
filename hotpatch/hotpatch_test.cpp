@@ -10,7 +10,6 @@
  */
 
 #include "hotpatch.h"
-#include "slot_descriptors.h"
 #include <cstdio>
 #include <cstring>
 #include <cassert>
@@ -142,57 +141,64 @@ static bool _libjvm_loaded() {
 
 static bool test_find_vtable_slot_correct() {
     if (!_libjvm_loaded()) { fprintf(stdout, "  (skipped — libjvm not loaded)\n"); return true; }
-    const hp::VtableSlot& s = hp::slots::SYSTEMGC_DCMD_EXECUTE;
+    hp::VtableSlot s = {
+        "libjvm",
+        "__ZTV13SystemGCDCmd",
+        "__ZN13SystemGCDCmd7executeEP11outputStream",
+        "SystemGCDCmd::execute(outputStream*)"
+    };
     int actual = hp::find_vtable_slot(s);
     return actual >= 0;
 }
 
-// ── test: find_vtable_slot — wrong expected_slot triggers scan ────────────────
-
-static bool test_find_vtable_slot_wrong_expected() {
-    if (!_libjvm_loaded()) { fprintf(stdout, "  (skipped — libjvm not loaded)\n"); return true; }
-    hp::VtableSlot s = hp::slots::SYSTEMGC_DCMD_EXECUTE;
-    s.expected_slot = 99;  // deliberately wrong
-    int actual = hp::find_vtable_slot(s);
-    // Should still find the real slot (auto-recovery)
-    return actual >= 0 && actual != 99;
-}
-
-// ── test: find_vtable_slot — nonexistent symbol returns -1 ───────────────────
+// ── test: find_vtable_slot — nonexistent method symbol returns -1 ──────────────
 
 static bool test_find_vtable_slot_bad_symbol() {
     if (!_libjvm_loaded()) { fprintf(stdout, "  (skipped — libjvm not loaded)\n"); return true; }
-    hp::VtableSlot s = hp::slots::SYSTEMGC_DCMD_EXECUTE;
-    s.method_sym = "__ZN_nonexistent_method_XXXX";
+    hp::VtableSlot s = {
+        "libjvm",
+        "__ZTV13SystemGCDCmd",
+        "__ZN_nonexistent_method_XXXX",
+        "bad symbol test"
+    };
     int saved = hp::g_log_level; hp::g_log_level = 0;
     int actual = hp::find_vtable_slot(s);
     hp::g_log_level = saved;
     return actual == -1;
 }
 
-// ── test: all canonical slot descriptors ─────────────────────────────────────
+// ── test: find_vtable_slot — scan finds slot correctly ───────────────────────
 
 static bool test_all_slot_descriptors() {
     if (!_libjvm_loaded()) {
         fprintf(stdout, "  (skipped — libjvm not loaded)\n");
         return true;
     }
+    // Use a small inline array of well-known slots for basic verification.
+    static const hp::VtableSlot CHECK_SLOTS[] = {
+        { "libjvm", "__ZTV13SystemGCDCmd",
+          "__ZN13SystemGCDCmd7executeEP11outputStream",
+          "SystemGCDCmd::execute(outputStream*)" },
+        { "libjvm", "__ZTV25VM_G1CollectForAllocation",
+          "__ZN25VM_G1CollectForAllocation4doitEv",
+          "VM_G1CollectForAllocation::doit()" },
+        { "libjvm", "__ZTV16VM_G1CollectFull",
+          "__ZN16VM_G1CollectFull4doitEv",
+          "VM_G1CollectFull::doit()" },
+    };
+    static constexpr int N = (int)(sizeof(CHECK_SLOTS) / sizeof(CHECK_SLOTS[0]));
     int failures = 0;
-    for (int i = 0; i < hp::slots::N_ALL_SLOTS; i++) {
-        const hp::VtableSlot& s = hp::slots::ALL_SLOTS[i];
+    for (int i = 0; i < N; i++) {
+        const hp::VtableSlot& s = CHECK_SLOTS[i];
         int actual = hp::find_vtable_slot(s);
         if (actual < 0) {
             fprintf(stdout, "  FAIL: %s\n", s.description);
             failures++;
-        } else if (actual != s.expected_slot) {
-            fprintf(stdout, "  WARN (auto-recovered): %s slot %d→%d\n",
-                    s.description, s.expected_slot, actual);
         } else {
             fprintf(stdout, "  OK:   %s at slot %d\n", s.description, actual);
         }
     }
-    fprintf(stdout, "  %d slot(s) checked, %d failure(s)\n",
-            hp::slots::N_ALL_SLOTS, failures);
+    fprintf(stdout, "  %d slot(s) checked, %d failure(s)\n", N, failures);
     return failures == 0;
 }
 
@@ -214,43 +220,43 @@ static void svb_fill(void** arr, int n, void* filler) {
     for (int i = 0; i < n; i++) arr[i] = filler;
 }
 
-// Place method at slot 0, expected_slot=0 (fast path).
+// Place method at slot 0 — scan finds it.
 static bool test_svb_first_slot_fast_path() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     arr[0] = SVB_A;
-    return hp::scan_vtable_base(arr, SVB_A, 0, SVB_N, "test") == 0;
+    return hp::scan_vtable_base(arr, SVB_A, SVB_N, "test") == 0;
 }
 
-// Place method at slot 499 (last), expected_slot=499 (fast path).
+// Place method at slot 499 (last) — scan finds it.
 static bool test_svb_last_slot_fast_path() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     arr[499] = SVB_A;
-    return hp::scan_vtable_base(arr, SVB_A, 499, SVB_N, "test") == 499;
+    return hp::scan_vtable_base(arr, SVB_A, SVB_N, "test") == 499;
 }
 
-// Place method at slot 250 (mid), expected_slot=250 (fast path).
+// Place method at slot 250 (mid) — scan finds it.
 static bool test_svb_mid_slot_fast_path() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     arr[250] = SVB_A;
-    return hp::scan_vtable_base(arr, SVB_A, 250, SVB_N, "test") == 250;
+    return hp::scan_vtable_base(arr, SVB_A, SVB_N, "test") == 250;
 }
 
-// expected_slot is wrong (says 0 but method is at 300) — must scan and find it.
+// Method at slot 300 — scan finds it.
 static bool test_svb_wrong_expected_falls_back_to_scan() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     arr[300] = SVB_A;
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, 0, SVB_N, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, "test");
     hp::g_log_level = saved;
     return r == 300;
 }
 
-// expected_slot = -1 (no hint) — pure scan; method at slot 150.
+// Method at slot 150 — scan finds it.
 static bool test_svb_no_hint_scans() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     arr[150] = SVB_A;
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, "test");
     hp::g_log_level = saved;
     return r == 150;
 }
@@ -259,7 +265,7 @@ static bool test_svb_no_hint_scans() {
 static bool test_svb_not_found_returns_minus1() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, "test");
     hp::g_log_level = saved;
     return r == -1;
 }
@@ -268,7 +274,7 @@ static bool test_svb_not_found_returns_minus1() {
 static bool test_svb_max_scan_zero() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_A);  // every slot is the target
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, -1, 0, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, 0, "test");
     hp::g_log_level = saved;
     return r == -1;
 }
@@ -279,11 +285,11 @@ static bool test_svb_max_scan_one() {
     arr[0] = SVB_A;
     arr[1] = SVB_A;
     // Should find slot 0 (within max_scan).
-    if (hp::scan_vtable_base(arr, SVB_A, -1, 1, "test") != 0) return false;
+    if (hp::scan_vtable_base(arr, SVB_A, 1, "test") != 0) return false;
     // With method only at slot 1, max_scan=1 must miss it.
     arr[0] = SVB_B;
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, -1, 1, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, 1, "test");
     hp::g_log_level = saved;
     return r == -1;
 }
@@ -294,7 +300,7 @@ static bool test_svb_null_slots_skipped() {
     arr[200] = SVB_B;   // some other non-null entry
     arr[400] = SVB_A;   // target after a long run of nulls
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, "test");
     hp::g_log_level = saved;
     return r == 400;
 }
@@ -302,7 +308,7 @@ static bool test_svb_null_slots_skipped() {
 // null base pointer — must return -1 without crashing.
 static bool test_svb_null_base() {
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(nullptr, SVB_A, -1, SVB_N, "test");
+    int r = hp::scan_vtable_base(nullptr, SVB_A, SVB_N, "test");
     hp::g_log_level = saved;
     return r == -1;
 }
@@ -311,18 +317,17 @@ static bool test_svb_null_base() {
 static bool test_svb_null_method() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, nullptr, -1, SVB_N, "test");
+    int r = hp::scan_vtable_base(arr, nullptr, SVB_N, "test");
     hp::g_log_level = saved;
     return r == -1;
 }
 
-// expected_slot exactly at max_scan boundary — out of range, scan used instead.
+// Method at last slot — scan finds it at SVB_N-1.
 static bool test_svb_expected_slot_at_boundary() {
     void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
     arr[SVB_N - 1] = SVB_A;
-    // expected_slot = SVB_N is out-of-bounds for max_scan=SVB_N, so scan kicks in.
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, SVB_N, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, "test");
     hp::g_log_level = saved;
     return r == SVB_N - 1;
 }
@@ -334,7 +339,7 @@ static bool test_svb_returns_first_occurrence() {
     arr[200] = SVB_A;
     arr[300] = SVB_A;
     int saved = hp::g_log_level; hp::g_log_level = 0;
-    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, "test");
     hp::g_log_level = saved;
     return r == 100;
 }
@@ -364,7 +369,6 @@ static int run_all_tests() {
     RUN_TEST(test_instance_patch_multi);
     // find_vtable_slot (require libjvm)
     RUN_TEST(test_find_vtable_slot_correct);
-    RUN_TEST(test_find_vtable_slot_wrong_expected);
     RUN_TEST(test_find_vtable_slot_bad_symbol);
     RUN_TEST(test_all_slot_descriptors);
 

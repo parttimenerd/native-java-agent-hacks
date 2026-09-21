@@ -3,13 +3,40 @@
  * Build and run: make -C hotpatch bench
  */
 
-#define HP_ALLOW_RAW_SLOT
 #include "hotpatch.h"
-#include "slot_descriptors.h"
 #include <jvmti.h>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+
+// ── Inline slot array (replaces deleted slot_descriptors.h) ──────────────────
+// A representative sample of slots from multiple subsystems for benchmarking.
+
+static const hp::VtableSlot BENCH_SLOTS[] = {
+    { "libjvm", "__ZTV10JavaThread",
+      "__ZNK6Thread28is_hidden_from_external_viewEv",
+      "JavaThread::is_hidden_from_external_view()" },
+    { "libjvm", "__ZTV10JavaThread",
+      "__ZNK10JavaThread4nameEv",
+      "JavaThread::name()" },
+    { "libjvm", "__ZTV15G1CollectedHeap",
+      "__ZN15G1CollectedHeap7collectEN7GCCause5CauseE",
+      "G1CollectedHeap::collect(GCCause::Cause)" },
+    { "libjvm", "__ZTV15G1CollectedHeap",
+      "__ZN15G1CollectedHeap18do_full_collectionEb",
+      "G1CollectedHeap::do_full_collection(bool)" },
+    { "libjvm", "__ZTV25VM_G1CollectForAllocation",
+      "__ZN25VM_G1CollectForAllocation4doitEv",
+      "VM_G1CollectForAllocation::doit()" },
+    { "libjvm", "__ZTV16VM_G1CollectFull",
+      "__ZN16VM_G1CollectFull4doitEv",
+      "VM_G1CollectFull::doit()" },
+    { "libjvm", "__ZTV10G1EdenPool",
+      "__ZN10G1EdenPool16get_memory_usageEv",
+      "G1EdenPool::get_memory_usage()" },
+};
+
+static constexpr int N_BENCH_SLOTS = (int)(sizeof(BENCH_SLOTS) / sizeof(BENCH_SLOTS[0]));
 
 static long long now_ns() {
     struct timespec ts;
@@ -31,7 +58,7 @@ static void sort5(long long* t) {  // insertion sort, 5 elements
 
 static void bench_cold_serial() {
     fprintf(stdout, "\n[1] Cold find_symbol() — %d symbols, cache cleared each run\n",
-            hp::slots::N_ALL_SLOTS * 2);
+            N_BENCH_SLOTS * 2);
     print_sep();
 
     int saved = hp::g_log_level; hp::g_log_level = 0;
@@ -41,16 +68,16 @@ static void bench_cold_serial() {
     for (int r = 0; r < RUNS; r++) {
         hp::clear_symbol_cache();
         long long t0 = now_ns();
-        for (int i = 0; i < hp::slots::N_ALL_SLOTS; i++) {
-            hp::find_symbol(hp::slots::ALL_SLOTS[i].lib, hp::slots::ALL_SLOTS[i].vtable_sym);
-            hp::find_symbol(hp::slots::ALL_SLOTS[i].lib, hp::slots::ALL_SLOTS[i].method_sym);
+        for (int i = 0; i < N_BENCH_SLOTS; i++) {
+            hp::find_symbol(BENCH_SLOTS[i].lib, BENCH_SLOTS[i].vtable_sym);
+            hp::find_symbol(BENCH_SLOTS[i].lib, BENCH_SLOTS[i].method_sym);
         }
         times[r] = now_ns() - t0;
     }
     hp::g_log_level = saved;
     sort5(times);
 
-    int n = hp::slots::N_ALL_SLOTS * 2;
+    int n = N_BENCH_SLOTS * 2;
     fprintf(stdout, "  Median : %6.2f ms  (%d symbols, %.1f µs/sym)\n",
             times[2]/1e6, n, times[2]/(double)n/1e3);
     fprintf(stdout, "  Min    : %6.2f ms   Max: %.2f ms\n",
@@ -67,19 +94,19 @@ static void bench_cached() {
 
     // prime cache
     hp::clear_symbol_cache();
-    for (int i = 0; i < hp::slots::N_ALL_SLOTS; i++) {
-        hp::find_symbol(hp::slots::ALL_SLOTS[i].lib, hp::slots::ALL_SLOTS[i].vtable_sym);
-        hp::find_symbol(hp::slots::ALL_SLOTS[i].lib, hp::slots::ALL_SLOTS[i].method_sym);
+    for (int i = 0; i < N_BENCH_SLOTS; i++) {
+        hp::find_symbol(BENCH_SLOTS[i].lib, BENCH_SLOTS[i].vtable_sym);
+        hp::find_symbol(BENCH_SLOTS[i].lib, BENCH_SLOTS[i].method_sym);
     }
 
     const int ITERS = 1000;
-    int n = hp::slots::N_ALL_SLOTS * 2;
+    int n = N_BENCH_SLOTS * 2;
     volatile void* sink = nullptr;
     long long t0 = now_ns();
     for (int iter = 0; iter < ITERS; iter++)
-        for (int i = 0; i < hp::slots::N_ALL_SLOTS; i++) {
-            sink = hp::find_symbol(hp::slots::ALL_SLOTS[i].lib, hp::slots::ALL_SLOTS[i].vtable_sym);
-            sink = hp::find_symbol(hp::slots::ALL_SLOTS[i].lib, hp::slots::ALL_SLOTS[i].method_sym);
+        for (int i = 0; i < N_BENCH_SLOTS; i++) {
+            sink = hp::find_symbol(BENCH_SLOTS[i].lib, BENCH_SLOTS[i].vtable_sym);
+            sink = hp::find_symbol(BENCH_SLOTS[i].lib, BENCH_SLOTS[i].method_sym);
         }
     long long elapsed = now_ns() - t0;
     (void)sink;
@@ -96,7 +123,7 @@ static void bench_cached() {
 // ── [3] find_vtable_slot cold: find_symbol × 2 + vtable scan ─────────────────
 
 static void bench_find_vtable_slot() {
-    fprintf(stdout, "\n[3] find_vtable_slot() cold — %d slots\n", hp::slots::N_ALL_SLOTS);
+    fprintf(stdout, "\n[3] find_vtable_slot() cold — %d slots\n", N_BENCH_SLOTS);
     print_sep();
 
     int saved = hp::g_log_level; hp::g_log_level = 0;
@@ -106,16 +133,16 @@ static void bench_find_vtable_slot() {
     for (int r = 0; r < RUNS; r++) {
         hp::clear_symbol_cache();
         long long t0 = now_ns();
-        for (int i = 0; i < hp::slots::N_ALL_SLOTS; i++)
-            hp::find_vtable_slot(hp::slots::ALL_SLOTS[i]);
+        for (int i = 0; i < N_BENCH_SLOTS; i++)
+            hp::find_vtable_slot(BENCH_SLOTS[i]);
         times[r] = now_ns() - t0;
     }
     hp::g_log_level = saved;
     sort5(times);
 
     fprintf(stdout, "  Median : %6.2f ms  (%d slots, %.1f µs/slot)\n",
-            times[2]/1e6, hp::slots::N_ALL_SLOTS,
-            times[2]/(double)hp::slots::N_ALL_SLOTS/1e3);
+            times[2]/1e6, N_BENCH_SLOTS,
+            times[2]/(double)N_BENCH_SLOTS/1e3);
     fprintf(stdout, "  Min    : %6.2f ms   Max: %.2f ms\n",
             times[0]/1e6, times[4]/1e6);
 }
@@ -137,20 +164,14 @@ static void bench_scan_vtable_base() {
     long long t0, t1;
 
     t0 = now_ns();
-    for (int i = 0; i < ITERS; i++) hp::scan_vtable_base(arr, target, 250, N, "bench");
+    for (int i = 0; i < ITERS; i++) hp::scan_vtable_base(arr, target, N, "bench");
     t1 = now_ns();
-    fprintf(stdout, "  fast path  (correct expected_slot=250) : %.1f ns\n",
-            (double)(t1-t0)/ITERS);
-
-    t0 = now_ns();
-    for (int i = 0; i < ITERS; i++) hp::scan_vtable_base(arr, target, -1, N, "bench");
-    t1 = now_ns();
-    fprintf(stdout, "  no hint    (scans to slot 250)         : %.1f ns\n",
+    fprintf(stdout, "  scan to slot 250                       : %.1f ns\n",
             (double)(t1-t0)/ITERS);
 
     arr[250] = (void*)0x2000; arr[511] = target;
     t0 = now_ns();
-    for (int i = 0; i < ITERS; i++) hp::scan_vtable_base(arr, target, -1, N, "bench");
+    for (int i = 0; i < ITERS; i++) hp::scan_vtable_base(arr, target, N, "bench");
     t1 = now_ns();
     fprintf(stdout, "  worst case (scans full 512)            : %.1f ns\n",
             (double)(t1-t0)/ITERS);
@@ -163,8 +184,8 @@ static void bench_scan_vtable_base() {
 extern "C" JNIEXPORT jint JNICALL
 Agent_OnLoad(JavaVM*, char*, void*) {
     fprintf(stdout, "\n=== hotpatch.h benchmark ===\n");
-    fprintf(stdout, "N_ALL_SLOTS=%d  sizeof(VtableSlot)=%zu  cache_capacity=%d\n\n",
-            hp::slots::N_ALL_SLOTS, sizeof(hp::VtableSlot),
+    fprintf(stdout, "N_BENCH_SLOTS=%d  sizeof(VtableSlot)=%zu  cache_capacity=%d\n\n",
+            N_BENCH_SLOTS, sizeof(hp::VtableSlot),
             hp::detail::kSymCacheCapacity);
 
     bench_cold_serial();
