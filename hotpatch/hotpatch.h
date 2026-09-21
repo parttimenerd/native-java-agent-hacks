@@ -167,6 +167,24 @@ inline SymCacheEntry* sym_cache_probe(uint64_t key) {
     return nullptr;  // table full — should never happen at <25% load
 }
 
+// Returns true if the page containing `addr` is readable.
+inline bool is_readable(const void* addr) {
+#ifdef __APPLE__
+    vm_address_t a = (vm_address_t)addr;
+    vm_size_t    sz = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &cnt, &obj);
+    return kr == KERN_SUCCESS && (info.protection & VM_PROT_READ);
+#else
+    unsigned char vec = 0;
+    return mincore((void*)((uintptr_t)addr & ~4095UL), 4096, &vec) == 0 && (vec & 1);
+#endif
+}
+
 } // namespace detail
 
 // Clear the symbol cache (useful in tests or after dlopen/dlclose).
@@ -191,6 +209,12 @@ inline void clear_symbol_cache() {
  *   void* heap = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
  */
 inline void* find_symbol(const char* lib_substr, const char* sym_name) {
+    if (!lib_substr || !sym_name) {
+        HP_ERR("find_symbol: null argument (lib=%s sym=%s)",
+               lib_substr ? lib_substr : "null",
+               sym_name   ? sym_name   : "null");
+        return nullptr;
+    }
     // Cache lookup — O(1) on hit, full scan on miss.
     uint64_t             cache_key = detail::sym_key(lib_substr, sym_name);
     detail::SymCacheEntry* slot    = detail::sym_cache_probe(cache_key);
@@ -418,6 +442,7 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
  * functions.  Use make_text_writable() for __TEXT.
  */
 inline bool make_writable(void* addr, size_t len) {
+    if (!addr) { HP_ERR("make_writable: null addr"); return false; }
 #ifdef __APPLE__
     mach_port_t  task     = mach_task_self();
     vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
@@ -448,6 +473,7 @@ inline bool make_writable(void* addr, size_t len) {
  * the whole 16KB page, which causes SIGBUS on any function sharing that page.
  */
 inline bool make_text_writable(void* addr, size_t len) {
+    if (!addr) { HP_ERR("make_text_writable: null addr"); return false; }
 #ifdef __APPLE__
     mach_port_t  task     = mach_task_self();
     vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
@@ -482,6 +508,7 @@ inline bool restore_protection(void* addr, size_t len,
                                int prot
 #endif
 ) {
+    if (!addr) { HP_ERR("restore_protection: null addr"); return false; }
 #ifdef __APPLE__
     mach_port_t  task     = mach_task_self();
     vm_address_t page     = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
@@ -574,6 +601,10 @@ struct VtableSlot {
 inline int scan_vtable_base(void** base, void* method_addr,
                             int max_scan, const char* description) {
     if (!base || !method_addr || max_scan <= 0) return -1;
+    if (!detail::is_readable(base)) {
+        HP_ERR("scan_vtable_base: %s — base %p is not readable", description ? description : "?", (void*)base);
+        return -1;
+    }
 
     HP_DBG("scan_vtable_base: %s scanning 0..%d", description, max_scan - 1);
 
