@@ -58,6 +58,24 @@ TEST_CASE("make_writable + restore round-trip 10000x") {
 static int rob_hook_42(void*) { return 42; }
 static int rob_hook_99(void*) { return 99; }
 
+struct RegistrySnapshot {
+    hp::detail::PatchRegistry& r;
+    hp::detail::PatchRecord entries[hp::detail::kMaxRegistry];
+    int count;
+
+    RegistrySnapshot() : r(hp::detail::g_registry()), count(0) {
+        std::lock_guard<std::mutex> guard(r.lock);
+        count = r.count;
+        for (int i = 0; i < count; i++) entries[i] = r.entries[i];
+    }
+
+    ~RegistrySnapshot() {
+        std::lock_guard<std::mutex> guard(r.lock);
+        r.count = count;
+        for (int i = 0; i < count; i++) r.entries[i] = entries[i];
+    }
+};
+
 TEST_CASE("AgentContext 64 patches apply and revert cleanly") {
     struct Tiny { virtual void f(){} virtual ~Tiny(){} };
     static Tiny arr[64];
@@ -157,6 +175,75 @@ TEST_CASE("VtablePatch apply after revert reactivates registry entry") {
     REQUIRE(found);
 
     munmap(mem, 4096);
+}
+
+TEST_CASE("patch registry add with same slot_ptr updates in place without growing count") {
+    RegistrySnapshot snapshot;
+    hp::detail::PatchRegistry& r = hp::detail::g_registry();
+    void* slot = (void*)0xABC0;
+    int idx = 0;
+    {
+        std::lock_guard<std::mutex> guard(r.lock);
+        if (r.count == 0) {
+            r.count = 1;
+            idx = 0;
+        } else {
+            idx = r.count - 1;
+        }
+        r.entries[idx] = { hp::detail::PatchType::Vtable, true, "first", slot, (void*)0x1111, (void*)0x2222 };
+    }
+
+    hp::detail::registry_add(hp::detail::PatchType::Inline, "second", slot, (void*)0x3333, (void*)0x4444);
+
+    {
+        std::lock_guard<std::mutex> guard(r.lock);
+        CHECK(r.count == (snapshot.count == 0 ? 1 : snapshot.count));
+        CHECK(r.entries[idx].type == hp::detail::PatchType::Inline);
+        CHECK(r.entries[idx].slot_ptr == slot);
+        CHECK(r.entries[idx].orig_addr == (void*)0x3333);
+        CHECK(r.entries[idx].repl_addr == (void*)0x4444);
+        CHECK(r.entries[idx].active);
+    }
+}
+
+TEST_CASE("patch registry reuses inactive entry for new slot_ptr without growing count") {
+    RegistrySnapshot snapshot;
+    hp::detail::PatchRegistry& r = hp::detail::g_registry();
+    int seeded_idx = 0;
+    {
+        std::lock_guard<std::mutex> guard(r.lock);
+        if (r.count == 0) {
+            r.count = 1;
+            seeded_idx = 0;
+        } else {
+            seeded_idx = r.count - 1;
+        }
+        r.entries[seeded_idx] = { hp::detail::PatchType::Vtable, false, "inactive", (void*)0xAAA0, (void*)0x1111, (void*)0x2222 };
+    }
+
+    hp::detail::registry_add(hp::detail::PatchType::Instance, "replacement", (void*)0xBBB0,
+                             (void*)0x3333, (void*)0x4444);
+
+    {
+        std::lock_guard<std::mutex> guard(r.lock);
+        CHECK(r.count == (snapshot.count == 0 ? 1 : snapshot.count));
+        bool found = false;
+        for (int i = 0; i < r.count; i++) {
+            if (r.entries[i].slot_ptr == (void*)0xBBB0) {
+                found = true;
+                CHECK(r.entries[i].type == hp::detail::PatchType::Instance);
+                CHECK(r.entries[i].orig_addr == (void*)0x3333);
+                CHECK(r.entries[i].repl_addr == (void*)0x4444);
+                CHECK(r.entries[i].active);
+                break;
+            }
+        }
+        CHECK(found);
+        bool seeded_slot_unchanged_or_reused =
+            r.entries[seeded_idx].slot_ptr == (void*)0xAAA0 ||
+            r.entries[seeded_idx].slot_ptr == (void*)0xBBB0;
+        CHECK(seeded_slot_unchanged_or_reused);
+    }
 }
 
 TEST_CASE("InstanceVtablePatch default-constructed: not active, no crash on revert/apply") {
