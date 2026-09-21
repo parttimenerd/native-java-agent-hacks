@@ -23,7 +23,7 @@ Make `hotpatch.h` robust, well-tested, and seamlessly portable across macOS/aarc
 - Each logical section is clearly delimited with a comment banner and a section number.
 - All platform branches (`#ifdef __APPLE__` / `#ifdef __aarch64__` / etc.) are confined to named `inline` helpers, never scattered inside higher-level logic. E.g. `detail::platform_make_writable()`, `detail::platform_icache_flush()`, `detail::platform_alloc_exec_page()`, `detail::platform_free_exec_page()`.
 - `find_symbol` macOS and ELF branches remain in the same file but are cleanly separated by a single `#ifdef __APPLE__` block with no nested platform ifdefs inside each branch.
-- The public API is redesigned for simplicity (see §3): `find_symbol`, `make_writable`, `VtableSlot`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch`, `InlinePatch`, `InstanceVtablePatch`, `AgentContext`, `clear_symbol_cache`.
+- The public API is redesigned for simplicity (see §3): `find_symbol`, `make_writable`, `VtableSlot`, `scan_vtable_base`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch`, `InlinePatch`, `InstanceVtablePatch`, `AgentContext`, `clear_symbol_cache`.
 
 ---
 
@@ -45,8 +45,8 @@ The logger is initialised once in `hp::init_logging()`, called automatically by 
 
 Level is resolved in this priority order (highest wins):
 
-1. **`HOTPATCH_LOG` environment variable** — values: `error`, `warn`, `info`, `debug`, `trace`. Read once at first `hp::init_logging()` call.
-2. **Agent options string** — `quiet` → error, `verbose` → debug, `trace` → trace. Passed to `hp::parse_log_level(options)` in `Agent_OnLoad`.
+1. **Agent options string** — `quiet` → error, `verbose` → debug, `trace` → trace. Passed to `hp::parse_log_level(options)` in `Agent_OnLoad`. Takes highest priority because it is the most specific signal.
+2. **`HOTPATCH_LOG` environment variable** — values: `error`, `warn`, `info`, `debug`, `trace`. Read once at first `hp::init_logging()` call.
 3. **Default** — `info`.
 
 `parse_log_level` is updated to respect `HOTPATCH_LOG` env var and support the new `trace` level (maps to spdlog `trace`, or level 3 in the fprintf backend).
@@ -102,7 +102,7 @@ When `HP_USE_SPDLOG` is defined, patch events are logged as structured fields us
 [hotpatch] [info] === 2 active patches ===
 ```
 
-`AgentContext` calls this automatically after all patches are registered (after construction body). Also callable from signal handlers or debug tools.
+`AgentContext` does not call `log_patch_inventory()` automatically — call it manually after `ok()` to get a snapshot of what was applied. Also callable from signal handlers or debug tools.
 
 To support this, `hotpatch.h` maintains a process-global patch registry (`detail::g_patch_registry`) — a fixed-size array of `PatchRecord` structs (max 64 entries) recording type, addresses, description, and active state. `VtablePatch::apply` and `InlinePatch::apply` register on apply; `revert()` marks the entry inactive. Thread-safe via a `pthread_spinlock_t`.
 
@@ -176,7 +176,7 @@ if (!ctx.ok()) {
 // VMDeath: call ctx.revert_all() from your JVMTI VMDeath callback
 ```
 
-`AgentContext` is safe to call `patch_vtable` / `patch_inline` / `patch_instance_vtable` from any thread or JVMTI callback (e.g. VMInit) after construction — not only from `Agent_OnLoad`.
+`AgentContext` is safe to call `patch_vtable` / `patch_inline` / `patch_instance_vtable` from any thread or JVMTI callback (e.g. VMInit) after construction — not only from `Agent_OnLoad`. References returned by `ctx.patch_vtable<Fn>` are valid only for the lifetime of `ctx` — do not store them beyond `ctx`'s scope.
 
 Rules:
 - **All patches are always attempted** — no short-circuit on failure. Each failure logs independently.
@@ -192,7 +192,7 @@ Rules:
 - **`find_symbol` null guard**: if `lib_substr` or `sym_name` is null, return nullptr immediately with an error log (currently UB).
 - **`scan_vtable_base` readable-page guard**: before scanning, verify `base` points to readable memory using `mincore` (Linux) or `vm_region` (macOS). If not readable, return -1 with error. This prevents SIGSEGV on a corrupt vtable pointer.
 - **`InlinePatch` minimum-size guard**: before overwriting, verify the target function is at least 16 bytes by checking there is no `RET`/`BLR`/`BR` instruction in the first 16 bytes on aarch64, or `RET`/`JMP` in the first 12 bytes on x86_64. If the function is too short, `patch_inline` returns an inactive patch with a clear error.
-- **`VtablePatch` double-apply guard**: if `apply()` is called on an already-active patch, log an error and return false rather than silently overwriting `orig_fn`.
+- **`VtablePatch` double-apply guard**: calling `apply()` on a `VtablePatch` object that is already active logs an error and returns false without overwriting `orig`. The factory `patch_vtable` always constructs a new inactive patch first, so this guard only triggers on explicit `apply()` calls after a previous `apply()`.
 - **`make_writable` alignment**: add explicit page-alignment rounding internally so callers don't need to know the page size.
 - **`InlinePatch` icache coherency**: after revert, flush the icache for the restored bytes (currently only flushed on apply).
 
@@ -266,8 +266,11 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - `scan_vtable_base` with all-ones page: returns -1, no crash.
 - `patch_vtable` on a synthetic C++ object: virtual call redirects to replacement, `is_active()` true.
 - `patch_vtable` revert: virtual call returns to original, `is_active()` false.
-- `patch_vtable` double-apply: second call returns inactive patch, first patch still intact.
-- `patch_vtable` apply/revert cycle 1,000 times: final vtable entry matches original.
+- `patch_vtable<Fn>`: `p.orig` is non-null on success, null on failure.
+- `patch_vtable<Fn>`: calling `p.orig(args)` inside the hook returns the same result as the unpatched call.
+- `patch_vtable` revert then `apply()` again: virtual call redirects again, `is_active()` true; `p.orig` still valid.
+- `patch_vtable` apply/revert/apply cycle 1,000 times: correct function called at every step, no corruption.
+- `patch_vtable` calling `apply()` on already-active patch: returns false, logs error, original patch intact.
 - `patch_instance_vtable`: patching one object does not affect a second object of the same class.
 - `patch_instance_vtable`: multi-slot patch + revert cycle, all slots restored correctly.
 - `patch_instance_vtable`: revert on already-reverted patch is a no-op, no crash.
@@ -280,25 +283,14 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - All `InlinePatch` tests use `__attribute__((noinline))` targets and volatile function pointer reads.
 - `patch_inline` apply: replacement called, returns sentinel value, `is_active()` true.
 - `patch_inline` revert: original function called, returns original value, `is_active()` false.
-- Bounce stub: replacement adds delta, calls through original, result is `original_result + delta`.
-- `patch_inline` apply/revert cycle 1,000 times: bytes at target address match original after last revert.
+- `patch_inline<Fn>`: `p.orig` is the bounce stub — calling it returns the original function's result.
+- `patch_inline<Fn>` after revert: `p.orig` still callable (bounce stub is not freed).
+- `patch_inline` revert then `apply()` again: replacement fires again, `is_active()` true.
+- `patch_inline` apply/revert/apply cycle 1,000 times: bytes at target and return values correct at every step.
 - `patch_inline` minimum-size guard: function shorter than 16 bytes → returns inactive patch, `HP_ERR` logged.
 - `patch_inline` revert flushes icache: on aarch64, post-revert call executes original, not stale cache.
 - Fault injection: unknown symbol → returns inactive patch, no crash.
 - Fault injection: nullptr replacement → returns inactive patch, no crash.
-
-**test_vtable.cpp — orig access and reusable patches**
-- `patch_vtable<Fn>`: `p.orig` is non-null on success, null on failure.
-- `patch_vtable<Fn>`: calling `p.orig(args)` inside the hook returns the same result as the unpatched call.
-- `patch_vtable<Fn>` revert + re-apply cycle: `p.orig` remains valid and callable across cycles.
-- `patch_vtable` revert then `apply()` again: virtual call redirects again, `is_active()` true.
-- `patch_vtable` apply/revert/apply cycle 100 times: correct function called at every step, no corruption.
-
-**test_inline.cpp — orig access and reusable patches**
-- `patch_inline<Fn>`: `p.orig` is the bounce stub — calling it returns the original function's result.
-- `patch_inline<Fn>` after revert: `p.orig` still callable (bounce stub is not freed).
-- `patch_inline` revert then `apply()` again: replacement fires again after re-apply.
-- `patch_inline` apply/revert/apply cycle 100 times: bytes at target correct at every step.
 
 **test_agent_context.cpp** ← new file
 - `AgentContext` with all patches succeeding: `ok()` true, `error_message()` empty.
@@ -337,11 +329,13 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - `patch_vtable` then `patch_inline` then revert in same order: no interference.
 - `AgentContext` with 64 patches (max): all applied and reverted cleanly.
 
-### 5b. Concurrency tests (JVM-mode, test_robustness.cpp agent section)
+### 5b. Concurrency tests (test_robustness.cpp agent section, JVM-mode)
+
+`test_robustness.cpp` compiles to both standalone and agent modes (like other test files). The following tests are in the `#ifdef HOTPATCH_TEST_AGENT` section and require a live JVM:
 
 - 8 threads call patched virtual function concurrently; control thread applies+reverts 100 times with 1 ms sleep. After final `revert()` + `pthread_barrier_wait`, all threads observe only original results. No crash, no torn reads.
 - `find_symbol` from 16 concurrent threads for same symbol: all receive same non-null address, no torn cache writes.
-- `AgentContext` revert_all called from VMDeath while 4 threads are still calling patched functions: no SIGSEGV, no incorrect results after revert completes.
+- `AgentContext` `revert_all()` called from VMDeath while 4 threads are still calling patched functions: no SIGSEGV, no incorrect results after revert completes.
 
 ### 5c. JVM integration tests (agent-mode)
 
@@ -386,15 +380,17 @@ File: `.github/workflows/hotpatch-tests.yml`
 | `linux-x64` | `ubuntu-latest` | x86_64 | Temurin 21, Temurin 24 |
 | `linux-arm64` | `ubuntu-24.04-arm` | aarch64 | Temurin 21, Temurin 24 |
 
-Each job steps:
+Each job installs **both JDK 21 and JDK 24** sequentially (two `actions/setup-java` steps) and runs agent-mode tests against each. Total: 3 jobs × 2 JDKs = 6 JVM test runs. Steps per job:
 1. `actions/checkout`
-2. `actions/setup-java` (matrix over JDK 21 and 24, `distribution: temurin`)
+2. `actions/setup-java` with JDK 21 (`distribution: temurin`)
 3. Install build deps (`apt`: `cmake`, `ninja-build`, `g++`; macOS: `cmake` via Homebrew)
 4. `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo` in `hotpatch/`
 5. `cmake --build build` — builds all test targets
-6. `ctest --test-dir build --output-on-failure` — runs standalone tests (CTest wraps each test binary)
+6. `ctest --test-dir build -L standalone --output-on-failure` — standalone tests
 7. `cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHP_SANITIZE=ON` + build + ctest — Linux: ASan+UBSan; macOS: UBSan only
-8. `ctest --test-dir build -L agent` — runs agent-mode tests via `java -agentpath:…`
+8. `ctest --test-dir build -L agent --output-on-failure` — agent-mode tests with JDK 21
+9. `actions/setup-java` with JDK 24 (`distribution: temurin`)
+10. `ctest --test-dir build -L agent --output-on-failure` — agent-mode tests with JDK 24 (reuses same build)
 
 `hotpatch_test.cpp` and the old `make -C hotpatch check` step are removed in the same PR as the new suite going green.
 
@@ -422,7 +418,7 @@ Experiments keep `common.mk`. Each experiment can optionally add a `CMakeLists.t
 
 ### 8a. In-header doc-comments (`hotpatch.h`)
 
-Every public function, struct, and macro gets a doc-comment block. Format: one-line summary, `@param`/`@return`/`@note`, `Platform:` note where behaviour differs, minimal self-contained example showing the happy path. Required for all of: `find_symbol`, `make_writable`, `restore_protection`, `make_text_writable`, `VtableSlot` (each field), `scan_vtable_base`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch`, `InlinePatch`, `InstanceVtablePatch`, `AgentContext` (class + each method), `clear_symbol_cache`, `init_logging`, `log_patch_inventory`.
+Every public function, struct, and macro gets a doc-comment block. Format: one-line summary, `@param`/`@return`/`@note`, `Platform:` note where behaviour differs, minimal self-contained example showing the happy path. Required for all of: `find_symbol`, `make_writable`, `restore_protection`, `VtableSlot` (each field), `scan_vtable_base`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch` (class + each member), `InlinePatch` (class + each member), `InstanceVtablePatch` (class + each member), `AgentContext` (class + each method), `clear_symbol_cache`, `init_logging`, `log_patch_inventory`.
 
 Doc-comment quality requirements:
 - **One-line summary** is a complete sentence describing what the function does, not what it is called.
