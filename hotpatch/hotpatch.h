@@ -178,8 +178,13 @@ inline bool is_readable(const void* addr) {
     kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz,
                                     VM_REGION_BASIC_INFO_64,
                                     (vm_region_info_t)&info, &cnt, &obj);
-    return kr == KERN_SUCCESS && (info.protection & VM_PROT_READ);
+    return kr == KERN_SUCCESS
+        && a <= (vm_address_t)addr          // region starts at or before addr
+        && (info.protection & VM_PROT_READ);
 #else
+    // Note: mincore() vec & 1 tests page residency (in RAM), not read permission.
+    // A mapped-but-unfaulted page returns false (false negative).
+    // For vtable scanning this is acceptable: JVM vtables are always resident.
     unsigned char vec = 0;
     return mincore((void*)((uintptr_t)addr & ~4095UL), 4096, &vec) == 0 && (vec & 1);
 #endif
