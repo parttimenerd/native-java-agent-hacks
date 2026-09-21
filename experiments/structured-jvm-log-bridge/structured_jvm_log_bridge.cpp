@@ -34,7 +34,7 @@ static constexpr int kVtableSlots = 32;
 static constexpr size_t kBufferCapacity = 2048;
 
 static JavaVM* g_vm = nullptr;
-static hp::AgentContext g_ctx;
+static jvmtiEnv* g_jvmti = nullptr;
 static hp::InstanceVtablePatch g_patch;
 static write_fn_t g_orig_write = nullptr;
 static std::atomic<bool> g_installed{false};
@@ -176,14 +176,14 @@ static bool install_patch() {
         return false;
     }
     if (!g_patch.prepare(stream, kVtableSlots)) return false;
-    int slot = hp::find_vtable_slot(hp::slots::DEFAULT_STREAM_WRITE);
+    int slot = hp::find_vtable_slot(DEFAULT_STREAM_WRITE);
     if (slot < 0) {
         HP_ERR("structured-jvm-log-bridge: failed to resolve defaultStream::write slot");
         return false;
     }
     void** orig_vptr = *(void***)stream;
     g_orig_write = (write_fn_t)orig_vptr[slot];
-    g_patch.patch_slot(hp::slots::DEFAULT_STREAM_WRITE, (void*)hooked_write);
+    g_patch.patch_slot(DEFAULT_STREAM_WRITE, (void*)hooked_write);
     g_patch.commit(stream);
     g_installed.store(true, std::memory_order_release);
     HP_INFO("structured-jvm-log-bridge: installed on _tty slot=%d orig=%p", slot, (void*)g_orig_write);
@@ -212,9 +212,9 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
 
 static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* env, jthread, jclass klass) {
     char* sig = nullptr;
-    if (g_ctx.jvmti()->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
+    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
     bool match = strcmp(sig, "LDemo;") == 0;
-    g_ctx.jvmti()->Deallocate((unsigned char*)sig);
+    g_jvmti->Deallocate((unsigned char*)sig);
     if (!match) return;
 
     env->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
@@ -243,10 +243,8 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv* env) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_vm = vm;
-    // init() acquires JVMTI env and parses log level; don't call commit() —
-    // we set up callbacks manually because VMInit and custom VMDeath (needs JNIEnv) are required.
-    g_ctx.init(vm, options, "structured-jvm-log-bridge");
-    if (!g_ctx.jvmti()) {
+    hp::g_log_level = hp::parse_log_level(options);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
         HP_ERR("structured-jvm-log-bridge: JVMTI unavailable");
         return JNI_ERR;
     }
@@ -255,10 +253,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     cbs.VMInit = on_vm_init;
     cbs.ClassPrepare = on_class_prepare;
     cbs.VMDeath = on_vm_death;
-    g_ctx.jvmti()->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_ctx.jvmti()->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_ctx.jvmti()->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_ctx.jvmti()->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return JNI_OK;
 }
 

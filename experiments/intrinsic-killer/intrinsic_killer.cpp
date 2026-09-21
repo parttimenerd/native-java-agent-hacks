@@ -32,13 +32,15 @@
 #include <string.h>
 
 #include "hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 using is_intrinsic_fn_t = bool (*)(void* self, const void* methodHandle);
 
-static hp::AgentContext       g_ctx;
+static hp::AgentContext       g_ctx("intrinsic-killer");
 static is_intrinsic_fn_t      g_orig  = nullptr;
 static std::atomic<uint64_t>  g_denied{0};
+static jvmtiEnv*              g_jvmti = nullptr;
 
 // ── replacement ──────────────────────────────────────────────────────────────
 
@@ -65,18 +67,39 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("deniedIntrinsics"), const_cast<char*>("()J"), (void*)n_denied_count },
 };
 
+static hp::NativeRegistrar g_natives("LDemo;", kNatives,
+                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+
+static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
+    g_natives.on_class_prepare(jvmti, jni, klass);
+}
+
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("intrinsic-killer: patch reverted on VMDeath (%lu intrinsics denied total)",
+            (unsigned long)g_denied.load());
+}
+
 // ── agent ────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
-    jint rc = g_ctx.init(vm, options, "intrinsic-killer")
-        .patch<is_intrinsic_fn_t>(hp::slots::C2COMPILER_IS_INTRINSIC_SUPPORTED,
-                                   replacement_is_intrinsic_supported)
-        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
-        .on_death([] {
-            HP_INFO("intrinsic-killer: patch reverted on VMDeath (%lu intrinsics denied total)",
-                    (unsigned long)g_denied.load());
-        })
-        .commit();
-    if (rc == JNI_OK) g_orig = (is_intrinsic_fn_t)g_ctx.patches_[0].orig_fn;
-    return rc;
+    hp::g_log_level = hp::parse_log_level(options);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
+        return JNI_ERR;
+
+    auto& p = g_ctx.patch_vtable<is_intrinsic_fn_t>(
+        C2COMPILER_IS_INTRINSIC_SUPPORTED.lib,
+        C2COMPILER_IS_INTRINSIC_SUPPORTED.vtable_sym,
+        C2COMPILER_IS_INTRINSIC_SUPPORTED.method_sym,
+        replacement_is_intrinsic_supported);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig = p.orig;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    cbs.ClassPrepare = cb_class_prepare;
+    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+    return JNI_OK;
 }

@@ -37,7 +37,6 @@
  * Category: 🔬 Experimental internals
  */
 
-#define HP_ALLOW_RAW_SLOT
 #include <jvmti.h>
 #include <jni.h>
 #include "hotpatch/hotpatch.h"
@@ -325,8 +324,8 @@ static void* compress_thread(void* /*arg*/) {
 using doit_fn = void (*)(void* self);
 static doit_fn         g_orig_write_doit = nullptr;
 static doit_fn         g_orig_clear_doit = nullptr;
-static hp::VtablePatch g_patch_write;
-static hp::VtablePatch g_patch_clear;
+static hp::VtablePatch<doit_fn> g_patch_write;
+static hp::VtablePatch<doit_fn> g_patch_clear;
 
 static void hooked_write_doit(void* self) {
     // Always call original first — it writes safepoint checkpoint events.
@@ -428,22 +427,22 @@ static void install() {
     g_stop.store(false, std::memory_order_relaxed);
 
     bool ok = true;
-    if (g_patch_write.apply("libjvm",
-                             hp::slots::JFR_SAFEPOINT_WRITE_DOIT.vtable_sym,
-                             hp::slots::JFR_SAFEPOINT_WRITE_DOIT.expected_slot,
-                             (void*)hooked_write_doit)) {
-        g_orig_write_doit = (doit_fn)g_patch_write.orig_fn;
+    if (g_patch_write._init(JFR_SAFEPOINT_WRITE_DOIT.lib,
+                             JFR_SAFEPOINT_WRITE_DOIT.vtable_sym,
+                             JFR_SAFEPOINT_WRITE_DOIT.method_sym,
+                             hooked_write_doit)) {
+        g_orig_write_doit = g_patch_write.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointWriteVMOperation::doit hooked");
     } else {
         HP_ERR("jfr-gz-writer: failed to hook JfrSafepointWriteVMOperation::doit");
         ok = false;
     }
 
-    if (g_patch_clear.apply("libjvm",
-                             hp::slots::JFR_SAFEPOINT_CLEAR_DOIT.vtable_sym,
-                             hp::slots::JFR_SAFEPOINT_CLEAR_DOIT.expected_slot,
-                             (void*)hooked_clear_doit)) {
-        g_orig_clear_doit = (doit_fn)g_patch_clear.orig_fn;
+    if (g_patch_clear._init(JFR_SAFEPOINT_CLEAR_DOIT.lib,
+                             JFR_SAFEPOINT_CLEAR_DOIT.vtable_sym,
+                             JFR_SAFEPOINT_CLEAR_DOIT.method_sym,
+                             hooked_clear_doit)) {
+        g_orig_clear_doit = g_patch_clear.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointClearVMOperation::doit hooked");
     } else {
         HP_ERR("jfr-gz-writer: failed to hook JfrSafepointClearVMOperation::doit");

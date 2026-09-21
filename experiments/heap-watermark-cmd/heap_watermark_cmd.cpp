@@ -5,7 +5,7 @@
  * configurable watermark after a GC.  Optionally triggers a full GC
  * first and re-checks before firing.
  *
- * Hook: VM_GC_Operation::doit_epilogue() (slot 2) — called on the
+ * Hook: VM_GC_Operation::doit_epilogue() — called on the
  * JavaThread immediately after every garbage collection completes and
  * before the Heap_lock is released.  Heap state is stable here; we can
  * read used/capacity without any additional locking.
@@ -29,7 +29,6 @@
  */
 
 #include <jvmti.h>
-#define HP_ALLOW_RAW_SLOT
 #include "../../hotpatch/hotpatch.h"
 #include <atomic>
 #include <cstring>
@@ -68,10 +67,6 @@ struct VMGCOpView {
     int32_t  gc_cause;
 };
 
-// GCCause integer values kept for reference — used in comments above
-// static const int GC_CAUSE_ALLOCATION_FAILURE = 8;
-// static const int GC_CAUSE_METADATA_THRESHOLD  = 12;
-
 // CollectedHeap vtable slot indices (SapMachine 25 aarch64)
 static const int SLOT_USED         = 12;
 static const int SLOT_CAPACITY     = 11;
@@ -88,32 +83,48 @@ static Config g_cfg;
 
 // ── globals ──────────────────────────────────────────────────────────────────
 
+using doit_epilogue_fn_t = void (*)(void* self);
+
 // Patches for every concrete VM_GC_Operation subclass so we intercept all GCs.
-// The base-class vtable entry is never called directly (abstract class), so we
-// must also patch each leaf vtable that inherits or overrides doit_epilogue.
-struct VtableTarget { const char* sym; int slot; };
+// VtableSlot descriptors: each entry has (lib, vtable_sym, method_sym, description).
+// For subclasses that inherit VM_GC_Operation::doit_epilogue, we use the base
+// class method symbol — find_vtable_slot() will locate it in each vtable.
+struct VtableTarget {
+    const char* vtable_sym;
+    const char* method_sym;
+    const char* description;
+};
 
 static constexpr VtableTarget TARGETS[] = {
-    // These all inherit VM_GC_Operation::doit_epilogue at slot 2
-    { "__ZTV15VM_GC_Operation",               2 },
-    { "__ZTV25VM_G1CollectForAllocation",      2 },
-    { "__ZTV16VM_G1CollectFull",               2 },
-    { "__ZTV24VM_G1TryInitiateConcMark",       2 },
-    { "__ZTV20VM_GC_HeapInspection",           2 },
-    { "__ZTV20VM_GC_Sync_Operation",           2 },
-    // VM_G1PauseConcurrent overrides at slot 15 in its own vtable
-    { "__ZTV20VM_G1PauseConcurrent",          15 },
+    { "__ZTV15VM_GC_Operation",
+      "__ZN15VM_GC_Operation13doit_epilogueEv",
+      "VM_GC_Operation::doit_epilogue()" },
+    { "__ZTV25VM_G1CollectForAllocation",
+      "__ZN15VM_GC_Operation13doit_epilogueEv",
+      "VM_G1CollectForAllocation::doit_epilogue()" },
+    { "__ZTV16VM_G1CollectFull",
+      "__ZN15VM_GC_Operation13doit_epilogueEv",
+      "VM_G1CollectFull::doit_epilogue()" },
+    { "__ZTV24VM_G1TryInitiateConcMark",
+      "__ZN15VM_GC_Operation13doit_epilogueEv",
+      "VM_G1TryInitiateConcMark::doit_epilogue()" },
+    { "__ZTV20VM_GC_HeapInspection",
+      "__ZN15VM_GC_Operation13doit_epilogueEv",
+      "VM_GC_HeapInspection::doit_epilogue()" },
+    { "__ZTV20VM_GC_Sync_Operation",
+      "__ZN20VM_GC_Sync_Operation13doit_epilogueEv",
+      "VM_GC_Sync_Operation::doit_epilogue()" },
+    { "__ZTV20VM_G1PauseConcurrent",
+      "__ZN20VM_G1PauseConcurrent13doit_epilogueEv",
+      "VM_G1PauseConcurrent::doit_epilogue()" },
 };
 static constexpr int N_TARGETS = (int)(sizeof(TARGETS)/sizeof(TARGETS[0]));
 
-static hp::VtablePatch  g_patches[N_TARGETS];
-static void (*g_orig)(void*) = nullptr;
+static hp::VtablePatch<doit_epilogue_fn_t> g_patches[N_TARGETS];
+static doit_epilogue_fn_t g_orig = nullptr;
 
 // Universe::_collectedHeap — global CollectedHeap* pointer in libjvm
 static void** g_heap_ptr        = nullptr;
-
-// vtable slot indices for used()/capacity() on CollectedHeap
-// Verified: G1CollectedHeap slots 12, 11 on SapMachine 25 aarch64
 
 static std::atomic<int64_t>     g_last_fire_sec{0};
 static std::atomic<uint64_t>    g_fire_count{0};
@@ -306,18 +317,24 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
         g_cfg.do_full_gc = false;
     }
 
-    if (!g_patches[0].apply("libjvm", "__ZTV15VM_GC_Operation", 2,
-                       (void*)replacement_doit_epilogue)) {
-        HP_ERR("heap-watermark-cmd: vtable patch failed");
+    // Patch the base class vtable first to get g_orig.
+    if (!g_patches[0]._init("libjvm",
+                             TARGETS[0].vtable_sym,
+                             TARGETS[0].method_sym,
+                             replacement_doit_epilogue)) {
+        HP_ERR("heap-watermark-cmd: vtable patch failed for %s", TARGETS[0].description);
         return 1;
     }
-    g_orig = (void (*)(void*))g_patches[0].orig_fn;
+    g_orig = g_patches[0].orig;
 
     int applied = 1;
     for (int i = 1; i < N_TARGETS; i++) {
-        if (g_patches[i].apply("libjvm", TARGETS[i].sym, TARGETS[i].slot,
-                               (void*)replacement_doit_epilogue))
+        if (g_patches[i]._init("libjvm",
+                               TARGETS[i].vtable_sym,
+                               TARGETS[i].method_sym,
+                               replacement_doit_epilogue))
             applied++;
+        // Non-fatal: some subclass vtables may not exist in all JVM versions
     }
     HP_INFO("heap-watermark-cmd: patched %d vtables covering all GC operation types", applied);
     return 0;

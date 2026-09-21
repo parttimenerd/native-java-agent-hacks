@@ -24,7 +24,6 @@
 
 // hotpatch.h lives one level up
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -42,6 +41,13 @@
 
 static constexpr int  VTABLE_SLOTS   = 32;   // defaultStream vtable is small
 static constexpr int  LOG_INITIAL_KB = 256;  // initial buffer size
+
+static const hp::VtableSlot DEFAULT_STREAM_WRITE = {
+    "libjvm",
+    "__ZTV13defaultStream",
+    "__ZN13defaultStream5writeEPKcm",
+    "defaultStream::write(const char*, size_t)"
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Thread-safe grow buffer
@@ -128,15 +134,20 @@ static bool install() {
     }
 
     void** orig_vptr = *(void***)stream;
-    HP_DBG("stream=%p  vptr=%p  slot[1]=%p", stream, orig_vptr, orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot]);
+    int write_slot = hp::find_vtable_slot(DEFAULT_STREAM_WRITE);
+    if (write_slot < 0) {
+        HP_ERR("tty-hijack: could not find defaultStream::write slot");
+        return false;
+    }
+    HP_DBG("stream=%p  vptr=%p  slot[%d]=%p", stream, orig_vptr, write_slot, orig_vptr[write_slot]);
 
     if (!g_patch.prepare(stream, VTABLE_SLOTS)) return false;
-    g_orig_write = (write_fn_t)orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot];
-    g_patch.patch_slot(hp::slots::DEFAULT_STREAM_WRITE, (void*)hooked_write);
+    g_orig_write = (write_fn_t)orig_vptr[write_slot];
+    g_patch.patch_slot(write_slot, (void*)hooked_write);
     g_patch.commit(stream);
 
     HP_INFO("installed (slot %d → hooked_write, orig=%p)",
-            hp::slots::DEFAULT_STREAM_WRITE.expected_slot, (void*)g_orig_write);
+            write_slot, (void*)g_orig_write);
     return true;
 }
 

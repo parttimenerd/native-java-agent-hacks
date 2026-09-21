@@ -21,7 +21,6 @@
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
 #include <jvmti.h>
 #include <cstring>
 #include <ctime>
@@ -38,8 +37,21 @@ typedef const char* (*name_fn_t)(void*);
 typedef bool        (*prologue_fn_t)(void*);
 typedef void        (*epilogue_fn_t)(void*, bool);
 
-static hp::VtablePatch    g_patch_prologue;
-static hp::VtablePatch    g_patch_epilogue;
+static const hp::VtableSlot VMOP_DOIT_PROLOGUE = {
+    "libjvm",
+    "__ZTV12VM_Operation",
+    "__ZN12VM_Operation13doit_prologueEv",
+    "VM_Operation::doit_prologue()"
+};
+static const hp::VtableSlot VMOP_DOIT_EPILOGUE = {
+    "libjvm",
+    "__ZTV12VM_Operation",
+    "__ZN12VM_Operation13doit_epilogueEv",
+    "VM_Operation::doit_epilogue()"
+};
+
+static hp::VtablePatch<prologue_fn_t> g_patch_prologue;
+static hp::VtablePatch<epilogue_fn_t> g_patch_epilogue;
 static prologue_fn_t      g_orig_prologue = nullptr;
 static epilogue_fn_t      g_orig_epilogue = nullptr;
 static std::atomic<bool>  g_patched{false};
@@ -112,21 +124,25 @@ static void JNICALL on_gc_finish(jvmtiEnv*) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static bool patch_all() {
-    if (!g_patch_prologue.apply(hp::slots::VM_OPERATION_DOIT_PROLOGUE,
-                                (void*)replacement_prologue)) {
+    if (!g_patch_prologue._init(VMOP_DOIT_PROLOGUE.lib,
+                                VMOP_DOIT_PROLOGUE.vtable_sym,
+                                VMOP_DOIT_PROLOGUE.method_sym,
+                                replacement_prologue)) {
         HP_ERR("safepoint-logger: doit_prologue patch failed — falling back to JVMTI GC events");
         return false;
     }
-    g_orig_prologue = (prologue_fn_t)g_patch_prologue.orig_fn;
+    g_orig_prologue = g_patch_prologue.orig;
 
-    if (!g_patch_epilogue.apply(hp::slots::VM_OPERATION_DOIT_EPILOGUE,
-                                (void*)replacement_epilogue)) {
+    if (!g_patch_epilogue._init(VMOP_DOIT_EPILOGUE.lib,
+                                VMOP_DOIT_EPILOGUE.vtable_sym,
+                                VMOP_DOIT_EPILOGUE.method_sym,
+                                replacement_epilogue)) {
         HP_ERR("safepoint-logger: doit_epilogue patch failed — falling back to JVMTI GC events");
         g_patch_prologue.revert();
         g_orig_prologue = nullptr;
         return false;
     }
-    g_orig_epilogue = (epilogue_fn_t)g_patch_epilogue.orig_fn;
+    g_orig_epilogue = g_patch_epilogue.orig;
 
     g_patched.store(true, std::memory_order_release);
     HP_INFO("safepoint-logger: patched VM_Operation::doit_prologue + doit_epilogue");

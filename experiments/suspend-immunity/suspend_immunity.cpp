@@ -22,8 +22,8 @@
 
 #include <jvmti.h>
 #include <jni.h>
-#define HP_ALLOW_RAW_SLOT
 #include "hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 #include <atomic>
 #include <string.h>
@@ -31,8 +31,8 @@
 struct Thread;
 using do_thread_fn_t = void (*)(void* self, Thread* thread);
 
-static hp::AgentContext        g_ctx;
-static hp::VtablePatch         g_patch;
+static jvmtiEnv*               g_jvmti  = nullptr;
+static hp::VtablePatch<do_thread_fn_t> g_patch;
 static do_thread_fn_t          g_orig   = nullptr;
 
 // JavaThread* (eetop value) of the thread that is immune to suspension.
@@ -71,11 +71,11 @@ static void JNICALL n_clear_immunity(JNIEnv* /*env*/, jclass /*cls*/) {
 }
 
 static jint JNICALL n_suspend(JNIEnv* /*env*/, jclass /*cls*/, jthread t) {
-    return (jint)g_ctx.jvmti()->SuspendThread(t);
+    return (jint)g_jvmti->SuspendThread(t);
 }
 
 static jint JNICALL n_resume(JNIEnv* /*env*/, jclass /*cls*/, jthread t) {
-    return (jint)g_ctx.jvmti()->ResumeThread(t);
+    return (jint)g_jvmti->ResumeThread(t);
 }
 
 static const JNINativeMethod kNatives[] = {
@@ -85,62 +85,101 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("resumeOther"),   const_cast<char*>("(Ljava/lang/Thread;)I"), (void*)n_resume         },
 };
 
+static hp::NativeRegistrar g_natives("LDemo;", kNatives,
+                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+
+static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
+    g_natives.on_class_prepare(jvmti, jni, klass);
+}
+
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_immune.store(0, std::memory_order_release);
+    g_patch.revert();
+    HP_INFO("suspend-immunity: patch reverted on VMDeath (%lu blocked, %lu forwarded)",
+            (unsigned long)g_blocked.load(), (unsigned long)g_forwarded.load());
+}
+
+// Try to patch slot 0 of a vtable blindly (method symbol may be inlined away).
+// Used as last-resort fallback on JDK >= 28.
+static bool patch_slot0_blind(const char* lib, const char* vtable_sym) {
+    void* vtable = hp::find_symbol(lib, vtable_sym);
+    if (!vtable) return false;
+    void** base = (void**)vtable + 2;
+    if (!hp::make_writable(base, sizeof(void*))) return false;
+    g_patch.orig            = (do_thread_fn_t)*base;
+    g_patch.slot_ptr        = base;
+    g_patch.slot_ptr_saved_ = base;
+    g_patch.repl_           = replacement_do_thread;
+    hp::detail::atomic_store_ptr(base, (void*)replacement_do_thread);
+#ifdef __APPLE__
+    hp::restore_protection(base, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+#else
+    hp::restore_protection(base, sizeof(void*), PROT_READ | PROT_EXEC);
+#endif
+    HP_INFO("suspend-immunity: patched slot 0 of %s blindly", vtable_sym);
+    return true;
+}
+
 // ── agent ────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
-    g_ctx.init(vm, options, "suspend-immunity");
+    hp::g_log_level = hp::parse_log_level(options);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
+        return JNI_ERR;
 
     jvmtiCapabilities caps{};
     caps.can_suspend = 1;   // required for SuspendThread/ResumeThread
-    if (g_ctx.jvmti()->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
+    if (g_jvmti->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
         HP_ERR("suspend-immunity: can_suspend capability refused");
         return JNI_ERR;
     }
 
-    jint rc = g_ctx
-        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
-        .on_death([] {
-            g_immune.store(0, std::memory_order_release);
-            g_patch.revert();
-            HP_INFO("suspend-immunity: patch reverted on VMDeath (%lu blocked, %lu forwarded)",
-                    (unsigned long)g_blocked.load(), (unsigned long)g_forwarded.load());
-        })
-        .commit();
-    if (rc != JNI_OK) return rc;
+    bool patched = g_patch._init(
+        SUSPENDTHREAD_DO_THREAD.lib,
+        SUSPENDTHREAD_DO_THREAD.vtable_sym,
+        SUSPENDTHREAD_DO_THREAD.method_sym,
+        replacement_do_thread);
 
-    if (!g_patch.apply(hp::slots::SUSPENDTHREAD_DO_THREAD, (void*)replacement_do_thread)) {
-        // JDK >= 26 renamed the class (see PORT NOTE in hotpatch/slot_descriptors.h).
-        // Defined locally — not in ALL_SLOTS — because it only resolves on JDK >= 26
-        // and would break hotpatch's SapMachine-25 verification pass.
+    if (!patched) {
+        // JDK >= 26 renamed the class.
         static const hp::VtableSlot SUSPENDTHREAD_CLOSURE_DO_THREAD = {
             "libjvm",
             "__ZTV29SuspendThreadHandshakeClosure",
-            0,
             "__ZN29SuspendThreadHandshakeClosure9do_threadEP6Thread",
             "SuspendThreadHandshakeClosure::do_thread(Thread*)"
         };
         HP_INFO("suspend-immunity: SuspendThreadHandshake symbol missing — "
                 "trying JDK>=26 SuspendThreadHandshakeClosure");
-        if (!g_patch.apply(SUSPENDTHREAD_CLOSURE_DO_THREAD, (void*)replacement_do_thread)) {
-            // JDK 28 defines do_thread inline in the class body, so the method
-            // symbol itself may not be emitted even though the vtable exists.
-            // Last resort: patch expected slot 0 of the >=26 vtable without a
-            // method-symbol cross-check.  Slot 0 is do_thread() by definition of
-            // the HandshakeClosure layout and matches SapMachine 21/24/25.
+        patched = g_patch._init(
+            SUSPENDTHREAD_CLOSURE_DO_THREAD.lib,
+            SUSPENDTHREAD_CLOSURE_DO_THREAD.vtable_sym,
+            SUSPENDTHREAD_CLOSURE_DO_THREAD.method_sym,
+            replacement_do_thread);
+
+        if (!patched) {
+            // JDK 28 defines do_thread inline; method symbol may be absent.
+            // Last resort: patch slot 0 of the >=26 vtable blindly.
             if (hp::find_symbol("libjvm", "__ZTV29SuspendThreadHandshakeClosure")) {
                 HP_INFO("suspend-immunity: >=26 vtable found but method symbol inlined away — "
                         "patching slot 0 blindly");
-                if (g_patch.apply("libjvm", "__ZTV29SuspendThreadHandshakeClosure",
-                                  0, (void*)replacement_do_thread))
-                    goto patched;
+                patched = patch_slot0_blind("libjvm", "__ZTV29SuspendThreadHandshakeClosure");
             }
-            HP_ERR("suspend-immunity: vtable patch failed (both <=25 and >=26 symbols)");
-            return JNI_ERR;
         }
     }
-patched:
-    g_orig = (do_thread_fn_t)g_patch.orig_fn;
+
+    if (!patched) {
+        HP_ERR("suspend-immunity: vtable patch failed (both <=25 and >=26 symbols)");
+        return JNI_ERR;
+    }
+    g_orig = g_patch.orig;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    cbs.ClassPrepare = cb_class_prepare;
+    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+
     HP_INFO("suspend-immunity: SuspendThreadHandshake::do_thread patched — selective immunity active");
     return JNI_OK;
 }
-
