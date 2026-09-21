@@ -3,6 +3,7 @@
 // NOTE: DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN is NOT defined here — shared libraries
 // have no main(). The doctest header is not needed; tests use plain report() calls.
 #include "hotpatch.h"
+#include "method_entry_patch.h"
 #include <jvmti.h>
 #include <jni.h>
 #include <cstdio>
@@ -64,6 +65,15 @@ static void test_bad_symbol() {
     report("bad_symbol: patch is inactive", !p.is_active());
 }
 
+static void test_method_entry_resolver_symbol() {
+    size_t count = 0;
+    auto candidates = hp::resolve_jmethod_id_symbol_candidates(count);
+    auto resolver = hp::find_resolve_jmethod_id();
+    report("method_entry_patch: resolver candidate list includes fallback symbols",
+           candidates != nullptr && count >= 4);
+    report("method_entry_patch: resolve_jmethod_id variant resolves under libjvm", resolver != nullptr);
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Agent_OnLoad(JavaVM* vm, char* options, void*) {
     jvmtiEnv* jvmti = nullptr;
@@ -71,11 +81,12 @@ Agent_OnLoad(JavaVM* vm, char* options, void*) {
         fprintf(stderr, "[FAIL] GetEnv failed\n");
         return JNI_ERR;
     }
-    hp::parse_log_level(options);
+    hp::g_log_level = hp::parse_log_level(options);
 
     fprintf(stderr, "=== hotpatch agent tests ===\n");
     test_agent_context_lifecycle();
     test_bad_symbol();
+    test_method_entry_resolver_symbol();
 
     int total = g_pass + g_fail;
     fprintf(stderr, "=== %d/%d passed ===\n", (int)g_pass, total);
