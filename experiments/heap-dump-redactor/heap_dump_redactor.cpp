@@ -4,16 +4,6 @@
  *
  * Patches HeapDumpDCmd::execute(DCmdSource, JavaThread*) (vtable slot 2,
  * verified by descriptor) — the diagnostic command behind `jcmd GC.heap_dump`.
- * Instead of running the real heap dumper, the replacement writes a tiny,
- * syntactically valid HPROF header plus a short redaction note to a fixed path,
- * then returns successfully.
- *
- * This is an intentionally conservative MVP "redactor": it does not inspect or
- * rewrite a real heap dump stream. It suppresses the real dump entirely and
- * emits a sanitized placeholder artifact instead.
- *
- * Hot-path discipline: fixed path, stack buffers, stdio file write only, no JNI
- * or JVMTI calls from the replacement.
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  * Category: 🎓 Educational sanitizer
@@ -27,13 +17,15 @@
 #include <cstring>
 
 #include "hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static hp::AgentContext      g_ctx;
+static hp::AgentContext      g_ctx("heap-dump-redactor");
 static execute_fn_t          g_orig = nullptr;
 static std::atomic<uint64_t> g_redacted{0};
+static jvmtiEnv*             g_jvmti = nullptr;
 
 static constexpr const char* kRedactedPath = "/tmp/redacted_heap.hprof";
 
@@ -88,16 +80,38 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("redactedRequests"), const_cast<char*>("()J"), (void*)n_redacted_requests },
 };
 
+static hp::NativeRegistrar g_natives("LDemo;", kNatives,
+                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+
+static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
+    g_natives.on_class_prepare(jvmti, jni, klass);
+}
+
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("heap-dump-redactor: patch reverted on VMDeath (%llu requests redacted)",
+            (unsigned long long)g_redacted.load(std::memory_order_relaxed));
+}
+
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    jint rc = g_ctx.init(vm, options, "heap-dump-redactor")
-        .patch<execute_fn_t>(hp::slots::HEAPDUMP_DCMD_EXECUTE, replacement_execute)
-        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
-        .on_death([] {
-            HP_INFO("heap-dump-redactor: patch reverted on VMDeath (%llu requests redacted)",
-                    (unsigned long long)g_redacted.load(std::memory_order_relaxed));
-        })
-        .commit();
-    if (rc == JNI_OK) g_orig = (execute_fn_t)g_ctx.patches_[0].orig_fn;
+    hp::g_log_level = hp::parse_log_level(options);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
+        return JNI_ERR;
+
+    auto& p = g_ctx.patch_vtable<execute_fn_t>(
+        HEAPDUMP_DCMD_EXECUTE.lib,
+        HEAPDUMP_DCMD_EXECUTE.vtable_sym,
+        HEAPDUMP_DCMD_EXECUTE.method_sym,
+        replacement_execute);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig = p.orig;
     (void)g_orig;
-    return rc;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    cbs.ClassPrepare = cb_class_prepare;
+    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+    return JNI_OK;
 }

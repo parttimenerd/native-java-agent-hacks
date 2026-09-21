@@ -5,20 +5,6 @@
  * method the JFR adaptive sampler calls at each window boundary to decide
  * how many events to allow in the next sampling window.
  *
- * The JFR event throttler is a feedback-control loop: it tracks the
- * observed event population per window and adjusts the sampling rate to
- * hit a user-configured target events/second.  Every JFR throttled event
- * (SocketRead, ObjectAllocation, etc.) goes through this one slot.
- *
- * Our replacement pins every window to 1 000 000 sample_points with a
- * 1 ms window — effectively disabling throttling and letting every event
- * through.  We also log the expired window's measured population so you
- * can see the live event rate the JVM was observing before we overrode it.
- *
- * Run with `-XX:StartFlightRecording=...` and a throttled event to see the
- * override take effect.  With real sampling enabled you can watch the
- * counters explode vs. the default throttled rate.
- *
  * Category: 🎓 Educational
  */
 
@@ -58,7 +44,7 @@ using next_window_params_fn_t =
 
 // ── globals ───────────────────────────────────────────────────────────────────
 
-static hp::VtablePatch             g_patch;
+static hp::AgentContext            g_ctx("jfr-throttle-override");
 static next_window_params_fn_t     g_orig = nullptr;
 static std::atomic<uint64_t>       g_calls{0};
 
@@ -88,23 +74,38 @@ static const JfrSamplerParams& replacement_next_window_params(
 
 // ── agent ─────────────────────────────────────────────────────────────────────
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("jfr-throttle-override: %lu window boundaries intercepted; patch reverted",
+            (unsigned long)g_calls.load());
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply(hp::slots::JFR_EVENT_THROTTLER_NEXT_WINDOW,
-                       (void*)replacement_next_window_params)) {
-        HP_ERR("jfr-throttle-override: vtable patch failed");
-        return 1;
+    jvmtiEnv* jvmti = nullptr;
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        HP_ERR("jfr-throttle-override: GetEnv failed");
+        return JNI_ERR;
     }
-    g_orig = (next_window_params_fn_t)g_patch.orig_fn;
+
+    auto& p = g_ctx.patch_vtable<next_window_params_fn_t>(
+        JFR_EVENT_THROTTLER_NEXT_WINDOW.lib,
+        JFR_EVENT_THROTTLER_NEXT_WINDOW.vtable_sym,
+        JFR_EVENT_THROTTLER_NEXT_WINDOW.method_sym,
+        replacement_next_window_params);
+    if (!g_ctx.ok()) {
+        HP_ERR("jfr-throttle-override: vtable patch failed");
+        return JNI_ERR;
+    }
+    g_orig = p.orig;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("jfr-throttle-override: JfrEventThrottler::next_window_params "
             "patched at slot 3 — all JFR throttling overridden to max rate");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    g_patch.revert();
-    HP_INFO("jfr-throttle-override: %lu window boundaries intercepted; patch reverted",
-            (unsigned long)g_calls.load());
+    return JNI_OK;
 }

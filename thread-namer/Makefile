@@ -4,7 +4,7 @@ TARGET = libthread_namer.dylib
 
 all: $(TARGET) ThreadNamer.class
 
-$(TARGET): thread_namer.cpp ../hotpatch/hotpatch.h ../hotpatch/slot_descriptors.h
+$(TARGET): thread_namer.cpp ../hotpatch/hotpatch.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

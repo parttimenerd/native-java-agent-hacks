@@ -4,17 +4,6 @@
  * Patches G1EdenPool::get_memory_usage() (slot 4) — the method JMX calls to
  * report Eden space utilisation via MemoryMXBean and GarbageCollectorMXBean.
  *
- * Every call to ManagementFactory.getMemoryPoolMXBeans() and anything that
- * reads "G1 Eden Space" memory usage goes through this vtable slot.  Our
- * replacement divides the real used/committed figures by 100, making the
- * JVM's Eden pool look nearly empty to any JMX-based monitoring tool,
- * Grafana agent, or APM.  It logs the real numbers to stderr so you can
- * see exactly what was suppressed.
- *
- * ARM64 ABI: MemoryUsage is 32 bytes (4 × size_t), so it's returned via a
- * hidden pointer in x8.  We declare the replacement as returning MemoryUsage
- * by value so clang emits the correct x8 sret convention automatically.
- *
  * Category: 🎉 Fun
  */
 
@@ -40,7 +29,7 @@ using get_memory_usage_fn_t = MemoryUsage (*)(void* self);
 
 // ── globals ───────────────────────────────────────────────────────────────────
 
-static hp::VtablePatch          g_patch;
+static hp::AgentContext         g_ctx("memory-pool-faker");
 static get_memory_usage_fn_t    g_orig = nullptr;
 static std::atomic<uint64_t>    g_calls{0};
 
@@ -65,23 +54,38 @@ static MemoryUsage replacement_get_memory_usage(void* self) {
 
 // ── agent ─────────────────────────────────────────────────────────────────────
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("memory-pool-faker: %lu get_memory_usage calls intercepted; patch reverted",
+            (unsigned long)g_calls.load());
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply(hp::slots::G1EDEN_POOL_GET_MEMORY_USAGE,
-                       (void*)replacement_get_memory_usage)) {
-        HP_ERR("memory-pool-faker: vtable patch failed");
-        return 1;
+    jvmtiEnv* jvmti = nullptr;
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        HP_ERR("memory-pool-faker: GetEnv failed");
+        return JNI_ERR;
     }
-    g_orig = (get_memory_usage_fn_t)g_patch.orig_fn;
+
+    auto& p = g_ctx.patch_vtable<get_memory_usage_fn_t>(
+        G1EDEN_POOL_GET_MEMORY_USAGE.lib,
+        G1EDEN_POOL_GET_MEMORY_USAGE.vtable_sym,
+        G1EDEN_POOL_GET_MEMORY_USAGE.method_sym,
+        replacement_get_memory_usage);
+    if (!g_ctx.ok()) {
+        HP_ERR("memory-pool-faker: vtable patch failed");
+        return JNI_ERR;
+    }
+    g_orig = p.orig;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("memory-pool-faker: G1EdenPool::get_memory_usage patched at slot 4");
     HP_INFO("memory-pool-faker: Eden memory stats will be deflated by 100x");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    g_patch.revert();
-    HP_INFO("memory-pool-faker: %lu get_memory_usage calls intercepted; patch reverted",
-            (unsigned long)g_calls.load());
+    return JNI_OK;
 }

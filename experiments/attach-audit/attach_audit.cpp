@@ -24,6 +24,7 @@
 #include <jni.h>
 
 #include "hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 #include <atomic>
@@ -44,7 +45,8 @@ enum CommandIndex {
     CMD_COUNT
 };
 
-static hp::AgentContext g_ctx;
+static hp::AgentContext g_ctx("attach-audit");
+static jvmtiEnv* g_jvmti = nullptr;
 
 static execute_fn_t g_orig_gc_run = nullptr;
 static execute_fn_t g_orig_gc_heap_dump = nullptr;
@@ -155,35 +157,66 @@ static const JNINativeMethod kNatives[] = {
     { const_cast<char*>("auditSummary"), const_cast<char*>("()Ljava/lang/String;"), (void*)n_audit_summary },
 };
 
+static hp::NativeRegistrar g_natives("LDemo;", kNatives,
+                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+
+static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
+    g_natives.on_class_prepare(jvmti, jni, klass);
+}
+
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("attach-audit: reverted all patches on VMDeath (total=%llu)",
+            (unsigned long long)g_total.load(std::memory_order_relaxed));
+}
+
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     for (int i = 0; i < CMD_COUNT; i++) g_by_command[i].store(0, std::memory_order_relaxed);
     for (int i = 0; i < 3; i++) g_by_source[i].store(0, std::memory_order_relaxed);
 
-    jint rc = g_ctx.init(vm, options, "attach-audit")
-        .patch<execute_fn_t>(hp::slots::SYSTEMGC_DCMD_EXECUTE,         (execute_fn_t)replacement_gc_run)
-        .patch<execute_fn_t>(hp::slots::HEAPDUMP_DCMD_EXECUTE,          (execute_fn_t)replacement_gc_heap_dump)
-        .patch<execute_fn_t>(hp::slots::THREADDUMP_DCMD_EXECUTE,        (execute_fn_t)replacement_thread_print)
-        .patch<execute_fn_t>(hp::slots::THREADDUMP_TO_FILE_DCMD_EXECUTE,(execute_fn_t)replacement_thread_dump_to_file)
-        .patch<execute_fn_t>(hp::slots::JFR_START_DCMD_EXECUTE,         (execute_fn_t)replacement_jfr_start)
-        .patch<execute_fn_t>(hp::slots::JFR_CONFIGURE_DCMD_EXECUTE,     (execute_fn_t)replacement_jfr_configure)
-        .patch<execute_fn_t>(hp::slots::JFR_DUMP_DCMD_EXECUTE,          (execute_fn_t)replacement_jfr_dump)
-        .patch<execute_fn_t>(hp::slots::JFR_STOP_DCMD_EXECUTE,          (execute_fn_t)replacement_jfr_stop)
-        .natives("LDemo;", kNatives, (int)(sizeof(kNatives)/sizeof(kNatives[0])))
-        .on_death([] {
-            HP_INFO("attach-audit: reverted all patches on VMDeath (total=%llu)",
-                    (unsigned long long)g_total.load(std::memory_order_relaxed));
-        })
-        .commit();
-    if (rc == JNI_OK) {
-        g_orig_gc_run              = (execute_fn_t)g_ctx.patches_[0].orig_fn;
-        g_orig_gc_heap_dump        = (execute_fn_t)g_ctx.patches_[1].orig_fn;
-        g_orig_thread_print        = (execute_fn_t)g_ctx.patches_[2].orig_fn;
-        g_orig_thread_dump_to_file = (execute_fn_t)g_ctx.patches_[3].orig_fn;
-        g_orig_jfr_start           = (execute_fn_t)g_ctx.patches_[4].orig_fn;
-        g_orig_jfr_configure       = (execute_fn_t)g_ctx.patches_[5].orig_fn;
-        g_orig_jfr_dump            = (execute_fn_t)g_ctx.patches_[6].orig_fn;
-        g_orig_jfr_stop            = (execute_fn_t)g_ctx.patches_[7].orig_fn;
-        HP_INFO("attach-audit: patched selected DCmd execute() entry points for attach/jcmd auditing");
-    }
-    return rc;
+    hp::g_log_level = hp::parse_log_level(options);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
+        return JNI_ERR;
+
+    auto& p0 = g_ctx.patch_vtable<execute_fn_t>(SYSTEMGC_DCMD_EXECUTE.lib,          SYSTEMGC_DCMD_EXECUTE.vtable_sym,          SYSTEMGC_DCMD_EXECUTE.method_sym,          replacement_gc_run);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_gc_run = p0.orig;
+
+    auto& p1 = g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE.lib,           HEAPDUMP_DCMD_EXECUTE.vtable_sym,           HEAPDUMP_DCMD_EXECUTE.method_sym,           replacement_gc_heap_dump);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_gc_heap_dump = p1.orig;
+
+    auto& p2 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_DCMD_EXECUTE.lib,         THREADDUMP_DCMD_EXECUTE.vtable_sym,         THREADDUMP_DCMD_EXECUTE.method_sym,         replacement_thread_print);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_thread_print = p2.orig;
+
+    auto& p3 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_TO_FILE_DCMD_EXECUTE.lib, THREADDUMP_TO_FILE_DCMD_EXECUTE.vtable_sym, THREADDUMP_TO_FILE_DCMD_EXECUTE.method_sym, replacement_thread_dump_to_file);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_thread_dump_to_file = p3.orig;
+
+    auto& p4 = g_ctx.patch_vtable<execute_fn_t>(JFR_START_DCMD_EXECUTE.lib,          JFR_START_DCMD_EXECUTE.vtable_sym,          JFR_START_DCMD_EXECUTE.method_sym,          replacement_jfr_start);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_jfr_start = p4.orig;
+
+    auto& p5 = g_ctx.patch_vtable<execute_fn_t>(JFR_CONFIGURE_DCMD_EXECUTE.lib,      JFR_CONFIGURE_DCMD_EXECUTE.vtable_sym,      JFR_CONFIGURE_DCMD_EXECUTE.method_sym,      replacement_jfr_configure);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_jfr_configure = p5.orig;
+
+    auto& p6 = g_ctx.patch_vtable<execute_fn_t>(JFR_DUMP_DCMD_EXECUTE.lib,           JFR_DUMP_DCMD_EXECUTE.vtable_sym,           JFR_DUMP_DCMD_EXECUTE.method_sym,           replacement_jfr_dump);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_jfr_dump = p6.orig;
+
+    auto& p7 = g_ctx.patch_vtable<execute_fn_t>(JFR_STOP_DCMD_EXECUTE.lib,           JFR_STOP_DCMD_EXECUTE.vtable_sym,           JFR_STOP_DCMD_EXECUTE.method_sym,           replacement_jfr_stop);
+    if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_jfr_stop = p7.orig;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    cbs.ClassPrepare = cb_class_prepare;
+    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+
+    HP_INFO("attach-audit: patched selected DCmd execute() entry points for attach/jcmd auditing");
+    return JNI_OK;
 }

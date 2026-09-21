@@ -24,7 +24,6 @@
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -57,6 +56,13 @@
 static int   g_port    = 7655;
 static char  g_logdir[1024] = ".";
 static bool  g_quiet   = false;
+
+static const hp::VtableSlot DEFAULT_STREAM_WRITE = {
+    "libjvm",
+    "__ZTV13defaultStream",
+    "__ZN13defaultStream5writeEPKcm",
+    "defaultStream::write(const char*, size_t)"
+};
 
 typedef void (*write_fn_t)(void*, const char*, size_t);
 static write_fn_t              g_orig_write = nullptr;
@@ -519,17 +525,21 @@ static bool install() {
     if (!stream)  { HP_ERR("_tty is null"); return false; }
 
     void** orig_vptr = *(void***)stream;
+    int write_slot = hp::find_vtable_slot(DEFAULT_STREAM_WRITE);
+    if (write_slot < 0) {
+        HP_ERR("tty-hijack-ws: could not find defaultStream::write slot");
+        return false;
+    }
     HP_DBG("stream=%p  vptr=%p  slot[%d]=%p",
-           stream, orig_vptr, hp::slots::DEFAULT_STREAM_WRITE.expected_slot,
-           orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot]);
+           stream, orig_vptr, write_slot, orig_vptr[write_slot]);
 
     if (!g_patch.prepare(stream, 32)) return false;
-    g_orig_write = (write_fn_t)orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot];
-    g_patch.patch_slot(hp::slots::DEFAULT_STREAM_WRITE, (void*)hooked_write);
+    g_orig_write = (write_fn_t)orig_vptr[write_slot];
+    g_patch.patch_slot(write_slot, (void*)hooked_write);
     g_patch.commit(stream);
 
     HP_INFO("installed (slot %d → hooked_write)",
-            hp::slots::DEFAULT_STREAM_WRITE.expected_slot);
+            write_slot);
     return true;
 }
 

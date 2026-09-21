@@ -28,7 +28,7 @@
 struct Thread;
 using do_thread_fn_t = void(*)(void* self, Thread* thread);
 
-static hp::VtablePatch  g_patch;
+static hp::AgentContext g_ctx("exception-suppressor");
 static do_thread_fn_t   g_orig = nullptr;
 static std::atomic<int> g_suppressed{0};
 
@@ -41,23 +41,38 @@ static void replacement_do_thread(void* self, Thread* thread) {
     // NOT calling g_orig — exception is silently dropped
 }
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("exception-suppressor: %d exception(s) suppressed; patch reverted",
+            g_suppressed.load());
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply(hp::slots::ASYNC_EXCEPTION_DO_THREAD,
-                       (void*)replacement_do_thread)) {
-        HP_ERR("exception-suppressor: vtable patch failed");
-        return 1;
+    jvmtiEnv* jvmti = nullptr;
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        HP_ERR("exception-suppressor: GetEnv failed");
+        return JNI_ERR;
     }
-    g_orig = (do_thread_fn_t)g_patch.orig_fn;
+
+    auto& p = g_ctx.patch_vtable<do_thread_fn_t>(
+        ASYNC_EXCEPTION_DO_THREAD.lib,
+        ASYNC_EXCEPTION_DO_THREAD.vtable_sym,
+        ASYNC_EXCEPTION_DO_THREAD.method_sym,
+        replacement_do_thread);
+    if (!g_ctx.ok()) {
+        HP_ERR("exception-suppressor: vtable patch failed");
+        return JNI_ERR;
+    }
+    g_orig = p.orig;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("exception-suppressor: AsyncExceptionHandshake::do_thread patched at slot 0");
     HP_INFO("exception-suppressor: all async exceptions (ThreadDeath, OOM, JVMTI inject) will be suppressed");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    g_patch.revert();
-    HP_INFO("exception-suppressor: %d exception(s) suppressed; patch reverted",
-            g_suppressed.load());
+    return JNI_OK;
 }

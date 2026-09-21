@@ -35,9 +35,7 @@
 
 #include <jvmti.h>
 #include <jni.h>
-#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slots/misc.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #include <cstdio>
@@ -48,6 +46,27 @@
 #include <atomic>
 
 static constexpr int VTABLE_SLOTS = 32;
+
+static const hp::VtableSlot DEFAULT_STREAM_WRITE = {
+    "libjvm",
+    "__ZTV13defaultStream",
+    "__ZN13defaultStream5writeEPKcm",
+    "defaultStream::write(const char*, size_t)"
+};
+
+static const hp::VtableSlot LOG_STDOUT_WRITE = {
+    "libjvm",
+    "__ZTV15LogStdoutOutput",
+    "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
+    "LogStdoutOutput::write(LogDecorations const&, char const*)"
+};
+
+static const hp::VtableSlot LOG_STDERR_WRITE = {
+    "libjvm",
+    "__ZTV15LogStderrOutput",
+    "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
+    "LogStderrOutput::write(LogDecorations const&, char const*)"
+};
 
 // ── write ring buffer ─────────────────────────────────────────────────────────
 // Written by hooks (any thread, no JNI allowed).
@@ -188,16 +207,12 @@ static std::string level_name(int level) {
 }
 
 // ── Xlog hook state ───────────────────────────────────────────────────────────
-// Slot 7 in LogStdoutOutput / LogStderrOutput vtables.
-
-static constexpr int XLOG_WRITE_SLOT = 7;
-
 typedef void (*xlog_write_fn_t)(void* self, const void* decorations, const char* msg);
 
 static xlog_write_fn_t g_orig_xlog_stdout = nullptr;
 static xlog_write_fn_t g_orig_xlog_stderr = nullptr;
-static hp::VtablePatch g_patch_stdout;
-static hp::VtablePatch g_patch_stderr;
+static hp::VtablePatch<xlog_write_fn_t> g_patch_stdout;
+static hp::VtablePatch<xlog_write_fn_t> g_patch_stderr;
 
 static void hooked_xlog_write(void* self, const void* decorations, const char* msg,
                                xlog_write_fn_t orig) {
@@ -380,30 +395,33 @@ static bool install() {
         void* stream = *(void**)tty_sym;
         if (stream) {
             void** orig_vptr = *(void***)stream;
-            if (g_tty_patch.prepare(stream, VTABLE_SLOTS)) {
-                g_orig_tty_write = (tty_write_fn_t)
-                    orig_vptr[hp::slots::DEFAULT_STREAM_WRITE.expected_slot];
-                g_tty_patch.patch_slot(hp::slots::DEFAULT_STREAM_WRITE, (void*)hooked_tty_write);
+            int write_slot = hp::find_vtable_slot(DEFAULT_STREAM_WRITE);
+            if (write_slot >= 0 && g_tty_patch.prepare(stream, VTABLE_SLOTS)) {
+                g_orig_tty_write = (tty_write_fn_t)orig_vptr[write_slot];
+                g_tty_patch.patch_slot(write_slot, (void*)hooked_tty_write);
                 g_tty_patch.commit(stream);
-                HP_INFO("tty-hijack-jfr: _tty hooked (slot %d)",
-                        hp::slots::DEFAULT_STREAM_WRITE.expected_slot);
+                HP_INFO("tty-hijack-jfr: _tty hooked (slot %d)", write_slot);
                 ok = true;
             }
         }
     }
 
-    // Hook LogStdoutOutput::write (slot 7) — captures -Xlog:...:stdout output
-    if (g_patch_stdout.apply("libjvm", "__ZTV15LogStdoutOutput", XLOG_WRITE_SLOT,
-                             (void*)hooked_xlog_stdout)) {
-        g_orig_xlog_stdout = (xlog_write_fn_t)g_patch_stdout.orig_fn;
+    // Hook LogStdoutOutput::write — captures -Xlog:...:stdout output
+    if (g_patch_stdout._init(LOG_STDOUT_WRITE.lib,
+                              LOG_STDOUT_WRITE.vtable_sym,
+                              LOG_STDOUT_WRITE.method_sym,
+                              hooked_xlog_stdout)) {
+        g_orig_xlog_stdout = g_patch_stdout.orig;
         HP_INFO("tty-hijack-jfr: LogStdoutOutput::write hooked");
         ok = true;
     }
 
-    // Hook LogStderrOutput::write (slot 7) — captures -Xlog:...:stderr output
-    if (g_patch_stderr.apply("libjvm", "__ZTV15LogStderrOutput", XLOG_WRITE_SLOT,
-                             (void*)hooked_xlog_stderr)) {
-        g_orig_xlog_stderr = (xlog_write_fn_t)g_patch_stderr.orig_fn;
+    // Hook LogStderrOutput::write — captures -Xlog:...:stderr output
+    if (g_patch_stderr._init(LOG_STDERR_WRITE.lib,
+                              LOG_STDERR_WRITE.vtable_sym,
+                              LOG_STDERR_WRITE.method_sym,
+                              hooked_xlog_stderr)) {
+        g_orig_xlog_stderr = g_patch_stderr.orig;
         HP_INFO("tty-hijack-jfr: LogStderrOutput::write hooked");
         ok = true;
     }

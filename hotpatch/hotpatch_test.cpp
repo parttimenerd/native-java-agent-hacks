@@ -143,9 +143,9 @@ static bool test_find_vtable_slot_correct() {
     if (!_libjvm_loaded()) { fprintf(stdout, "  (skipped — libjvm not loaded)\n"); return true; }
     hp::VtableSlot s = {
         "libjvm",
-        "__ZTV13SystemGCDCmd",
-        "__ZN13SystemGCDCmd7executeEP11outputStream",
-        "SystemGCDCmd::execute(outputStream*)"
+        "__ZTV12SystemGCDCmd",
+        "__ZN12SystemGCDCmd7executeE10DCmdSourceP10JavaThread",
+        "SystemGCDCmd::execute(DCmdSource, JavaThread*)"
     };
     int actual = hp::find_vtable_slot(s);
     return actual >= 0;
@@ -157,7 +157,7 @@ static bool test_find_vtable_slot_bad_symbol() {
     if (!_libjvm_loaded()) { fprintf(stdout, "  (skipped — libjvm not loaded)\n"); return true; }
     hp::VtableSlot s = {
         "libjvm",
-        "__ZTV13SystemGCDCmd",
+        "__ZTV12SystemGCDCmd",
         "__ZN_nonexistent_method_XXXX",
         "bad symbol test"
     };
@@ -176,15 +176,57 @@ static bool test_all_slot_descriptors() {
     }
     // Use a small inline array of well-known slots for basic verification.
     static const hp::VtableSlot CHECK_SLOTS[] = {
-        { "libjvm", "__ZTV13SystemGCDCmd",
-          "__ZN13SystemGCDCmd7executeEP11outputStream",
-          "SystemGCDCmd::execute(outputStream*)" },
+        { "libjvm", "__ZTV12SystemGCDCmd",
+          "__ZN12SystemGCDCmd7executeE10DCmdSourceP10JavaThread",
+          "SystemGCDCmd::execute(DCmdSource, JavaThread*)" },
         { "libjvm", "__ZTV25VM_G1CollectForAllocation",
           "__ZN25VM_G1CollectForAllocation4doitEv",
           "VM_G1CollectForAllocation::doit()" },
         { "libjvm", "__ZTV16VM_G1CollectFull",
           "__ZN16VM_G1CollectFull4doitEv",
           "VM_G1CollectFull::doit()" },
+        { "libjvm", "__ZTV10JavaThread",
+          "__ZNK6Thread28is_hidden_from_external_viewEv",
+          "JavaThread::is_hidden_from_external_view()" },
+        { "libjvm", "__ZTV10JavaThread",
+          "__ZNK10JavaThread4nameEv",
+          "JavaThread::name()" },
+        { "libjvm", "__ZTV14ThreadDumpDCmd",
+          "__ZN14ThreadDumpDCmd7executeE10DCmdSourceP10JavaThread",
+          "ThreadDumpDCmd::execute(DCmdSource, JavaThread*)" },
+        { "libjvm", "__ZTV20ThreadDumpToFileDCmd",
+          "__ZN20ThreadDumpToFileDCmd7executeE10DCmdSourceP10JavaThread",
+          "ThreadDumpToFileDCmd::execute(DCmdSource, JavaThread*)" },
+        { "libjvm", "__ZTV15G1CollectedHeap",
+          "__ZN15G1CollectedHeap18do_full_collectionEb",
+          "G1CollectedHeap::do_full_collection(bool)" },
+        { "libjvm", "__ZTV13defaultStream",
+          "__ZN13defaultStream5writeEPKcm",
+          "defaultStream::write(const char*, size_t)" },
+        { "libjvm", "__ZTV12VM_Operation",
+          "__ZN12VM_Operation13doit_prologueEv",
+          "VM_Operation::doit_prologue()" },
+        { "libjvm", "__ZTV12VM_Operation",
+          "__ZN12VM_Operation13doit_epilogueEv",
+          "VM_Operation::doit_epilogue()" },
+        { "libjvm", "__ZTV22SuspendThreadHandshake",
+          "__ZN22SuspendThreadHandshake9do_threadEP6Thread",
+          "SuspendThreadHandshake::do_thread(Thread*)" },
+        { "libjvm", "__ZTV12HeapDumpDCmd",
+          "__ZN12HeapDumpDCmd7executeE10DCmdSourceP10JavaThread",
+          "HeapDumpDCmd::execute(DCmdSource, JavaThread*)" },
+        { "libjvm", "__ZTV27JfrStartFlightRecordingDCmd",
+          "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+          "JfrStartFlightRecordingDCmd::execute(DCmdSource, JavaThread*)" },
+        { "libjvm", "__ZTV30JfrConfigureFlightRecorderDCmd",
+          "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+          "JfrConfigureFlightRecorderDCmd::execute(DCmdSource, JavaThread*)" },
+        { "libjvm", "__ZTV26JfrDumpFlightRecordingDCmd",
+          "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+          "JfrDumpFlightRecordingDCmd::execute(DCmdSource, JavaThread*)" },
+        { "libjvm", "__ZTV26JfrStopFlightRecordingDCmd",
+          "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
+          "JfrStopFlightRecordingDCmd::execute(DCmdSource, JavaThread*)" },
     };
     static constexpr int N = (int)(sizeof(CHECK_SLOTS) / sizeof(CHECK_SLOTS[0]));
     int failures = 0;

@@ -5,13 +5,6 @@
  * class::method name, entry BCI, and whether code is being installed.
  * Calls through to the original — compilation proceeds normally.
  *
- * This is educational: it exposes the single vtable dispatch point through
- * which ALL C2 tier-4 compilation decisions flow.  Every method the JVM
- * decides to JIT-compile passes through this one slot.
- *
- * We use ciMethod::print_short_name(outputStream*) with a stack-allocated
- * stringStream to capture the name without heap allocation.
- *
  * Category: 🎓 Educational
  */
 
@@ -27,18 +20,13 @@ struct ciEnv;
 struct ciMethod;
 struct DirectiveSet;
 
-// stringStream with fixed buffer: stringStream(char* buf, size_t len)
-// We use this to capture print_short_name output without heap alloc.
-// The object layout has a vtable pointer we can't set from outside libjvm,
-// so we call print_short_name via a function pointer resolved at load time.
-
 using compile_method_fn_t    = void(*)(void*, ciEnv*, ciMethod*, int, bool, DirectiveSet*);
 // print_short_name(outputStream*) — we pass tty (global outputStream*)
 using print_short_name_fn_t  = void(*)(ciMethod*, void* stream);
 using get_tty_fn_t           = void**();  // tty is a global: outputStream* tty
 
 // ── globals ───────────────────────────────────────────────────────────────
-static hp::VtablePatch          g_patch;
+static hp::AgentContext         g_ctx("jit-logger");
 static compile_method_fn_t      g_orig             = nullptr;
 static print_short_name_fn_t    g_print_short_name = nullptr;
 static void*                    g_tty              = nullptr;
@@ -67,8 +55,21 @@ static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target,
 }
 
 // ── agent ─────────────────────────────────────────────────────────────────
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
+
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("jit-logger: %lu compilations observed; patch reverted",
+            (unsigned long)g_count.load());
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
+
+    jvmtiEnv* jvmti = nullptr;
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        HP_ERR("jit-logger: GetEnv failed");
+        return JNI_ERR;
+    }
 
     // Resolve ciMethod::print_short_name(outputStream*)
     g_print_short_name = (print_short_name_fn_t)
@@ -84,19 +85,22 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
         g_print_short_name = nullptr;
     }
 
-    if (!g_patch.apply(hp::slots::C2COMPILER_COMPILE_METHOD,
-                       (void*)replacement_compile_method)) {
+    auto& p = g_ctx.patch_vtable<compile_method_fn_t>(
+        C2COMPILER_COMPILE_METHOD.lib,
+        C2COMPILER_COMPILE_METHOD.vtable_sym,
+        C2COMPILER_COMPILE_METHOD.method_sym,
+        replacement_compile_method);
+    if (!g_ctx.ok()) {
         HP_ERR("jit-logger: vtable patch failed");
-        return 1;
+        return JNI_ERR;
     }
-    g_orig = (compile_method_fn_t)g_patch.orig_fn;
+    g_orig = p.orig;
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("jit-logger: C2Compiler::compile_method patched at slot 4");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    g_patch.revert();
-    HP_INFO("jit-logger: %lu compilations observed; patch reverted",
-            (unsigned long)g_count.load());
+    return JNI_OK;
 }

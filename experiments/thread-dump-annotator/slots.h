@@ -1,3 +1,10 @@
-// Vtable slots used by thread-dump-annotator. Sub-headers live in hotpatch/slots/.
+// Vtable slots used by thread-dump-annotator.
 #pragma once
-#include "hotpatch/slots/thread_dump.h"
+#include "../../hotpatch/hotpatch.h"
+
+static const hp::VtableSlot THREADDUMP_DCMD_EXECUTE = {
+    "libjvm",
+    "__ZTV14ThreadDumpDCmd",
+    "__ZN14ThreadDumpDCmd7executeE10DCmdSourceP10JavaThread",
+    "ThreadDumpDCmd::execute(DCmdSource, JavaThread*)"
+};

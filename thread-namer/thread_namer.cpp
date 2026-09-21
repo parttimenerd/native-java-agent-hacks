@@ -26,7 +26,6 @@
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -79,6 +78,13 @@ static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_patched;
 
 static constexpr int JAVATHREAD_VTABLE_SLOTS = 35;
 
+static const hp::VtableSlot JAVATHREAD_NAME = {
+    "libjvm",
+    "__ZTV10JavaThread",
+    "__ZNK10JavaThread4nameEv",
+    "JavaThread::name()"
+};
+
 static const char* replacement_name(void* /*self*/) {
     return random_name();
 }
@@ -113,7 +119,7 @@ static void patch_thread(JNIEnv* jni, jthread thread,
     if (g_patched.count(key)) return;
 
     auto* p = new hp::InstanceVtablePatch();
-    if (!p->apply(native, hp::slots::JAVATHREAD_NAME, (void*)replacement_name,
+    if (!p->apply(native, JAVATHREAD_NAME, (void*)replacement_name,
                   JAVATHREAD_VTABLE_SLOTS)) {
         delete p;
         HP_ERR("failed to patch thread '%s'", java_name);

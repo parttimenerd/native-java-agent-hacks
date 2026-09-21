@@ -97,13 +97,12 @@ def test_slot_descriptors_verified():
     for desc in ["JavaThread::is_hidden", "JavaThread::name",
                  "ThreadDumpDCmd::execute",
                  "ThreadDumpToFileDCmd::execute",
-                 "G1CollectedHeap::collect", "G1CollectedHeap::do_full",
+                 "G1CollectedHeap::do_full",
                  "VM_G1CollectForAllocation::doit", "VM_G1CollectFull::doit",
                  "defaultStream::write",
                  "VM_Operation::doit_prologue", "VM_Operation::doit_epilogue",
-                 "C2Compiler::is_intrinsic_supported",
                  "SuspendThreadHandshake::do_thread",
-                 "SystemGCDCmd::execute",
+                 "SystemGCDCmd::execute(DCmdSource",
                  "HeapDumpDCmd::execute",
                  "JfrStartFlightRecordingDCmd::execute",
                  "JfrConfigureFlightRecorderDCmd::execute",
@@ -329,7 +328,7 @@ def test_jfr_start_policy_guard():
         f"Expected second JFR.start block audit line:\n{out}"
     assert "blockedFileExists=false" in out, \
         f"Expected no blocked JFR artifact to be created:\n{out}"
-    assert "initialized (1 patches" in out, \
+    assert "VtablePatch: applied" in out, \
         f"Expected explicit patch install evidence:\n{out}"
     assert "patch reverted on VMDeath (blocked starts=2)" in out, \
         f"Expected VMDeath cleanup evidence:\n{out}"

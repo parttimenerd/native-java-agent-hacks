@@ -28,7 +28,7 @@ struct JavaThread;
 using DCmdSource   = int;
 using execute_fn_t = void(*)(void* self, DCmdSource source, JavaThread* thread);
 
-static hp::VtablePatch  g_patch;
+static hp::AgentContext g_ctx("heap-dump-hijack");
 static std::atomic<int> g_count{0};
 
 static void replacement_execute(void* /*self*/, DCmdSource /*source*/, JavaThread* /*thread*/) {
@@ -56,21 +56,36 @@ static void replacement_execute(void* /*self*/, DCmdSource /*source*/, JavaThrea
     // g_orig NOT called — real dump is suppressed entirely
 }
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    g_ctx.revert_all();
+    HP_INFO("heap-dump-hijack: %d dump(s) intercepted; patch reverted", g_count.load());
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (!g_patch.apply(hp::slots::HEAPDUMP_DCMD_EXECUTE,
-                       (void*)replacement_execute)) {
-        HP_ERR("heap-dump-hijack: vtable patch failed");
-        return 1;
+    jvmtiEnv* jvmti = nullptr;
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        HP_ERR("heap-dump-hijack: GetEnv failed");
+        return JNI_ERR;
     }
+
+    g_ctx.patch_vtable<execute_fn_t>(
+        HEAPDUMP_DCMD_EXECUTE.lib,
+        HEAPDUMP_DCMD_EXECUTE.vtable_sym,
+        HEAPDUMP_DCMD_EXECUTE.method_sym,
+        replacement_execute);
+    if (!g_ctx.ok()) {
+        HP_ERR("heap-dump-hijack: vtable patch failed");
+        return JNI_ERR;
+    }
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = cb_vm_death;
+    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("heap-dump-hijack: HeapDumpDCmd::execute patched at slot 2");
     HP_INFO("heap-dump-hijack: all jcmd GC.heap_dump calls will produce fake output");
-    return 0;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    g_patch.revert();
-    HP_INFO("heap-dump-hijack: %d dump(s) intercepted; patch reverted", g_count.load());
+    return JNI_OK;
 }
