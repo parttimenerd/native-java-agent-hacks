@@ -61,7 +61,7 @@ set(HP_STANDALONE_SRCS
 add_executable(hotpatch_standalone_tests ${HP_STANDALONE_SRCS})
 target_compile_options(hotpatch_standalone_tests PRIVATE ${HP_COMMON_FLAGS} -O1)
 target_include_directories(hotpatch_standalone_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR} ${doctest_SOURCE_DIR}/doctest)
+    ${CMAKE_CURRENT_SOURCE_DIR} ${doctest_SOURCE_DIR})
 hp_target_jni(hotpatch_standalone_tests)
 target_link_libraries(hotpatch_standalone_tests PRIVATE spdlog::spdlog)
 add_test(NAME hotpatch_standalone COMMAND hotpatch_standalone_tests LABELS standalone)
@@ -81,7 +81,7 @@ if(NOT HP_SANITIZE)
             -fsanitize=address,undefined)
     endif()
     target_include_directories(hotpatch_standalone_tests_asan PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR} ${doctest_SOURCE_DIR}/doctest)
+        ${CMAKE_CURRENT_SOURCE_DIR} ${doctest_SOURCE_DIR})
     hp_target_jni(hotpatch_standalone_tests_asan)
     target_link_libraries(hotpatch_standalone_tests_asan PRIVATE spdlog::spdlog)
     add_test(NAME hotpatch_standalone_asan COMMAND hotpatch_standalone_tests_asan LABELS standalone)
@@ -101,7 +101,7 @@ if(JNI_FOUND)
     target_compile_options(hotpatch_agent_tests PRIVATE
         ${HP_COMMON_FLAGS} -O1 -DHOTPATCH_TEST_AGENT)
     target_include_directories(hotpatch_agent_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR} ${doctest_SOURCE_DIR}/doctest)
+        ${CMAKE_CURRENT_SOURCE_DIR} ${doctest_SOURCE_DIR})
     hp_target_jni(hotpatch_agent_tests)
     target_link_libraries(hotpatch_agent_tests PRIVATE spdlog::spdlog)
     if(APPLE)
