@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <stdint.h>
 #include <pthread.h>
+#include <mutex>
 #include <functional>
 #include <string_view>
 #include <type_traits>
@@ -111,7 +112,49 @@ inline int parse_log_level(const char* options) {
 #define HP_TRACE(fmt, ...) do { if (hp::g_log_level >= 3) \
     fprintf(stderr, "[hotpatch] TRACE " fmt "\n", ##__VA_ARGS__); } while(0)
 
+#ifdef HP_USE_SPDLOG
+// Override the fprintf macros with spdlog calls when HP_USE_SPDLOG is defined.
+// spdlog must be on the include path (provided by the CMake build).
+#  undef HP_ERR
+#  undef HP_INFO
+#  undef HP_DBG
+#  undef HP_TRACE
+#  include <spdlog/spdlog.h>
+#  define HP_ERR(fmt, ...)   do { auto _l = spdlog::get("hotpatch"); \
+     if (_l) _l->error(fmt, ##__VA_ARGS__); } while(0)
+#  define HP_INFO(fmt, ...)  do { auto _l = spdlog::get("hotpatch"); \
+     if (_l) _l->info(fmt, ##__VA_ARGS__); } while(0)
+#  define HP_DBG(fmt, ...)   do { auto _l = spdlog::get("hotpatch"); \
+     if (_l) _l->debug(fmt, ##__VA_ARGS__); } while(0)
+#  define HP_TRACE(fmt, ...) do { auto _l = spdlog::get("hotpatch"); \
+     if (_l) _l->trace(fmt, ##__VA_ARGS__); } while(0)
+#endif
+
 namespace hp {
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Logging initialisation
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Initialise the hotpatch logger. Called automatically by AgentContext.
+/// Safe to call multiple times — only initialises once (std::call_once).
+inline void init_logging() {
+#ifdef HP_USE_SPDLOG
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (!spdlog::get("hotpatch")) {
+            auto logger = spdlog::stderr_color_mt("hotpatch");
+            spdlog::level::level_enum lvl =
+                g_log_level == 0 ? spdlog::level::err  :
+                g_log_level == 1 ? spdlog::level::info :
+                g_log_level == 2 ? spdlog::level::debug :
+                                   spdlog::level::trace;
+            logger->set_level(lvl);
+            spdlog::set_default_logger(logger);
+        }
+    });
+#endif
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1.  Symbol scanning
@@ -575,6 +618,57 @@ struct PatchBase {
     virtual ~PatchBase() = default;
 };
 
+// ── Process-global patch registry ────────────────────────────────────────────
+
+enum class PatchType { Vtable, Inline, Instance };
+
+struct PatchRecord {
+    PatchType   type;
+    bool        active;
+    const char* sym;
+    void*       slot_ptr;   // key for deactivation (vtable: address of slot; others: fn address)
+    void*       orig_addr;
+    void*       repl_addr;
+};
+
+static constexpr int kMaxRegistry = 64;
+
+struct PatchRegistry {
+    PatchRecord        entries[kMaxRegistry] = {};
+    int                count = 0;
+    std::mutex         lock;
+    PatchRegistry() = default;
+    ~PatchRegistry() = default;
+};
+
+inline PatchRegistry& g_registry() {
+    static PatchRegistry r;
+    return r;
+}
+
+inline void registry_add(PatchType t, const char* sym, void* slot_ptr, void* orig, void* repl) {
+    PatchRegistry& r = g_registry();
+    std::lock_guard<std::mutex> guard(r.lock);
+    if (r.count < kMaxRegistry) {
+        r.entries[r.count++] = { t, true, sym, slot_ptr, orig, repl };
+    } else {
+        HP_ERR("patch registry full (max %d)", kMaxRegistry);
+    }
+}
+
+// Deactivate by slot_ptr key (used by VtablePatch::revert() where slot_ptr is unique per patch).
+// For InlinePatch and InstanceVtablePatch, use fn_saved_ / vptr_loc_saved_ as slot_ptr key.
+inline void registry_deactivate_by_slot(void* slot_ptr) {
+    PatchRegistry& r = g_registry();
+    std::lock_guard<std::mutex> guard(r.lock);
+    for (int i = 0; i < r.count; i++) {
+        if (r.entries[i].slot_ptr == slot_ptr) {
+            r.entries[i].active = false;
+            break;
+        }
+    }
+}
+
 } // namespace detail
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -704,6 +798,7 @@ struct VtablePatch : detail::PatchBase {
 
     void revert() {
         if (!slot_ptr || !orig) return;
+        void** sp = slot_ptr;   // save before clearing
         if (make_writable(slot_ptr, sizeof(void*))) {
             detail::atomic_store_ptr(slot_ptr, (void*)orig);
 #ifdef __APPLE__
@@ -713,6 +808,7 @@ struct VtablePatch : detail::PatchBase {
 #endif
         }
         slot_ptr = nullptr;
+        detail::registry_deactivate_by_slot(sp);
         HP_INFO("VtablePatch: reverted");
     }
 
@@ -752,6 +848,7 @@ struct VtablePatch : detail::PatchBase {
         restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
 #endif
         HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", vtable_sym, slot, (void*)replacement, (void*)orig);
+        detail::registry_add(detail::PatchType::Vtable, vtable_sym, slot_ptr, (void*)orig, (void*)replacement);
         return true;
     }
 };
@@ -824,6 +921,8 @@ struct InstanceVtablePatch : detail::PatchBase {
         if (!patch_slot(slot, replacement)) { free(fake_vtable); fake_vtable = nullptr; return false; }
         orig = orig_vtable ? orig_vtable[slot] : nullptr;
         commit(obj);
+        detail::registry_add(detail::PatchType::Instance, "InstanceVtablePatch",
+                             vptr_loc_saved_, orig, replacement);
         return true;
     }
 
@@ -883,6 +982,7 @@ struct InstanceVtablePatch : detail::PatchBase {
             detail::atomic_store_ptr(vptr_loc, orig_vtable);
             HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", orig_vtable);
         }
+        detail::registry_deactivate_by_slot(vptr_loc_saved_);
         orig_vtable = nullptr;
         vptr_loc    = nullptr;
         // vptr_loc_saved_ intentionally NOT cleared — needed for apply()
@@ -1035,6 +1135,7 @@ struct InlinePatch : detail::PatchBase {
 #endif
 
         HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, (void*)replacement);
+        detail::registry_add(detail::PatchType::Inline, sym, fn_saved_, fn_saved_, (void*)replacement);
 
         _write_bounce();
         orig = (Fn)bounce_;
@@ -1066,6 +1167,7 @@ struct InlinePatch : detail::PatchBase {
         }
         orig = nullptr;
         fn_  = nullptr;
+        detail::registry_deactivate_by_slot(fn_saved_);
         // fn_saved_ and repl_saved_ intentionally kept for re-apply
     }
 
@@ -1195,7 +1297,7 @@ private:
  *   }
  */
 struct AgentContext {
-    explicit AgentContext(const char* name) : name_(name) {}
+    explicit AgentContext(const char* name) : name_(name) { init_logging(); }
 
     ~AgentContext() {
         revert_all();
@@ -1270,5 +1372,46 @@ private:
         }
     }
 };
+
+} // namespace hp
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Patch inventory
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace hp {
+
+/// Dump a summary of all currently active patches to the log at info level.
+/// Call manually after AgentContext construction or from a diagnostic context.
+/// SAFE to call from any thread.
+inline void log_patch_inventory() {
+    detail::PatchRegistry& r = detail::g_registry();
+
+    // Copy records before logging — don't hold the lock during HP_INFO calls
+    // (spdlog may acquire a mutex; holding our own mutex during that is fine
+    // but taking a snapshot avoids holding it for the entire log loop).
+    detail::PatchRecord snapshot[detail::kMaxRegistry];
+    int snap_count = 0;
+    {
+        std::lock_guard<std::mutex> guard(r.lock);
+        snap_count = r.count;
+        for (int i = 0; i < snap_count; i++) snapshot[i] = r.entries[i];
+    }
+
+    HP_INFO("=== patch inventory ===");
+    int active = 0;
+    for (int i = 0; i < snap_count; i++) {
+        const auto& e = snapshot[i];
+        if (!e.active) continue;
+        active++;
+        const char* type_str =
+            e.type == detail::PatchType::Vtable   ? "VtablePatch  " :
+            e.type == detail::PatchType::Inline   ? "InlinePatch  " :
+                                                    "InstancePatch";
+        HP_INFO("  [%d] %s  %s  slot=%p orig=%p repl=%p",
+                i, type_str, e.sym ? e.sym : "?", e.slot_ptr, e.orig_addr, e.repl_addr);
+    }
+    HP_INFO("=== %d active patches ===", active);
+}
 
 } // namespace hp
