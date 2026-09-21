@@ -112,6 +112,11 @@ inline int parse_log_level(const char* options) {
 #define HP_TRACE(fmt, ...) do { if (hp::g_log_level >= 3) \
     fprintf(stderr, "[hotpatch] TRACE " fmt "\n", ##__VA_ARGS__); } while(0)
 
+// IMPORTANT: spdlog uses fmt-style format strings ({}), NOT printf-style (%s/%d/%p).
+// When HP_USE_SPDLOG is defined, all HP_* call sites must use fmt syntax.
+// The fprintf (default) backend uses printf-style — the two are incompatible.
+// Current call sites use printf-style and will NOT interpolate arguments under spdlog.
+// TODO: migrate call sites to fmt-style when HP_USE_SPDLOG becomes the primary build.
 #ifdef HP_USE_SPDLOG
 // Override the fprintf macros with spdlog calls when HP_USE_SPDLOG is defined.
 // spdlog must be on the include path (provided by the CMake build).
@@ -142,15 +147,19 @@ inline void init_logging() {
 #ifdef HP_USE_SPDLOG
     static std::once_flag once;
     std::call_once(once, []() {
-        if (!spdlog::get("hotpatch")) {
-            auto logger = spdlog::stderr_color_mt("hotpatch");
-            spdlog::level::level_enum lvl =
-                g_log_level == 0 ? spdlog::level::err  :
-                g_log_level == 1 ? spdlog::level::info :
-                g_log_level == 2 ? spdlog::level::debug :
-                                   spdlog::level::trace;
-            logger->set_level(lvl);
-            spdlog::set_default_logger(logger);
+        try {
+            if (!spdlog::get("hotpatch")) {
+                auto logger = spdlog::stderr_color_mt("hotpatch");
+                spdlog::level::level_enum lvl =
+                    g_log_level == 0 ? spdlog::level::err  :
+                    g_log_level == 1 ? spdlog::level::info :
+                    g_log_level == 2 ? spdlog::level::debug :
+                                       spdlog::level::trace;
+                logger->set_level(lvl);
+                spdlog::set_default_logger(logger);
+            }
+        } catch (...) {
+            // Logger with this name already registered by another agent — tolerate.
         }
     });
 #endif
