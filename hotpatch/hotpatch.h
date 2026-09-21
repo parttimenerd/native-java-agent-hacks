@@ -683,11 +683,23 @@ inline PatchRegistry& g_registry() {
 inline void registry_add(PatchType t, const char* sym, void* slot_ptr, void* orig, void* repl) {
     PatchRegistry& r = g_registry();
     std::lock_guard<std::mutex> guard(r.lock);
+    for (int i = 0; i < r.count; i++) {
+        if (r.entries[i].slot_ptr == slot_ptr) {
+            r.entries[i] = { t, true, sym, slot_ptr, orig, repl };
+            return;
+        }
+    }
+    for (int i = 0; i < r.count; i++) {
+        if (!r.entries[i].active) {
+            r.entries[i] = { t, true, sym, slot_ptr, orig, repl };
+            return;
+        }
+    }
     if (r.count < kMaxRegistry) {
         r.entries[r.count++] = { t, true, sym, slot_ptr, orig, repl };
-    } else {
-        HP_ERR("patch registry full (max %d)", kMaxRegistry);
+        return;
     }
+    HP_ERR("patch registry full (max %d)", kMaxRegistry);
 }
 
 // Deactivate by slot_ptr key (used by VtablePatch::revert() where slot_ptr is unique per patch).
@@ -698,6 +710,17 @@ inline void registry_deactivate_by_slot(void* slot_ptr) {
     for (int i = 0; i < r.count; i++) {
         if (r.entries[i].slot_ptr == slot_ptr) {
             r.entries[i].active = false;
+            break;
+        }
+    }
+}
+
+inline void registry_reactivate_by_slot(void* slot_ptr) {
+    PatchRegistry& r = g_registry();
+    std::lock_guard<std::mutex> guard(r.lock);
+    for (int i = 0; i < r.count; i++) {
+        if (r.entries[i].slot_ptr == slot_ptr) {
+            r.entries[i].active = true;
             break;
         }
     }
@@ -857,6 +880,7 @@ struct VtablePatch : detail::PatchBase {
 #else
         restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
 #endif
+        detail::registry_reactivate_by_slot(slot_ptr);
         return true;
     }
 
@@ -932,6 +956,8 @@ struct InstanceVtablePatch : detail::PatchBase {
     void*** vptr_loc_saved_ = nullptr;  // never cleared — used by apply()
     int     nslots_       = 0;
     void*   orig          = nullptr;  // original fn at the patched slot (single-slot convenience)
+    bool    dirty_        = false;
+    bool    installed_    = false;
 
     ~InstanceVtablePatch() {
         free(fake_vtable);
@@ -943,9 +969,11 @@ struct InstanceVtablePatch : detail::PatchBase {
     // Re-apply after revert() — uses saved vptr_loc and existing fake_vtable
     bool apply() {
         if (is_active()) { HP_ERR("InstanceVtablePatch::apply: already active"); return false; }
-        if (!fake_vtable || !vptr_loc_saved_) return false;
+        if (!fake_vtable || !vptr_loc_saved_ || !dirty_) return false;
         vptr_loc = vptr_loc_saved_;
         detail::atomic_store_ptr((void***)vptr_loc, fake_vtable);
+        detail::registry_reactivate_by_slot(vptr_loc_saved_);
+        installed_ = true;
         return true;
     }
 
@@ -968,9 +996,15 @@ struct InstanceVtablePatch : detail::PatchBase {
     }
 
     bool prepare(void* obj, int nslots = 64) {
+        if (fake_vtable) {
+            HP_ERR("InstanceVtablePatch::prepare: patch already prepared");
+            return false;
+        }
         orig_vtable = *(void***)obj;
         vptr_loc    = (void***)obj;
         nslots_     = nslots;
+        dirty_      = false;
+        installed_  = false;
         fake_vtable = (void**)malloc((size_t)nslots * sizeof(void*));
         if (!fake_vtable) {
             HP_ERR("InstanceVtablePatch::prepare: malloc(%d slots) failed", nslots);
@@ -993,6 +1027,13 @@ struct InstanceVtablePatch : detail::PatchBase {
         }
         HP_DBG("InstanceVtablePatch::patch_slot: slot %d → %p (was %p)", slot, fn, fake_vtable[slot]);
         fake_vtable[slot] = fn;
+        dirty_ = false;
+        for (int i = 0; i < nslots_; ++i) {
+            if (fake_vtable[i] != orig_vtable[i]) {
+                dirty_ = true;
+                break;
+            }
+        }
         return true;
     }
 
@@ -1004,10 +1045,11 @@ struct InstanceVtablePatch : detail::PatchBase {
     }
 
     void commit(void* obj) {
-        if (!fake_vtable) return;
+        if (!fake_vtable || !dirty_) return;
         vptr_loc        = (void***)obj;
         vptr_loc_saved_ = vptr_loc;
         detail::atomic_store_ptr((void***)obj, fake_vtable);
+        installed_ = true;
         HP_DBG("InstanceVtablePatch::commit: obj=%p vptr → %p", obj, (void*)fake_vtable);
     }
 
@@ -1017,14 +1059,15 @@ struct InstanceVtablePatch : detail::PatchBase {
             HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", (void*)orig_vtable);
         }
         detail::registry_deactivate_by_slot(vptr_loc_saved_);
-        orig_vtable = nullptr;
         vptr_loc    = nullptr;
+        installed_  = false;
         // vptr_loc_saved_ intentionally NOT cleared — needed for apply()
+        // orig_vtable intentionally NOT cleared — needed for saved_slot() and re-apply metadata
         // fake_vtable intentionally NOT freed here — freed in destructor, needed for re-apply
-        nslots_     = 0;
+        // nslots_ intentionally NOT cleared — paired with preserved orig_vtable/fake_vtable state
     }
 
-    bool is_active() const { return vptr_loc != nullptr && fake_vtable != nullptr; }
+    bool is_active() const { return installed_; }
 
     // Returns the original function pointer at slot `s` from the saved vtable copy.
     // Only valid after prepare() has been called.

@@ -112,12 +112,102 @@ TEST_CASE("VtablePatch default-constructed: not active, no crash on revert/apply
     CHECK_FALSE(p.is_active());
 }
 
+TEST_CASE("VtablePatch apply after revert reactivates registry entry") {
+    void* mem = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(mem != MAP_FAILED);
+    void** slots = (void**)mem;
+    slots[0] = (void*)0x1111;
+    hp::VtablePatch<void(*)()> p;
+    p.orig = (void(*)())slots[0];
+    p.repl_ = (void(*)())0x2222;
+    p.slot_ptr = &slots[0];
+    p.slot_ptr_saved_ = &slots[0];
+
+    hp::detail::registry_add(hp::detail::PatchType::Vtable, "test-vtable", &slots[0], (void*)p.orig, (void*)p.repl_);
+    p.revert();
+
+    {
+        hp::detail::PatchRegistry& r = hp::detail::g_registry();
+        std::lock_guard<std::mutex> guard(r.lock);
+        bool found = false;
+        for (int i = 0; i < r.count; i++) {
+            if (r.entries[i].slot_ptr == &slots[0]) {
+                found = true;
+                CHECK_FALSE(r.entries[i].active);
+                break;
+            }
+        }
+        REQUIRE(found);
+    }
+
+    REQUIRE(p.apply());
+    CHECK(p.is_active());
+    CHECK(slots[0] == (void*)p.repl_);
+
+    hp::detail::PatchRegistry& r = hp::detail::g_registry();
+    std::lock_guard<std::mutex> guard(r.lock);
+    bool found = false;
+    for (int i = 0; i < r.count; i++) {
+        if (r.entries[i].slot_ptr == &slots[0]) {
+            found = true;
+            CHECK(r.entries[i].active);
+            break;
+        }
+    }
+    REQUIRE(found);
+
+    munmap(mem, 4096);
+}
+
 TEST_CASE("InstanceVtablePatch default-constructed: not active, no crash on revert/apply") {
     hp::InstanceVtablePatch p;
     CHECK_FALSE(p.is_active());
     p.revert();
     CHECK_FALSE(p.apply());  // no saved state → false
     CHECK_FALSE(p.is_active());
+}
+
+TEST_CASE("InstanceVtablePatch apply after revert reactivates registry entry") {
+    struct Tiny { virtual int v() { return 1; } virtual ~Tiny() {} };
+    Tiny obj;
+
+    hp::AgentContext ctx("test-instance-registry-reactivation");
+    auto& p = ctx.patch_instance_vtable(&obj, 0, (void*)rob_hook_42, 4);
+    REQUIRE(ctx.ok());
+
+    void*** slot_key = (void***)&obj;
+    p.revert();
+
+    {
+        hp::detail::PatchRegistry& r = hp::detail::g_registry();
+        std::lock_guard<std::mutex> guard(r.lock);
+        bool found = false;
+        for (int i = 0; i < r.count; i++) {
+            if (r.entries[i].slot_ptr == slot_key) {
+                found = true;
+                CHECK_FALSE(r.entries[i].active);
+                break;
+            }
+        }
+        REQUIRE(found);
+    }
+
+    REQUIRE(p.apply());
+    CHECK(p.is_active());
+
+    {
+        hp::detail::PatchRegistry& r = hp::detail::g_registry();
+        std::lock_guard<std::mutex> guard(r.lock);
+        bool found = false;
+        for (int i = 0; i < r.count; i++) {
+            if (r.entries[i].slot_ptr == slot_key) {
+                found = true;
+                CHECK(r.entries[i].active);
+                break;
+            }
+        }
+        REQUIRE(found);
+    }
 }
 
 #endif // !HOTPATCH_TEST_AGENT
