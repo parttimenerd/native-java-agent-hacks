@@ -18,7 +18,7 @@
 // ── tiny test runner ──────────────────────────────────────────────────────────
 
 struct TestResult { const char* name; bool passed; };
-static TestResult g_results[64];
+static TestResult g_results[128];
 static int g_nresults = 0;
 
 #define RUN_TEST(fn) do { \
@@ -196,13 +196,173 @@ static bool test_all_slot_descriptors() {
     return failures == 0;
 }
 
+// ── tests: scan_vtable_base — JVM-independent, synthetic arrays ───────────────
+//
+// These tests exercise scan_vtable_base() without any JVM loaded.  A 500-entry
+// array of void* values is used as the synthetic "vtable base".  Sentinel
+// pointers are cast from small integers so they are unique and never null.
+//
+// Naming: _svb_ = scan_vtable_base
+
+// Stable sentinel addresses: unique non-null pointers not at address 0 or 1.
+static void* const SVB_A = (void*)0x1001;  // the "target" method
+static void* const SVB_B = (void*)0x1002;  // some other function
+
+static constexpr int SVB_N = 500;  // exercise the full 500-slot range
+
+static void svb_fill(void** arr, int n, void* filler) {
+    for (int i = 0; i < n; i++) arr[i] = filler;
+}
+
+// Place method at slot 0, expected_slot=0 (fast path).
+static bool test_svb_first_slot_fast_path() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[0] = SVB_A;
+    return hp::scan_vtable_base(arr, SVB_A, 0, SVB_N, "test") == 0;
+}
+
+// Place method at slot 499 (last), expected_slot=499 (fast path).
+static bool test_svb_last_slot_fast_path() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[499] = SVB_A;
+    return hp::scan_vtable_base(arr, SVB_A, 499, SVB_N, "test") == 499;
+}
+
+// Place method at slot 250 (mid), expected_slot=250 (fast path).
+static bool test_svb_mid_slot_fast_path() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[250] = SVB_A;
+    return hp::scan_vtable_base(arr, SVB_A, 250, SVB_N, "test") == 250;
+}
+
+// expected_slot is wrong (says 0 but method is at 300) — must scan and find it.
+static bool test_svb_wrong_expected_falls_back_to_scan() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[300] = SVB_A;
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, 0, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == 300;
+}
+
+// expected_slot = -1 (no hint) — pure scan; method at slot 150.
+static bool test_svb_no_hint_scans() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[150] = SVB_A;
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == 150;
+}
+
+// Method not present anywhere — must return -1.
+static bool test_svb_not_found_returns_minus1() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == -1;
+}
+
+// max_scan=0 — nothing to scan, always -1.
+static bool test_svb_max_scan_zero() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_A);  // every slot is the target
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, -1, 0, "test");
+    hp::g_log_level = saved;
+    return r == -1;
+}
+
+// max_scan=1 — only slot 0 checked; method at slot 1 is invisible.
+static bool test_svb_max_scan_one() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[0] = SVB_A;
+    arr[1] = SVB_A;
+    // Should find slot 0 (within max_scan).
+    if (hp::scan_vtable_base(arr, SVB_A, -1, 1, "test") != 0) return false;
+    // With method only at slot 1, max_scan=1 must miss it.
+    arr[0] = SVB_B;
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, -1, 1, "test");
+    hp::g_log_level = saved;
+    return r == -1;
+}
+
+// Null entries interspersed — nulls must be skipped, real slot still found.
+static bool test_svb_null_slots_skipped() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, nullptr);
+    arr[200] = SVB_B;   // some other non-null entry
+    arr[400] = SVB_A;   // target after a long run of nulls
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == 400;
+}
+
+// null base pointer — must return -1 without crashing.
+static bool test_svb_null_base() {
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(nullptr, SVB_A, -1, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == -1;
+}
+
+// null method_addr — must return -1 without crashing.
+static bool test_svb_null_method() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, nullptr, -1, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == -1;
+}
+
+// expected_slot exactly at max_scan boundary — out of range, scan used instead.
+static bool test_svb_expected_slot_at_boundary() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[SVB_N - 1] = SVB_A;
+    // expected_slot = SVB_N is out-of-bounds for max_scan=SVB_N, so scan kicks in.
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, SVB_N, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == SVB_N - 1;
+}
+
+// Multiple copies of target address — must return the lowest-indexed slot.
+static bool test_svb_returns_first_occurrence() {
+    void* arr[SVB_N]; svb_fill(arr, SVB_N, SVB_B);
+    arr[100] = SVB_A;
+    arr[200] = SVB_A;
+    arr[300] = SVB_A;
+    int saved = hp::g_log_level; hp::g_log_level = 0;
+    int r = hp::scan_vtable_base(arr, SVB_A, -1, SVB_N, "test");
+    hp::g_log_level = saved;
+    return r == 100;
+}
+
 // ── runner ────────────────────────────────────────────────────────────────────
 
 static int run_all_tests() {
+    // scan_vtable_base — JVM-independent
+    RUN_TEST(test_svb_first_slot_fast_path);
+    RUN_TEST(test_svb_last_slot_fast_path);
+    RUN_TEST(test_svb_mid_slot_fast_path);
+    RUN_TEST(test_svb_wrong_expected_falls_back_to_scan);
+    RUN_TEST(test_svb_no_hint_scans);
+    RUN_TEST(test_svb_not_found_returns_minus1);
+    RUN_TEST(test_svb_max_scan_zero);
+    RUN_TEST(test_svb_max_scan_one);
+    RUN_TEST(test_svb_null_slots_skipped);
+    RUN_TEST(test_svb_null_base);
+    RUN_TEST(test_svb_null_method);
+    RUN_TEST(test_svb_expected_slot_at_boundary);
+    RUN_TEST(test_svb_returns_first_occurrence);
+    // find_symbol
     RUN_TEST(test_find_symbol_exists);
     RUN_TEST(test_find_symbol_missing);
+    // InstanceVtablePatch
     RUN_TEST(test_instance_patch_single);
     RUN_TEST(test_instance_patch_multi);
+    // find_vtable_slot (require libjvm)
     RUN_TEST(test_find_vtable_slot_correct);
     RUN_TEST(test_find_vtable_slot_wrong_expected);
     RUN_TEST(test_find_vtable_slot_bad_symbol);

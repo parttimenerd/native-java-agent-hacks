@@ -479,14 +479,68 @@ struct VtableSlot {
 };
 
 /*
+ * scan_vtable_base(base, method_addr, expected_slot, max_scan, description)
+ *
+ * Core vtable scan logic, exposed for testing without a JVM.
+ *
+ * `base`          — pointer to vfunc[0] (result of vptr_base_of, or a synthetic array)
+ * `method_addr`   — function pointer to search for
+ * `expected_slot` — hint (≥0) or -1 to always scan
+ * `max_scan`      — scan slots [0, max_scan)  — i.e. max_scan is exclusive
+ * `description`   — human-readable name for log messages
+ *
+ * Returns the slot index (≥0) or -1 if not found.
+ */
+inline int scan_vtable_base(void** base, void* method_addr,
+                            int expected_slot, int max_scan,
+                            const char* description) {
+    if (!base || !method_addr || max_scan <= 0) return -1;
+
+    // Fast path: expected_slot >= 0 and it holds the method.
+    if (expected_slot >= 0 && expected_slot < max_scan) {
+        if (base[expected_slot] == method_addr) {
+            HP_DBG("find_vtable_slot: %s confirmed at slot %d", description, expected_slot);
+            return expected_slot;
+        }
+    }
+
+    // Scan [0, max_scan).
+    if (expected_slot >= 0)
+        HP_DBG("find_vtable_slot: %s not at expected slot %d (got %p, want %p) — scanning...",
+               description, expected_slot,
+               expected_slot < max_scan ? base[expected_slot] : nullptr, method_addr);
+    else
+        HP_DBG("find_vtable_slot: %s expected_slot=-1, scanning 0..%d", description, max_scan - 1);
+
+    for (int i = 0; i < max_scan; i++) {
+        if (!base[i]) continue;  // null slot — vtable padding or unresolved thunk
+        if (base[i] == method_addr) {
+            if (expected_slot < 0)
+                HP_INFO("find_vtable_slot: %s discovered at slot %d (no hint provided)",
+                        description, i);
+            else if (i != expected_slot)
+                HP_INFO("find_vtable_slot: %s moved from slot %d to %d in this JVM build — auto-recovering",
+                        description, expected_slot, i);
+            return i;
+        }
+    }
+    HP_ERR("find_vtable_slot: %s not found in vtable slots 0..%d — JVM version incompatible?",
+           description, max_scan - 1);
+    return -1;
+}
+
+/*
  * find_vtable_slot(slot_desc, max_scan)
  *
  * If expected_slot >= 0: check that vtable[expected_slot] == method_sym (fast
- * path, one comparison).  If not, scan slots 0..max_scan for method_sym.
+ * path, one comparison).  If not, scan slots [0, max_scan) for method_sym.
  * If expected_slot == -1: skip the fast path and scan immediately.
  *   - Found at expected slot: return it immediately.
  *   - Found at different slot N: log a warning, return N (auto-recover).
  *   - Not found anywhere: log an error, return -1.
+ *
+ * max_scan is exclusive: slots [0, max_scan) are checked.
+ * Default covers vtables up to 512 entries (largest in libjvm is ~172 slots).
  *
  * Returns the actual slot index (≥ 0) or -1 on complete failure.
  *
@@ -505,35 +559,7 @@ inline int find_vtable_slot(const VtableSlot& s, int max_scan = 512) {
     }
 
     void** base = detail::vptr_base_of(vtable_sym);
-
-    // Fast path: expected_slot >= 0 and it holds the method
-    if (s.expected_slot >= 0 && base[s.expected_slot] == method_addr) {
-        HP_DBG("find_vtable_slot: %s confirmed at slot %d", s.description, s.expected_slot);
-        return s.expected_slot;
-    }
-
-    // Scan: either expected_slot == -1 (unknown) or it moved
-    if (s.expected_slot >= 0)
-        HP_DBG("find_vtable_slot: %s not at expected slot %d (got %p, want %p) — scanning...",
-               s.description, s.expected_slot, base[s.expected_slot], method_addr);
-    else
-        HP_DBG("find_vtable_slot: %s expected_slot=-1, scanning 0..%d", s.description, max_scan);
-
-    for (int i = 0; i <= max_scan; i++) {
-        if (!base[i]) continue;  // null slot — skip (vtable padding or not yet resolved)
-        if (base[i] == method_addr) {
-            if (s.expected_slot < 0)
-                HP_INFO("find_vtable_slot: %s discovered at slot %d (no hint provided)",
-                        s.description, i);
-            else
-                HP_INFO("find_vtable_slot: %s moved from slot %d to %d in this JVM build — auto-recovering",
-                        s.description, s.expected_slot, i);
-            return i;
-        }
-    }
-    HP_ERR("find_vtable_slot: %s not found in vtable slots 0..%d — JVM version incompatible?",
-           s.description, max_scan);
-    return -1;
+    return scan_vtable_base(base, method_addr, s.expected_slot, max_scan, s.description);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
