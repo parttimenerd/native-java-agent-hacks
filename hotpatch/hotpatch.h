@@ -399,7 +399,7 @@ struct NativeEntry {
 struct VtableSlot {
     const char* lib;            // library containing the vtable, e.g. "libjvm"
     const char* vtable_sym;     // mangled vtable symbol, e.g. "__ZTV10JavaThread"
-    int         expected_slot;  // expected slot index (0-based, relative to vptr base)
+    int         expected_slot;  // expected slot index (0-based); -1 = unknown, always scan
     const char* method_sym;     // mangled method symbol used to locate the slot
     const char* description;    // human-readable, e.g. "JavaThread::name()"
 };
@@ -407,9 +407,11 @@ struct VtableSlot {
 /*
  * find_vtable_slot(slot_desc, max_scan)
  *
- * Verify that vtable[expected_slot] == method_sym.  If so, return expected_slot
- * immediately (fast path).  If not, scan slots 0..max_scan for method_sym:
- *   - Found at slot N ≠ expected: log a warning, return N (auto-recover).
+ * If expected_slot >= 0: check that vtable[expected_slot] == method_sym (fast
+ * path, one comparison).  If not, scan slots 0..max_scan for method_sym.
+ * If expected_slot == -1: skip the fast path and scan immediately.
+ *   - Found at expected slot: return it immediately.
+ *   - Found at different slot N: log a warning, return N (auto-recover).
  *   - Not found anywhere: log an error, return -1.
  *
  * Returns the actual slot index (≥ 0) or -1 on complete failure.
@@ -430,19 +432,27 @@ inline int find_vtable_slot(const VtableSlot& s, int max_scan = 128) {
 
     void** base = detail::vptr_base_of(vtable_sym);
 
-    // Fast path: expected slot holds the method
-    if (base[s.expected_slot] == method_addr) {
+    // Fast path: expected_slot >= 0 and it holds the method
+    if (s.expected_slot >= 0 && base[s.expected_slot] == method_addr) {
         HP_DBG("find_vtable_slot: %s confirmed at slot %d", s.description, s.expected_slot);
         return s.expected_slot;
     }
 
-    // Slow path: scan for method_addr
-    HP_DBG("find_vtable_slot: %s not at expected slot %d (got %p, want %p) — scanning...",
-           s.description, s.expected_slot, base[s.expected_slot], method_addr);
+    // Scan: either expected_slot == -1 (unknown) or it moved
+    if (s.expected_slot >= 0)
+        HP_DBG("find_vtable_slot: %s not at expected slot %d (got %p, want %p) — scanning...",
+               s.description, s.expected_slot, base[s.expected_slot], method_addr);
+    else
+        HP_DBG("find_vtable_slot: %s expected_slot=-1, scanning 0..%d", s.description, max_scan);
+
     for (int i = 0; i <= max_scan; i++) {
         if (base[i] == method_addr) {
-            HP_INFO("find_vtable_slot: %s moved from slot %d to %d in this JVM build — auto-recovering",
-                    s.description, s.expected_slot, i);
+            if (s.expected_slot < 0)
+                HP_INFO("find_vtable_slot: %s discovered at slot %d (no hint provided)",
+                        s.description, i);
+            else
+                HP_INFO("find_vtable_slot: %s moved from slot %d to %d in this JVM build — auto-recovering",
+                        s.description, s.expected_slot, i);
             return i;
         }
     }
