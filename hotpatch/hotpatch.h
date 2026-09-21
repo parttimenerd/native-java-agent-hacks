@@ -1287,6 +1287,7 @@ struct InlinePatch : detail::PatchBase {
 #endif
         _write_bounce();
         orig = (Fn)bounce_;
+        detail::registry_reactivate_by_slot(fn_saved_);
         return true;
     }
 
