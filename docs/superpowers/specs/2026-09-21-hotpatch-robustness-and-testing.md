@@ -23,7 +23,7 @@ Make `hotpatch.h` robust, well-tested, and seamlessly portable across macOS/aarc
 - Each logical section is clearly delimited with a comment banner and a section number.
 - All platform branches (`#ifdef __APPLE__` / `#ifdef __aarch64__` / etc.) are confined to named `inline` helpers, never scattered inside higher-level logic. E.g. `detail::platform_make_writable()`, `detail::platform_icache_flush()`, `detail::platform_alloc_exec_page()`, `detail::platform_free_exec_page()`.
 - `find_symbol` macOS and ELF branches remain in the same file but are cleanly separated by a single `#ifdef __APPLE__` block with no nested platform ifdefs inside each branch.
-- The public API is redesigned for simplicity (see §3): `find_symbol`, `make_writable`, `VtableSlot`, `scan_vtable_base`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch`, `InlinePatch`, `InstanceVtablePatch`, `AgentContext`, `clear_symbol_cache`.
+- The public API is redesigned for simplicity (see §3): `find_symbol`, `make_writable`, `VtableSlot`, `scan_vtable_base`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch`, `InlinePatch`, `InstanceVtablePatch`, `AgentContext`, `clear_symbol_cache`. JNI native registration is in `hotpatch_jni.h`.
 
 ---
 
@@ -110,64 +110,29 @@ To support this, `hotpatch.h` maintains a process-global patch registry (`detail
 
 ## 3. API redesign + robustness improvements
 
-### 3a. Simplified patch API
+### 3a. Patch API — `AgentContext`-only, aligned across all three types
 
-Two forms exist: **free functions** for standalone/transient patches (agent manages lifetime), and **`AgentContext` members** for tracked patches (context owns and reverts on destruction).
-
-**Free functions** — return patch by value, agent stores and manages it:
+All patches go through `AgentContext`. There are no free-function forms — the context is the only way to create patches, and it owns and reverts them all on destruction.
 
 ```cpp
-using DitFn = void(*)(void*);
+using DitFn  = void(*)(void*);
+using MillisFn = jlong(*)();
 
-// Transient vtable patch — apply/revert manually, agent owns the object
-hp::VtablePatch<DitFn> p = hp::patch_vtable<DitFn>(
-    "libjvm", "__ZTV25VM_G1CollectForAllocation",
-    "_ZN25VM_G1CollectForAllocation4doitEv", my_hook);
-p.orig(self);        // call original — no cast
-p.revert();          // restore
-p.apply();           // re-apply (transient patch pattern)
+hp::AgentContext ctx("my-agent");
 
-// Transient inline patch
-hp::InlinePatch<MillisFn> p2 = hp::patch_inline<MillisFn>(
-    "libjvm", "_ZN2os14javaTimeMillisEv", my_hook2);
-p2.orig();           // bounce stub — calls original
+// Vtable patch — scans for slot, applies immediately, p1.orig is typed DitFn
+auto& p1 = ctx.patch_vtable<DitFn>("libjvm",
+    "__ZTV25VM_G1CollectForAllocation",
+    "_ZN25VM_G1CollectForAllocation4doitEv",
+    my_hook);
 
-// Per-instance patch — no Fn template, orig is void* (caller casts)
-hp::InstanceVtablePatch p3 = hp::patch_instance_vtable(obj, slot, (void*)hook, n);
-```
+// Inline patch — p2.orig is the bounce stub, typed MillisFn
+auto& p2 = ctx.patch_inline<MillisFn>("libjvm",
+    "_ZN2os14javaTimeMillisEv",
+    my_hook2);
 
-**`AgentContext` members** — context owns patches, reverts all on destruction:
-
-```cpp
-hp::AgentContext ctx("my-agent", jvm);
-auto& p1 = ctx.patch_vtable<DitFn>("libjvm", "__ZTV...", "_ZN...", my_hook);
-auto& p2 = ctx.patch_inline<MillisFn>("libjvm", "_ZN2os...", my_hook2);
-// p1.orig / p2.orig typed, callable directly — no cast
-```
-
-`patch_vtable<Fn>` / `patch_inline<Fn>` `static_assert` that `Fn` is a function pointer type. The patch object has:
-- `orig` — typed `Fn` pointer to the original (vtable) or bounce stub (inline). Null if patch failed.
-- `is_active()` — true if currently applied.
-- `revert()` — idempotent, safe to call multiple times.
-- `apply()` — re-apply after revert; supports transient apply/revert cycles.
-
-`VtableSlot` becomes `{ lib, vtable_sym, method_sym, description }` — no `expected_slot`, always scans. `slot_descriptors.h` and `hotpatch/slots/` are deleted; each agent defines its slots inline. All existing experiments are updated.
-
-Failure is logged via `HP_ERR` at the point it occurs. `orig` is null on failure; `is_active()` is false.
-
-### 3b. `AgentContext` — apply-all, collect-all-errors, RAII revert
-
-```cpp
-hp::AgentContext ctx("my-agent", jvm);
-
-// patch_vtable<Fn> types orig, static_asserts Fn is a function pointer
-auto& p1 = ctx.patch_vtable<DitFn>("libjvm", "__ZTV...", "_ZN...doit...", my_hook);
-auto& p2 = ctx.patch_inline<MillisFn>("libjvm", "_ZN2os...", my_hook2);
-
-// p1.orig / p2.orig are typed and callable directly from hooks — no cast needed
-
-// Register JNI native methods (optional)
-ctx.natives("Lcom/example/Agent;", kNativeMethods, kNativeCount);
+// Instance vtable patch — p3.orig is void* (no bounce stub for instance patches)
+auto& p3 = ctx.patch_instance_vtable(obj, slot, (void*)my_hook3, n_slots);
 
 if (!ctx.ok()) {
     // ctx.error_message() → first failure reason as std::string_view
@@ -176,16 +141,29 @@ if (!ctx.ok()) {
 // VMDeath: call ctx.revert_all() from your JVMTI VMDeath callback
 ```
 
-`AgentContext` is safe to call `patch_vtable` / `patch_inline` / `patch_instance_vtable` from any thread or JVMTI callback (e.g. VMInit) after construction — not only from `Agent_OnLoad`. References returned by `ctx.patch_vtable<Fn>` are valid only for the lifetime of `ctx` — do not store them beyond `ctx`'s scope.
+All three `patch_*` methods return a reference to a patch owned by the context. References are valid only for the lifetime of `ctx`. `patch_vtable<Fn>` and `patch_inline<Fn>` `static_assert` that `Fn` is a function pointer type.
+
+The patch object interface is uniform across all three types:
+- `orig` — typed `Fn` for vtable/inline (null on failure); `void*` for instance patches (no bounce stub).
+- `is_active()` — true if currently applied.
+- `revert()` — idempotent, safe to call multiple times.
+- `apply()` — re-apply after revert; supports transient apply/revert cycles mid-execution.
+
+`VtableSlot` becomes `{ lib, vtable_sym, method_sym, description }` — no `expected_slot`, always scans. `slot_descriptors.h` and `hotpatch/slots/` are deleted; each agent defines its slots inline.
+
+Failure is logged via `HP_ERR` at the point it occurs. `orig` is null on failure; `is_active()` is false.
+
+JNI native method registration (`natives()`) is not part of `AgentContext` — it lives in a separate `hotpatch_jni.h` header for agents that need it.
+
+### 3b. `AgentContext` — apply-all, collect-all-errors, RAII revert
+
+`AgentContext` takes only a name string — no JVM argument. It is safe to call `patch_*` from any thread or JVMTI callback (e.g. VMInit) after construction.
 
 Rules:
-- **All patches are always attempted** — no short-circuit on failure. Each failure logs independently.
+- **All patches are always attempted** — no short-circuit on failure. Each failure logs independently via `HP_ERR`.
 - **`ok()` returns false if any patch failed.**
 - **`error_message()` returns the first failure reason** as `std::string_view` (empty if `ok()`).
-- **`~AgentContext` reverts all active patches** unconditionally.
-- No `on_death` callback — agents use JVMTI `VMDeath` directly for cleanup, which is the right place.
-
-`commit()` is removed — patches apply immediately when registered.
+- **`~AgentContext` reverts all active patches** unconditionally — whether `ok()` or not.
 
 ### 3c. Other robustness hardening
 
@@ -203,6 +181,7 @@ Rules:
 ```
 hotpatch/
   hotpatch.h               ← single header, redesigned API + robustness hardening
+  hotpatch_jni.h           ← NEW: JNI native method registration helper (separate header)
   CMakeLists.txt           ← NEW: builds tests + bench, FetchContent for spdlog + doctest
   hotpatch_bench.cpp       ← updated: local slot array, no slot_descriptors.h
   hotpatch_test.cpp        ← retired; deleted in same PR as new suite going green
@@ -293,6 +272,7 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - Fault injection: nullptr replacement → returns inactive patch, no crash.
 
 **test_agent_context.cpp** ← new file
+- `AgentContext` constructed with name only (no JVM arg): compiles and constructs without error.
 - `AgentContext` with all patches succeeding: `ok()` true, `error_message()` empty.
 - `AgentContext` with one failing patch: `ok()` false, `error_message()` non-empty, contains failure reason.
 - `AgentContext` with multiple failing patches: `ok()` false, all failures logged via `HP_ERR`, `error_message()` contains first failure.
@@ -360,7 +340,6 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 
 **test_agent.cpp (agent-mode only)**
 - Full lifecycle: construct `AgentContext`, register patches, check `ok()`, `revert_all()` called from JVMTI VMDeath: no errors.
-- `AgentContext::natives()` registers JNI methods: Java code can call the registered native after `ok()`.
 - Deferred patching from VMInit callback: `patch_vtable` called inside JVMTI VMInit fires correctly; `ok()` reflects result; VMDeath reverts cleanly.
 - `patch_vtable` `orig` called from within the hook on a live JVM: returns correct original result, no crash.
 
@@ -418,7 +397,7 @@ Experiments keep `common.mk`. Each experiment can optionally add a `CMakeLists.t
 
 ### 8a. In-header doc-comments (`hotpatch.h`)
 
-Every public function, struct, and macro gets a doc-comment block. Format: one-line summary, `@param`/`@return`/`@note`, `Platform:` note where behaviour differs, minimal self-contained example showing the happy path. Required for all of: `find_symbol`, `make_writable`, `restore_protection`, `VtableSlot` (each field), `scan_vtable_base`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch` (class + each member), `InlinePatch` (class + each member), `InstanceVtablePatch` (class + each member), `AgentContext` (class + each method), `clear_symbol_cache`, `init_logging`, `log_patch_inventory`.
+Every public function, struct, and macro gets a doc-comment block. Format: one-line summary, `@param`/`@return`/`@note`, `Platform:` note where behaviour differs, minimal self-contained example showing the happy path. Required for all of: `find_symbol`, `make_writable`, `restore_protection`, `VtableSlot` (each field), `scan_vtable_base`, `patch_vtable`, `patch_inline`, `patch_instance_vtable`, `VtablePatch` (class + each member), `InlinePatch` (class + each member), `InstanceVtablePatch` (class + each member), `AgentContext` (class + each method), `clear_symbol_cache`, `init_logging`, `log_patch_inventory`. `hotpatch_jni.h` gets its own doc-comments separately.
 
 Doc-comment quality requirements:
 - **One-line summary** is a complete sentence describing what the function does, not what it is called.
@@ -445,7 +424,7 @@ Sections:
 Sections:
 - **What this is**: one paragraph — JVMTI vtable/inline patching framework, single header, no build system required.
 - **Quick-start**: complete ≤40-line agent that uses `AgentContext`, checks `ok()`, and prints `error_message()` on failure. No omitted lines.
-- **Patch types**: table with three rows (`patch_vtable`, `patch_inline`, `patch_instance_vtable`), use-case, and one-line example each.
+- **Patch types**: table with three rows (`patch_vtable`, `patch_inline`, `patch_instance_vtable`), use-case, and one-line example each. Note that `orig` is typed for vtable/inline and `void*` for instance.
 - **How to find symbol names**: `nm -D libjvm.so | c++filt`, explain vtable vs method symbol naming.
 - **Error handling**: explain `ok()` + `error_message()` + RAII revert, with example `if (!ctx.ok())` block.
 - **Logging configuration**: `HOTPATCH_LOG` env var values, agent options string (`verbose`, `quiet`, `trace`), structured output format.
