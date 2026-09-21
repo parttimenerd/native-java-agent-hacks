@@ -12,5 +12,11 @@ launcher-*/
 hs_err_pid*.log
 renaissance-*.jar
 hotpatch/hotpatch_test
+hotpatch/Testing/
+hotpatch/build/
+hotpatch/build-j21/
+hotpatch/build-j24/
+hotpatch/build-jdk21/
+hotpatch/build-jdk24/
 __pycache__/
 *.pyc
