@@ -1,0 +1,129 @@
+name: hotpatch tests
+
+on:
+  push:
+    paths:
+      - 'hotpatch/**'
+      - '.github/workflows/hotpatch-tests.yml'
+  pull_request:
+    paths:
+      - 'hotpatch/**'
+      - '.github/workflows/hotpatch-tests.yml'
+
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: brew install cmake ninja
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Configure
+        run: cmake -B hotpatch/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -S hotpatch
+
+      - name: Build
+        run: cmake --build hotpatch/build
+
+      - name: Standalone tests
+        run: ctest --test-dir hotpatch/build -L standalone --output-on-failure
+
+      - name: ASan/UBSan build and test
+        run: |
+          cmake -B hotpatch/build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHP_SANITIZE=ON -S hotpatch
+          cmake --build hotpatch/build-san
+          ctest --test-dir hotpatch/build-san -L standalone --output-on-failure
+
+      - name: Agent tests (JDK 21)
+        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 24
+
+      - name: Agent tests (JDK 24)
+        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
+
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get install -y cmake ninja-build g++
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Configure
+        run: cmake -B hotpatch/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -S hotpatch
+
+      - name: Build
+        run: cmake --build hotpatch/build
+
+      - name: Standalone tests
+        run: ctest --test-dir hotpatch/build -L standalone --output-on-failure
+
+      - name: ASan/UBSan build and test
+        run: |
+          cmake -B hotpatch/build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHP_SANITIZE=ON -S hotpatch
+          cmake --build hotpatch/build-san
+          ctest --test-dir hotpatch/build-san -L standalone --output-on-failure
+
+      - name: Agent tests (JDK 21)
+        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 24
+
+      - name: Agent tests (JDK 24)
+        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get install -y cmake ninja-build g++
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Configure
+        run: cmake -B hotpatch/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -S hotpatch
+
+      - name: Build
+        run: cmake --build hotpatch/build
+
+      - name: Standalone tests
+        run: ctest --test-dir hotpatch/build -L standalone --output-on-failure
+
+      - name: ASan/UBSan build and test
+        run: |
+          cmake -B hotpatch/build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHP_SANITIZE=ON -S hotpatch
+          cmake --build hotpatch/build-san
+          ctest --test-dir hotpatch/build-san -L standalone --output-on-failure
+
+      - name: Agent tests (JDK 21)
+        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 24
+
+      - name: Agent tests (JDK 24)
+        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
