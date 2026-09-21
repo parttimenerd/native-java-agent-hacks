@@ -121,6 +121,65 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
     const char* want = sym_name + (sym_name[0] == '_' ? 1 : 0);
 
 #ifdef __APPLE__
+    // Scan one Mach-O image's LC_SYMTAB for a symbol matching `want`.
+    // Returns the runtime address (n_value + slide), or nullptr if not found.
+    // `slide` is the dyld ASLR slide for this image.
+    auto scan_macho = [&](const mach_header_64* mh, intptr_t slide) -> void* {
+        if (!mh || mh->magic != MH_MAGIC_64) return nullptr;
+
+        const load_command*       lc       = (const load_command*)((char*)mh + sizeof(mach_header_64));
+        const symtab_command*     symtab   = nullptr;
+        const segment_command_64* linkedit = nullptr;
+
+        for (uint32_t j = 0; j < mh->ncmds; j++) {
+            if (lc->cmdsize == 0) break;  // guard against malformed binary
+            if (lc->cmd == LC_SYMTAB)
+                symtab = (const symtab_command*)lc;
+            else if (lc->cmd == LC_SEGMENT_64) {
+                const auto* seg = (const segment_command_64*)lc;
+                if (strncmp(seg->segname, "__LINKEDIT", 10) == 0) linkedit = seg;
+            }
+            lc = (const load_command*)((char*)lc + lc->cmdsize);
+        }
+        if (!symtab || !linkedit || symtab->nsyms == 0) return nullptr;
+
+        // Compute the runtime base of __LINKEDIT data.
+        // dyld maps __LINKEDIT at (linkedit->vmaddr + slide); file offsets
+        // within __LINKEDIT are relative to the start of the file, so we
+        // subtract linkedit->fileoff to convert file offset → runtime address.
+        // This is correct because dyld guarantees
+        //   (linkedit->vmaddr % pagesize) == (linkedit->fileoff % pagesize).
+        const char* link_base = (const char*)((uintptr_t)linkedit->vmaddr + (uintptr_t)slide
+                                              - (uintptr_t)linkedit->fileoff);
+
+        // Sanity: symtab and strtab must fall within __LINKEDIT's mapped range.
+        uintptr_t le_start = (uintptr_t)linkedit->vmaddr + (uintptr_t)slide;
+        uintptr_t le_end   = le_start + linkedit->vmsize;
+
+        const nlist_64* syms_ptr  = (const nlist_64*)(link_base + symtab->symoff);
+        const char*     strtab    = link_base + symtab->stroff;
+
+        if ((uintptr_t)syms_ptr < le_start || (uintptr_t)syms_ptr >= le_end) return nullptr;
+        if ((uintptr_t)strtab   < le_start || (uintptr_t)strtab   >= le_end) return nullptr;
+
+        // Upper bound on valid string table index.
+        uint32_t strtab_size = (uint32_t)(le_end - (uintptr_t)strtab);
+
+        for (uint32_t k = 0; k < symtab->nsyms; k++) {
+            const nlist_64& s = syms_ptr[k];
+            // Skip stab debug entries (N_STAB = 0xe0), undefined symbols, and
+            // symbols with no section (absolute / common).
+            if ((s.n_type & 0xe0) != 0) continue;  // stab
+            if (s.n_sect == NO_SECT)    continue;  // undefined or absolute
+            if (s.n_un.n_strx >= strtab_size) continue;  // corrupt string offset
+            const char* sname = strtab + s.n_un.n_strx;
+            if (sname[0] == '_') sname++;
+            if (strcmp(sname, want) == 0)
+                return (void*)((uintptr_t)s.n_value + (uintptr_t)slide);
+        }
+        return nullptr;
+    };
+
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char* name = _dyld_get_image_name(i);
@@ -128,34 +187,31 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
 
         intptr_t slide           = _dyld_get_image_vmaddr_slide(i);
         const mach_header_64* mh = (const mach_header_64*)_dyld_get_image_header(i);
+
+        void* result = scan_macho(mh, slide);
+        if (result) return result;
+
+        // Follow LC_REEXPORT_DYLIB chains: symbols may live in a sub-library
+        // re-exported under the parent's name (e.g. some libc umbrella setups).
+        // libjvm doesn't currently do this, but handle it for correctness.
         if (!mh || mh->magic != MH_MAGIC_64) continue;
-
-        const load_command*       lc       = (const load_command*)((char*)mh + sizeof(mach_header_64));
-        const symtab_command*     symtab   = nullptr;
-        const segment_command_64* linkedit = nullptr;
-
+        const load_command* lc = (const load_command*)((char*)mh + sizeof(mach_header_64));
         for (uint32_t j = 0; j < mh->ncmds; j++) {
-            if (lc->cmd == LC_SYMTAB)
-                symtab = (const symtab_command*)lc;
-            else if (lc->cmd == LC_SEGMENT_64) {
-                const segment_command_64* seg = (const segment_command_64*)lc;
-                if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+            if (lc->cmdsize == 0) break;
+            if (lc->cmd == LC_REEXPORT_DYLIB) {
+                const dylib_command* dc = (const dylib_command*)lc;
+                const char* sub_path = (const char*)lc + dc->dylib.name.offset;
+                // Search the already-loaded image list for this sub-library.
+                for (uint32_t si = 0; si < count; si++) {
+                    const char* sname = _dyld_get_image_name(si);
+                    if (!sname || !strstr(sname, sub_path)) continue;
+                    intptr_t sslide = _dyld_get_image_vmaddr_slide(si);
+                    const mach_header_64* smh = (const mach_header_64*)_dyld_get_image_header(si);
+                    void* r2 = scan_macho(smh, sslide);
+                    if (r2) return r2;
+                }
             }
             lc = (const load_command*)((char*)lc + lc->cmdsize);
-        }
-        if (!symtab || !linkedit) continue;
-
-        const char*     link_base = (const char*)(linkedit->vmaddr + slide - linkedit->fileoff);
-        const nlist_64* syms      = (const nlist_64*)(link_base + symtab->symoff);
-        const char*     strtab    = link_base + symtab->stroff;
-
-        for (uint32_t k = 0; k < symtab->nsyms; k++) {
-            const nlist_64& s = syms[k];
-            if ((s.n_type & 0xe0) != 0 || s.n_sect == 0) continue;
-            const char* sname = strtab + s.n_un.n_strx;
-            if (sname[0] == '_') sname++;
-            if (strcmp(sname, want) == 0)
-                return (void*)(s.n_value + slide);
         }
     }
 #else
@@ -173,7 +229,7 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
         FindCtx* c = (FindCtx*)data;
         if (!info->dlpi_name || !strstr(info->dlpi_name, c->lib_substr)) return 0;
 
-        // Walk program headers to find PT_DYNAMIC
+        // Walk program headers to find PT_DYNAMIC.
         const ElfW(Dyn)* dyn = nullptr;
         for (int i = 0; i < info->dlpi_phnum; i++) {
             if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
@@ -183,44 +239,62 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
         }
         if (!dyn) return 0;
 
-        const ElfW(Sym)*  symtab   = nullptr;
-        const char*        strtab   = nullptr;
-        const uint32_t*    gnu_hash = nullptr;
+        const ElfW(Sym)* symtab   = nullptr;
+        const char*      strtab   = nullptr;
+        const uint32_t*  gnu_hash = nullptr;
+        ElfW(Xword)      strsz    = 0;
 
         for (const ElfW(Dyn)* d = dyn; d->d_tag != DT_NULL; d++) {
             switch (d->d_tag) {
-                case DT_SYMTAB:   symtab   = (const ElfW(Sym)*)d->d_un.d_ptr;  break;
-                case DT_STRTAB:   strtab   = (const char*)d->d_un.d_ptr;       break;
-                case DT_GNU_HASH: gnu_hash = (const uint32_t*)d->d_un.d_ptr;   break;
+                case DT_SYMTAB:   symtab   = (const ElfW(Sym)*)d->d_un.d_ptr; break;
+                case DT_STRTAB:   strtab   = (const char*)d->d_un.d_ptr;      break;
+                case DT_STRSZ:    strsz    = d->d_un.d_val;                   break;
+                case DT_GNU_HASH: gnu_hash = (const uint32_t*)d->d_un.d_ptr;  break;
                 default: break;
             }
         }
         if (!symtab || !strtab || !gnu_hash) return 0;
 
-        // GNU hash table layout: [nbuckets][symoffset][bloom_size][bloom_shift][bloom...][buckets...][chains...]
+        // GNU hash table layout:
+        //   [0] nbuckets  [1] symoffset  [2] bloom_size  [3] bloom_shift
+        //   [4..4+bloom_size*(W/4)-1]  bloom filter words (W=pointer width)
+        //   [4+bloom...]  buckets[nbuckets]
+        //   [4+bloom+nbuckets...]  chains[]   (one entry per symbol from symoffset)
+        //
+        // The number of defined symbols = symoffset + chain_length.
+        // chain_length is not stored directly; we derive it from the last
+        // non-zero bucket's chain terminated by (hash & 1).
         uint32_t nbuckets   = gnu_hash[0];
-        uint32_t symoffset  = gnu_hash[1];
-        uint32_t bloom_size = gnu_hash[2];
-        // bloom_shift = gnu_hash[3] (unused for linear scan)
+        uint32_t symoffset  = gnu_hash[1];   // first symbol index with a hash entry
+        uint32_t bloom_size = gnu_hash[2];   // number of bloom filter words
         const uint32_t* buckets = gnu_hash + 4 + bloom_size * (sizeof(ElfW(Addr)) / 4);
         const uint32_t* chains  = buckets + nbuckets;
 
-        // Linear scan of all defined symbols (start from symoffset)
+        // Derive the total number of hashed symbols by walking every chain
+        // to find the highest index used.  Bound the walk at a generous cap
+        // to prevent runaway on a malformed table.
+        static constexpr uint32_t kMaxSyms = 1u << 20;  // 1M symbols — safe upper bound
+        uint32_t max_idx = symoffset;
         for (uint32_t b = 0; b < nbuckets; b++) {
             uint32_t idx = buckets[b];
-            if (idx == 0) continue;
-            for (;;) {
-                if (idx < symoffset) break;  // malformed table guard
-                const ElfW(Sym)& sym = symtab[idx];
-                uint32_t hash_val = chains[idx - symoffset];
-                const char* sname = strtab + sym.st_name;
-                // (no stripping on Linux — ELF symbols are already _ZTV... matching want's _ZTV...)
-                if (sym.st_shndx != SHN_UNDEF && sym.st_value != 0 && strcmp(sname, c->want) == 0) {
-                    c->result = (void*)(info->dlpi_addr + sym.st_value);
-                    return 1; // stop iteration
-                }
-                if (hash_val & 1) break; // end of chain
+            if (idx == 0 || idx < symoffset) continue;
+            while (idx < kMaxSyms) {
+                uint32_t h = chains[idx - symoffset];
+                if (idx > max_idx) max_idx = idx;
+                if (h & 1) break;  // end of chain
                 idx++;
+            }
+        }
+        uint32_t nsyms = max_idx + 1;  // inclusive upper bound
+
+        for (uint32_t idx = symoffset; idx < nsyms; idx++) {
+            const ElfW(Sym)& sym = symtab[idx];
+            if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
+            if (strsz > 0 && sym.st_name >= (uint32_t)strsz) continue;  // corrupt
+            const char* sname = strtab + sym.st_name;
+            if (strcmp(sname, c->want) == 0) {
+                c->result = (void*)(info->dlpi_addr + sym.st_value);
+                return 1;  // stop iteration
             }
         }
         return 0;
@@ -418,7 +492,7 @@ struct VtableSlot {
  *
  * Agents use this once at startup via the apply() overloads below.
  */
-inline int find_vtable_slot(const VtableSlot& s, int max_scan = 128) {
+inline int find_vtable_slot(const VtableSlot& s, int max_scan = 512) {
     void* vtable_sym = find_symbol(s.lib, s.vtable_sym);
     if (!vtable_sym) {
         HP_ERR("find_vtable_slot: vtable symbol '%s' not found — wrong library?", s.vtable_sym);
@@ -446,6 +520,7 @@ inline int find_vtable_slot(const VtableSlot& s, int max_scan = 128) {
         HP_DBG("find_vtable_slot: %s expected_slot=-1, scanning 0..%d", s.description, max_scan);
 
     for (int i = 0; i <= max_scan; i++) {
+        if (!base[i]) continue;  // null slot — skip (vtable padding or not yet resolved)
         if (base[i] == method_addr) {
             if (s.expected_slot < 0)
                 HP_INFO("find_vtable_slot: %s discovered at slot %d (no hint provided)",
