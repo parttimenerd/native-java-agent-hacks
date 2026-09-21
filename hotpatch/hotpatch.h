@@ -1,42 +1,66 @@
 /*
- * hotpatch.h — header-only library for hot-patching HotSpot JVM internals
- *              on macOS/aarch64 (SapMachine / OpenJDK 25+).
+ * hotpatch.h — header-only library for hot-patching HotSpot JVM internals.
  *
  * Building blocks
  * ───────────────
- *  1. hp::find_symbol(lib, sym)          — locate private Mach-O symbols at runtime
- *  2. hp::make_writable / restore_protection / write_ptr_atomic
- *                                         — page-protection and atomic pointer writes
- *  3. hp::VtableSlot                      — descriptor (class, slot#, method sym, description)
- *     hp::find_vtable_slot(desc)          — resolve slot# at runtime, auto-recover if moved
- *     hp::parse_log_level(options)        — parse "quiet"/"verbose" from agent options
- *  4. hp::VtablePatch                     — in-place patch of a shared vtable
- *                                           (affects every instance; requires vm_protect)
- *  5. hp::InstanceVtablePatch             — per-object vtable copy-on-write
- *                                           (affects one object; no vm_protect needed)
+ *  1. hp::find_symbol(lib, sym)       — locate private symbols at runtime
+ *  2. hp::make_writable / restore_protection
+ *                                     — page-protection primitives
+ *  3. hp::VtableSlot                  — descriptor for a virtual dispatch slot
+ *     hp::find_vtable_slot(desc)      — resolve slot index by scanning the vtable
+ *     hp::scan_vtable_base(...)       — low-level scan helper (for testing)
+ *  4. hp::AgentContext                — RAII patch factory; owns and reverts all patches
+ *     ag.patch_vtable<Fn>(...)        — patch a shared vtable slot (all instances)
+ *     ag.patch_inline<Fn>(...)        — overwrite a non-virtual function
+ *     ag.patch_instance_vtable(...)   — redirect one object's virtual dispatch
+ *  5. hp::log_patch_inventory()       — dump active patches to log
+ *  6. hp::parse_log_level(options)    — parse log level from agent options string
+ *
+ * Quick start
+ * ───────────
+ *  static hp::AgentContext g_ctx("my-agent");
+ *
+ *  jint Agent_OnLoad(JavaVM* vm, char* options, void*) {
+ *      hp::g_log_level = hp::parse_log_level(options);
+ *      jvmtiEnv* jvmti = nullptr;
+ *      if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) return JNI_ERR;
+ *
+ *      static const hp::VtableSlot MY_SLOT = {
+ *          "libjvm", "__ZTV...", "_ZN...4doitEv", "ClassName::doit()"
+ *      };
+ *      using DoitFn = void(*)(void*);
+ *      auto& p = g_ctx.patch_vtable<DoitFn>(
+ *          MY_SLOT.lib, MY_SLOT.vtable_sym, MY_SLOT.method_sym, my_doit_hook);
+ *      if (!g_ctx.ok()) {
+ *          fprintf(stderr, "hotpatch failed: %s\n", g_ctx.error_message().data());
+ *          return JNI_ERR;
+ *      }
+ *      g_orig_doit = p.orig;
+ *
+ *      jvmtiEventCallbacks cbs{};
+ *      cbs.VMDeath = [](jvmtiEnv*, JNIEnv*) { g_ctx.revert_all(); };
+ *      jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+ *      jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+ *      return JNI_OK;
+ *  }
  *
  * Logging
  * ───────
- *  Set hp::g_log_level before calling any hp:: function:
- *    0 = errors only   1 = info (default)   2 = debug/trace
- *  Convenience: call hp::parse_log_level(options) in Agent_OnLoad.
- *  Macros HP_ERR / HP_INFO / HP_DBG are available after including this header.
+ *  0 = errors only  1 = info (default)  2 = debug  3 = trace
+ *  hp::g_log_level = hp::parse_log_level(options);  // in Agent_OnLoad
+ *  HOTPATCH_LOG env var: error | warn | info | debug | trace
+ *  HP_USE_SPDLOG: define to redirect HP_* macros to a "hotpatch" spdlog logger.
  *
  * Platform notes
  * ──────────────
- *  • On macOS, make_writable uses Mach vm_protect, not POSIX mprotect.  On Apple
- *    Silicon the PPL blocks mprotect for __DATA_CONST but allows vm_protect(RW).
- *  • On Linux, make_writable / make_text_writable use POSIX mprotect.
- *  • __TEXT pages cannot be made writable on Apple Silicon.  See HOT.md §II.
- *  • Vtable slot numbers are JVM-version-specific.  Use VtableSlot descriptors
- *    with find_vtable_slot() to catch and auto-recover from slot drift.
- *  • InlinePatch supports aarch64 (both macOS and Linux) and x86_64 Linux.
+ *  • macOS uses Mach vm_protect; Linux uses POSIX mprotect.
+ *  • Apple Silicon PPL blocks mprotect on __DATA_CONST — use make_writable().
+ *  • InlinePatch supports aarch64 (macOS + Linux) and x86_64 Linux.
  *    The bounce page uses vm_allocate on macOS, mmap on Linux.
+ *  • Vtable slot numbers change between JDK versions — use VtableSlot descriptors
+ *    with find_vtable_slot() to scan at runtime (never hardcode a slot number).
  *
- * Usage — every translation unit that includes this header gets its own copy of
- * each inline function (static linkage).  Safe to include from multiple .cpp files.
- *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Verified on: SapMachine 25/OpenJDK 25 aarch64 macOS Sequoia, x86_64 Linux.
  */
 
 #pragma once

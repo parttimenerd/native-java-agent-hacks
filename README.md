@@ -134,6 +134,16 @@ Sub-headers in `hotpatch/slots/` group descriptors by vtable class (one file per
 
 ---
 
+## Framework: `hotpatch/`
+
+[`hotpatch/`](hotpatch/) is a single-header C++ library for hot-patching HotSpot JVM internals at runtime — without recompiling the JVM or attaching a debugger. It works on released JVM builds, takes effect immediately at agent load, and reverts cleanly at shutdown.
+
+Key properties: single `#include`, no build system requirement (works with `make`), typed `orig` pointer so hooks can call through without casting, RAII patch management via `AgentContext`.
+
+See [`hotpatch/README.md`](hotpatch/README.md) for the quick-start guide and [`hotpatch/HACKING.md`](hotpatch/HACKING.md) for contributor notes.
+
+---
+
 ## Agents
 
 Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux amd64 (needs porting: replace Mach-O symbol scan + `vm_protect` with ELF/`mprotect` equivalents) · **🔬** = JVMTI-only, more portable but still JDK-version-specific
