@@ -39,7 +39,7 @@ Used when `HP_USE_SPDLOG` is not defined. Same `HP_ERR`/`HP_INFO`/`HP_DBG` macro
 **Backend 2: spdlog**
 Activated by `#define HP_USE_SPDLOG` before including `hotpatch.h`. Requires spdlog headers to be on the include path (provided by the CMake build). Uses a dedicated `"hotpatch"` logger. `HP_ERR`/`HP_INFO`/`HP_DBG` macros are redefined to call `spdlog::get("hotpatch")->error/info/debug(...)` — so all call sites in `hotpatch.h` are unchanged; only the macro definitions differ.
 
-The logger is initialised once in `hp::init_logging()`, called automatically by `AgentContext::init()` and also available for standalone use. It must not be initialised more than once (guarded by `std::once_flag`).
+The logger is initialised once in `hp::init_logging()`, called automatically by `AgentContext` construction and also available for standalone use. It must not be initialised more than once (guarded by `std::once_flag`).
 
 ### 2b. Log level control
 
@@ -67,12 +67,11 @@ Level is resolved in this priority order (highest wins):
 - Every `InstanceVtablePatch` applied: object address, slot, replacement
 - `AgentContext` init summary: agent name, JVM version string, number of patches
 - `AgentContext` VMDeath: patches reverted
-- Slot auto-recovery: old slot → new slot (already logged today, stays at info)
 
 **debug**
 - `find_symbol` cache hit: symbol name, address, lookup time in ns
 - `find_symbol` cache miss: symbol name, library scanned, scan time in µs
-- `find_vtable_slot` fast-path confirmation: slot, address
+- `patch_vtable` slot found: slot index, address
 - `make_writable` page range, protection flags before/after
 - Bounce stub allocated at address
 
@@ -105,7 +104,7 @@ When `HP_USE_SPDLOG` is defined, patch events are logged as structured fields us
 
 `AgentContext` calls this automatically after all patches are registered (after construction body). Also callable from signal handlers or debug tools.
 
-To support this, `hotpatch.h` maintains a process-global patch registry (`detail::g_patch_registry`) — a fixed-size array of `PatchRecord` structs (max 64 entries, same as current `AgentContext` limit) recording type, addresses, description, and active state. `VtablePatch::apply` and `InlinePatch::apply` register on apply; `revert()` marks the entry inactive. Thread-safe via a `pthread_spinlock_t`.
+To support this, `hotpatch.h` maintains a process-global patch registry (`detail::g_patch_registry`) — a fixed-size array of `PatchRecord` structs (max 64 entries) recording type, addresses, description, and active state. `VtablePatch::apply` and `InlinePatch::apply` register on apply; `revert()` marks the entry inactive. Thread-safe via a `pthread_spinlock_t`.
 
 ---
 
@@ -113,36 +112,46 @@ To support this, `hotpatch.h` maintains a process-global patch registry (`detail
 
 ### 3a. Simplified patch API
 
-`find_vtable_slot` and the separate `apply()` call are replaced by factory functions that find the slot, apply the patch, and return the patch object in one step. The template parameter types both the replacement and the `orig` field on the returned patch:
+Two forms exist: **free functions** for standalone/transient patches (agent manages lifetime), and **`AgentContext` members** for tracked patches (context owns and reverts on destruction).
+
+**Free functions** — return patch by value, agent stores and manages it:
 
 ```cpp
 using DitFn = void(*)(void*);
 
-// Vtable patch — finds slot by scanning, applies immediately
-// p.orig is a DitFn pointing to the original virtual function
-auto p = ctx.patch_vtable<DitFn>("libjvm", "__ZTV25VM_G1CollectForAllocation",
-                                  "_ZN25VM_G1CollectForAllocation4doitEv",
-                                  my_hook);
+// Transient vtable patch — apply/revert manually, agent owns the object
+hp::VtablePatch<DitFn> p = hp::patch_vtable<DitFn>(
+    "libjvm", "__ZTV25VM_G1CollectForAllocation",
+    "_ZN25VM_G1CollectForAllocation4doitEv", my_hook);
+p.orig(self);        // call original — no cast
+p.revert();          // restore
+p.apply();           // re-apply (transient patch pattern)
 
-// Inside my_hook — call original with no cast:
-p.orig(self);
+// Transient inline patch
+hp::InlinePatch<MillisFn> p2 = hp::patch_inline<MillisFn>(
+    "libjvm", "_ZN2os14javaTimeMillisEv", my_hook2);
+p2.orig();           // bounce stub — calls original
 
-// Inline patch — patches a named function, p.orig is the bounce stub
-auto p2 = ctx.patch_inline<MillisFn>("libjvm", "_ZN2os14javaTimeMillisEv", my_hook2);
-p2.orig();  // calls through to original implementation
-
-// Instance vtable patch — patches a single object's vtable slot
-// No Fn template — orig is void* (caller casts)
-auto p3 = ctx.patch_instance_vtable(obj_ptr, slot, (void*)my_hook, n_slots);
+// Per-instance patch — no Fn template, orig is void* (caller casts)
+hp::InstanceVtablePatch p3 = hp::patch_instance_vtable(obj, slot, (void*)hook, n);
 ```
 
-`VtableSlot` becomes `{ lib, vtable_sym, method_sym, description }` — no `expected_slot`, always scans. `slot_descriptors.h` and `hotpatch/slots/` are deleted; each agent defines its own slots inline. All existing experiments are updated.
+**`AgentContext` members** — context owns patches, reverts all on destruction:
 
-`patch_vtable<Fn>` / `patch_inline<Fn>` `static_assert` that `Fn` is a function pointer type. The returned patch object has:
-- `orig` — typed `Fn` pointer to the original function (vtable) or bounce stub (inline). Null if patch failed.
-- `is_active()` — true if patch is currently applied.
-- `revert()` — restore original. Can be called multiple times safely (idempotent).
-- `apply()` — re-apply after revert. Supports transient patches (apply/revert cycles mid-execution).
+```cpp
+hp::AgentContext ctx("my-agent", jvm);
+auto& p1 = ctx.patch_vtable<DitFn>("libjvm", "__ZTV...", "_ZN...", my_hook);
+auto& p2 = ctx.patch_inline<MillisFn>("libjvm", "_ZN2os...", my_hook2);
+// p1.orig / p2.orig typed, callable directly — no cast
+```
+
+`patch_vtable<Fn>` / `patch_inline<Fn>` `static_assert` that `Fn` is a function pointer type. The patch object has:
+- `orig` — typed `Fn` pointer to the original (vtable) or bounce stub (inline). Null if patch failed.
+- `is_active()` — true if currently applied.
+- `revert()` — idempotent, safe to call multiple times.
+- `apply()` — re-apply after revert; supports transient apply/revert cycles.
+
+`VtableSlot` becomes `{ lib, vtable_sym, method_sym, description }` — no `expected_slot`, always scans. `slot_descriptors.h` and `hotpatch/slots/` are deleted; each agent defines its slots inline. All existing experiments are updated.
 
 Failure is logged via `HP_ERR` at the point it occurs. `orig` is null on failure; `is_active()` is false.
 
@@ -164,7 +173,7 @@ if (!ctx.ok()) {
     // ctx.error_message() → first failure reason as std::string_view
     return JNI_ERR;  // ~AgentContext reverts all successfully-applied patches
 }
-// VMDeath: on_death callbacks fire, then revert_all, automatically
+// VMDeath: call ctx.revert_all() from your JVMTI VMDeath callback
 ```
 
 `AgentContext` is safe to call `patch_vtable` / `patch_inline` / `patch_instance_vtable` from any thread or JVMTI callback (e.g. VMInit) after construction — not only from `Agent_OnLoad`.
@@ -278,16 +287,16 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - Fault injection: unknown symbol → returns inactive patch, no crash.
 - Fault injection: nullptr replacement → returns inactive patch, no crash.
 
-**test_vtable.cpp — orig access**
+**test_vtable.cpp — orig access and reusable patches**
 - `patch_vtable<Fn>`: `p.orig` is non-null on success, null on failure.
 - `patch_vtable<Fn>`: calling `p.orig(args)` inside the hook returns the same result as the unpatched call.
 - `patch_vtable<Fn>` revert + re-apply cycle: `p.orig` remains valid and callable across cycles.
-- `patch_inline<Fn>`: `p.orig` is the bounce stub — calling it returns the original function's result.
-- `patch_inline<Fn>` after revert: `p.orig` still callable (bounce stub is not freed).
-
-**test_vtable.cpp — transient / reusable patches**
 - `patch_vtable` revert then `apply()` again: virtual call redirects again, `is_active()` true.
 - `patch_vtable` apply/revert/apply cycle 100 times: correct function called at every step, no corruption.
+
+**test_inline.cpp — orig access and reusable patches**
+- `patch_inline<Fn>`: `p.orig` is the bounce stub — calling it returns the original function's result.
+- `patch_inline<Fn>` after revert: `p.orig` still callable (bounce stub is not freed).
 - `patch_inline` revert then `apply()` again: replacement fires again after re-apply.
 - `patch_inline` apply/revert/apply cycle 100 times: bytes at target correct at every step.
 
@@ -400,7 +409,7 @@ Each job steps:
 - `find_package(JNI REQUIRED)` for JVMTI headers
 - Option `HP_SANITIZE` (default OFF): adds `-fsanitize=address,undefined` on Linux, `-fsanitize=undefined` on macOS
 - Option `HP_USE_SPDLOG` (default ON when building via CMake): passes `-DHP_USE_SPDLOG` to all targets
-- Targets: `hotpatch_tests` (standalone), `hotpatch_tests_asan`, `hotpatch_agent` (agent .so/.dylib), `hotpatch_bench`
+- Targets: `hotpatch_standalone_tests` (standalone no-JVM), `hotpatch_standalone_tests_asan`, `hotpatch_agent_tests` (agent .so/.dylib), `hotpatch_bench`
 - CTest labels: `standalone` for no-JVM tests, `agent` for agent-mode tests
 
 Experiments keep `common.mk`. Each experiment can optionally add a `CMakeLists.txt` that does `find_package(hotpatch)` or simply `target_include_directories(... hotpatch/)`.
@@ -457,5 +466,5 @@ Add a **Framework: `hotpatch/`** section above the experiments table. Contents: 
 
 - Experiments that `#include "hotpatch.h"` without `HP_USE_SPDLOG` get the existing fprintf backend — no new dependency, no build system change required.
 - `hotpatch_bench.cpp` is updated to remove `slot_descriptors.h` and use a local slot array.
-- `slot_descriptors.h` and `hotpatch/slots/` are **deleted** — slot hints add no correctness value and are a maintenance liability.
-- All existing experiments are updated to define their vtable slots inline (removing `expected_slot` and `slot_descriptors.h` includes). This is a one-time mechanical change per experiment.
+- `slot_descriptors.h` and `hotpatch/slots/` are **deleted**.
+- All 11 experiments that include `slot_descriptors.h` are updated to define their vtable slots inline and drop `expected_slot`: `thread-namer`, `thread-hider`, `gc-disabler`, `gc-toggle`, `tty-hijack`, `safepoint-logger`, `structured-jvm-log-bridge`, `heap-watermark-cmd`, `heap-watermark-hooks`, `heap-dumper-sanitizer`, `suspend-immunity`. This is a mechanical per-experiment change.
