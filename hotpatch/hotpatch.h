@@ -125,6 +125,7 @@ inline int parse_log_level(const char* options) {
 #  undef HP_DBG
 #  undef HP_TRACE
 #  include <spdlog/spdlog.h>
+#  include <spdlog/sinks/stdout_color_sinks.h>
 #  define HP_ERR(fmt, ...)   do { auto _l = spdlog::get("hotpatch"); \
      if (_l) _l->error(fmt, ##__VA_ARGS__); } while(0)
 #  define HP_INFO(fmt, ...)  do { auto _l = spdlog::get("hotpatch"); \
@@ -952,7 +953,7 @@ struct InstanceVtablePatch : detail::PatchBase {
             return false;
         }
         memcpy(fake_vtable, orig_vtable, (size_t)nslots * sizeof(void*));
-        HP_DBG("InstanceVtablePatch::prepare: obj=%p nslots=%d vtable_copy=%p", obj, nslots, fake_vtable);
+        HP_DBG("InstanceVtablePatch::prepare: obj=%p nslots=%d vtable_copy=%p", obj, nslots, (void*)fake_vtable);
         return true;
     }
 
@@ -983,13 +984,13 @@ struct InstanceVtablePatch : detail::PatchBase {
         vptr_loc        = (void***)obj;
         vptr_loc_saved_ = vptr_loc;
         detail::atomic_store_ptr((void***)obj, fake_vtable);
-        HP_DBG("InstanceVtablePatch::commit: obj=%p vptr → %p", obj, fake_vtable);
+        HP_DBG("InstanceVtablePatch::commit: obj=%p vptr → %p", obj, (void*)fake_vtable);
     }
 
     void revert() {
         if (vptr_loc && orig_vtable) {
             detail::atomic_store_ptr(vptr_loc, orig_vtable);
-            HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", orig_vtable);
+            HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", (void*)orig_vtable);
         }
         detail::registry_deactivate_by_slot(vptr_loc_saved_);
         orig_vtable = nullptr;
