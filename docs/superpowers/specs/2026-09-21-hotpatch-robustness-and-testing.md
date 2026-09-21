@@ -113,51 +113,73 @@ To support this, `hotpatch.h` maintains a process-global patch registry (`detail
 
 ### 3a. Simplified patch API
 
-`find_vtable_slot` and the separate `apply()` call are replaced by factory functions that find the slot, apply the patch, and return the patch object in one step:
+`find_vtable_slot` and the separate `apply()` call are replaced by factory functions that find the slot, apply the patch, and return the patch object in one step. The template parameter types both the replacement and the `orig` field on the returned patch:
 
 ```cpp
-// Vtable patch — finds slot by scanning, applies immediately
-hp::VtablePatch p = hp::patch_vtable("libjvm", "__ZTV25VM_G1CollectForAllocation",
-                                      "_ZN25VM_G1CollectForAllocation4doitEv",
-                                      (void*)my_hook);
-// Inline patch — patches a named function directly
-hp::InlinePatch p = hp::patch_inline("libjvm", "_ZN2os14javaTimeMillisEv",
-                                      (void*)my_hook);
-// Instance vtable patch — patches a single object's vtable slot
-hp::InstanceVtablePatch p = hp::patch_instance_vtable(obj_ptr, slot, (void*)my_hook, n_slots);
+using DitFn = void(*)(void*);
 
-// Revert when done
-p.revert();
+// Vtable patch — finds slot by scanning, applies immediately
+// p.orig is a DitFn pointing to the original virtual function
+auto p = ctx.patch_vtable<DitFn>("libjvm", "__ZTV25VM_G1CollectForAllocation",
+                                  "_ZN25VM_G1CollectForAllocation4doitEv",
+                                  my_hook);
+
+// Inside my_hook — call original with no cast:
+p.orig(self);
+
+// Inline patch — patches a named function, p.orig is the bounce stub
+auto p2 = ctx.patch_inline<MillisFn>("libjvm", "_ZN2os14javaTimeMillisEv", my_hook2);
+p2.orig();  // calls through to original implementation
+
+// Instance vtable patch — patches a single object's vtable slot
+// No Fn template — orig is void* (caller casts)
+auto p3 = ctx.patch_instance_vtable(obj_ptr, slot, (void*)my_hook, n_slots);
 ```
 
 `VtableSlot` becomes `{ lib, vtable_sym, method_sym, description }` — no `expected_slot`, always scans. `slot_descriptors.h` and `hotpatch/slots/` are deleted; each agent defines its own slots inline. All existing experiments are updated.
 
-`patch_vtable` / `patch_inline` return the patch object with `is_active()` indicating success. Failure is also logged via `HP_ERR` at the point it occurs.
+`patch_vtable<Fn>` / `patch_inline<Fn>` `static_assert` that `Fn` is a function pointer type. The returned patch object has:
+- `orig` — typed `Fn` pointer to the original function (vtable) or bounce stub (inline). Null if patch failed.
+- `is_active()` — true if patch is currently applied.
+- `revert()` — restore original. Can be called multiple times safely (idempotent).
+- `apply()` — re-apply after revert. Supports transient patches (apply/revert cycles mid-execution).
+
+Failure is logged via `HP_ERR` at the point it occurs. `orig` is null on failure; `is_active()` is false.
 
 ### 3b. `AgentContext` — apply-all, collect-all-errors, RAII revert
 
-The fluent builder pattern is replaced by a simpler model: register all patches, check `ok()` once, destructor reverts everything applied if anything failed:
-
 ```cpp
 hp::AgentContext ctx("my-agent", jvm);
-ctx.patch_vtable("libjvm", "__ZTV...", "_ZN...doit...", my_hook);
-ctx.patch_inline("libjvm", "_ZN2os...", my_hook2);
+
+// patch_vtable<Fn> types orig, static_asserts Fn is a function pointer
+auto& p1 = ctx.patch_vtable<DitFn>("libjvm", "__ZTV...", "_ZN...doit...", my_hook);
+auto& p2 = ctx.patch_inline<MillisFn>("libjvm", "_ZN2os...", my_hook2);
+
+// p1.orig / p2.orig are typed and callable directly from hooks — no cast needed
+
+// Register JNI native methods (optional)
+ctx.natives("Lcom/example/Agent;", kNativeMethods, kNativeCount);
+
+// Register cleanup callback fired at VMDeath before revert_all (optional)
+ctx.on_death([] { /* flush buffers, close fds */ });
+
 if (!ctx.ok()) {
-    // HP_ERR already fired for each failure at point of failure
-    // programmatic access: ctx.error_message() → first failure reason as std::string_view
+    // ctx.error_message() → first failure reason as std::string_view
     return JNI_ERR;  // ~AgentContext reverts all successfully-applied patches
 }
-// VMDeath: ctx.revert_all() fired automatically via JVMTI callback
+// VMDeath: on_death callbacks fire, then revert_all, automatically
 ```
+
+`AgentContext` is safe to call `patch_vtable` / `patch_inline` / `patch_instance_vtable` from any thread or JVMTI callback (e.g. VMInit) after construction — not only from `Agent_OnLoad`.
 
 Rules:
 - **All patches are always attempted** — no short-circuit on failure. Each failure logs independently.
-- **`ok()` returns false if any patch failed** — checks all, not just the first.
+- **`ok()` returns false if any patch failed.**
 - **`error_message()` returns the first failure reason** as `std::string_view` (empty if `ok()`).
-- **`~AgentContext` reverts all active patches** unconditionally (whether `ok()` or not).
-- **`AgentContext::patch_vtable` / `patch_inline` type safety**: `static_assert` that the replacement is a function pointer type.
+- **`~AgentContext` reverts all active patches** unconditionally.
+- **`on_death` callbacks fire before `revert_all`** at VMDeath.
 
-`commit()` is removed — there is no two-phase setup. Patches apply immediately when registered.
+`commit()` is removed — patches apply immediately when registered.
 
 ### 3c. Other robustness hardening
 
@@ -259,6 +281,19 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - Fault injection: unknown symbol → returns inactive patch, no crash.
 - Fault injection: nullptr replacement → returns inactive patch, no crash.
 
+**test_vtable.cpp — orig access**
+- `patch_vtable<Fn>`: `p.orig` is non-null on success, null on failure.
+- `patch_vtable<Fn>`: calling `p.orig(args)` inside the hook returns the same result as the unpatched call.
+- `patch_vtable<Fn>` revert + re-apply cycle: `p.orig` remains valid and callable across cycles.
+- `patch_inline<Fn>`: `p.orig` is the bounce stub — calling it returns the original function's result.
+- `patch_inline<Fn>` after revert: `p.orig` still callable (bounce stub is not freed).
+
+**test_vtable.cpp — transient / reusable patches**
+- `patch_vtable` revert then `apply()` again: virtual call redirects again, `is_active()` true.
+- `patch_vtable` apply/revert/apply cycle 100 times: correct function called at every step, no corruption.
+- `patch_inline` revert then `apply()` again: replacement fires again after re-apply.
+- `patch_inline` apply/revert/apply cycle 100 times: bytes at target correct at every step.
+
 **test_agent_context.cpp** ← new file
 - `AgentContext` with all patches succeeding: `ok()` true, `error_message()` empty.
 - `AgentContext` with one failing patch: `ok()` false, `error_message()` non-empty, contains failure reason.
@@ -266,8 +301,11 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - `AgentContext` with mix of passing and failing patches: all patches attempted (not short-circuited); passing patches are active, failing ones are not.
 - `AgentContext` destructor reverts all active patches when `!ok()`: after destruction, all patched functions restored.
 - `AgentContext` destructor reverts all active patches when `ok()`: same — destructor always reverts.
-- `AgentContext` `patch_vtable` type-safety: `static_assert` fires for non-function-pointer replacement (compile-time test, verified in comments).
-- Two sequential `AgentContext` objects in the same scope: second context applies its patches cleanly after first is destroyed.
+- `AgentContext::patch_vtable<Fn>` returns reference: `p.orig` is non-null and callable.
+- `AgentContext::patch_vtable<Fn>` type-safety: `static_assert` fires for non-function-pointer replacement (compile-time test, verified in comments).
+- `AgentContext::on_death` callback fires before revert_all: patched function still active when callback runs.
+- `AgentContext::on_death` with multiple callbacks: all fire in registration order.
+- Two sequential `AgentContext` objects in the same scope: second applies its patches cleanly after first is destroyed.
 - `AgentContext` with zero patches: `ok()` true, `error_message()` empty, destruction is a no-op.
 
 **test_logging.cpp**
@@ -324,8 +362,11 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 
 **test_agent.cpp (agent-mode only)**
 - Full lifecycle: construct `AgentContext`, register patches, check `ok()`, revert_all at VMDeath: no errors.
-- `on_death` callback fires after revert_all (ordering verified by flag).
-- Two sequential `AgentContext` objects across two `Agent_OnLoad` calls: both succeed (hypothetical reload scenario).
+- `on_death` callback fires before revert_all (ordering verified by flag): patched function still active inside callback.
+- Multiple `on_death` callbacks: all fire in registration order before revert_all.
+- `AgentContext::natives()` registers JNI methods: Java code can call the registered native after `ok()`.
+- Deferred patching from VMInit callback: `patch_vtable` called inside JVMTI VMInit fires correctly; `ok()` reflects result; VMDeath reverts cleanly.
+- `patch_vtable` `orig` called from within the hook on a live JVM: returns correct original result, no crash.
 
 ### 5d. Multi-JDK tests (CI only)
 
