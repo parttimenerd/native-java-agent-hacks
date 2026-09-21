@@ -8,13 +8,14 @@ static long long now_ns() {
     return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-TEST_CASE("find_symbol finds printf in libc") {
 #ifdef __APPLE__
-    const char* lib = "libSystem";
+static const char* kLibC = "libSystem";
 #else
-    const char* lib = "libc";
+static const char* kLibC = "libc";
 #endif
-    void* sym = hp::find_symbol(lib, "printf");
+
+TEST_CASE("find_symbol finds printf in libc") {
+    void* sym = hp::find_symbol(kLibC, "printf");
     CHECK(sym != nullptr);
     CHECK(sym == (void*)&printf);
 }
@@ -24,24 +25,15 @@ TEST_CASE("find_symbol wrong lib returns nullptr") {
 }
 
 TEST_CASE("find_symbol nonexistent symbol returns nullptr") {
-#ifdef __APPLE__
-    CHECK(hp::find_symbol("libSystem", "__hp_nonexistent_symbol_xyz") == nullptr);
-#else
-    CHECK(hp::find_symbol("libc", "__hp_nonexistent_symbol_xyz") == nullptr);
-#endif
+    CHECK(hp::find_symbol(kLibC, "__hp_nonexistent_symbol_xyz") == nullptr);
 }
 
 TEST_CASE("find_symbol cache hit is fast") {
-#ifdef __APPLE__
-    const char* lib = "libSystem";
-#else
-    const char* lib = "libc";
-#endif
     hp::clear_symbol_cache();
-    hp::find_symbol(lib, "printf");
+    hp::find_symbol(kLibC, "printf");
 
     long long t0 = now_ns();
-    for (int i = 0; i < 1000; i++) hp::find_symbol(lib, "printf");
+    for (int i = 0; i < 1000; i++) hp::find_symbol(kLibC, "printf");
     long long elapsed = now_ns() - t0;
     CHECK(elapsed / 1000 < 1000);  // < 1 µs per cached call
 }
@@ -51,21 +43,65 @@ TEST_CASE("find_symbol null lib returns nullptr") {
 }
 
 TEST_CASE("find_symbol null sym returns nullptr") {
-#ifdef __APPLE__
-    CHECK(hp::find_symbol("libSystem", nullptr) == nullptr);
-#else
-    CHECK(hp::find_symbol("libc", nullptr) == nullptr);
-#endif
+    CHECK(hp::find_symbol(kLibC, nullptr) == nullptr);
 }
 
 TEST_CASE("find_symbol repeated calls return same address") {
-#ifdef __APPLE__
-    const char* lib = "libSystem";
-#else
-    const char* lib = "libc";
-#endif
-    void* a = hp::find_symbol(lib, "printf");
-    void* b = hp::find_symbol(lib, "printf");
+    void* a = hp::find_symbol(kLibC, "printf");
+    void* b = hp::find_symbol(kLibC, "printf");
     CHECK(a == b);
     CHECK(a != nullptr);
 }
+
+TEST_CASE("clear_symbol_cache then re-lookup returns same address") {
+    void* a = hp::find_symbol(kLibC, "printf");
+    hp::clear_symbol_cache();
+    void* b = hp::find_symbol(kLibC, "printf");
+    CHECK(a == b);
+    CHECK(a != nullptr);
+}
+
+TEST_CASE("clear_symbol_cache multiple times: no crash") {
+    hp::clear_symbol_cache();
+    hp::clear_symbol_cache();
+    // after clearing twice, normal lookup still works
+    CHECK(hp::find_symbol(kLibC, "printf") != nullptr);
+}
+
+TEST_CASE("find_symbol multiple different symbols all resolve correctly") {
+    void* sym_printf = hp::find_symbol(kLibC, "printf");
+    void* sym_malloc = hp::find_symbol(kLibC, "malloc");
+    void* sym_free   = hp::find_symbol(kLibC, "free");
+    CHECK(sym_printf != nullptr);
+    CHECK(sym_malloc != nullptr);
+    CHECK(sym_free   != nullptr);
+    // All three must be distinct addresses
+    CHECK(sym_printf != sym_malloc);
+    CHECK(sym_printf != sym_free);
+    CHECK(sym_malloc != sym_free);
+    // Addresses match standard libc symbols
+    CHECK(sym_malloc == (void*)&malloc);
+    CHECK(sym_free   == (void*)&free);
+}
+
+TEST_CASE("find_symbol cache stress: 500 lookups across 3 symbols return consistent results") {
+    hp::clear_symbol_cache();
+    void* expected_printf = hp::find_symbol(kLibC, "printf");
+    void* expected_malloc = hp::find_symbol(kLibC, "malloc");
+    void* expected_free   = hp::find_symbol(kLibC, "free");
+    const char* syms[3]   = { "printf", "malloc", "free" };
+    void*       exp[3]    = { expected_printf, expected_malloc, expected_free };
+    for (int i = 0; i < 500; i++) {
+        int idx = i % 3;
+        CHECK(hp::find_symbol(kLibC, syms[idx]) == exp[idx]);
+    }
+}
+
+TEST_CASE("find_symbol miss is cached: second miss call does not crash") {
+    hp::clear_symbol_cache();
+    void* a = hp::find_symbol(kLibC, "__hp_absent_for_cache_test");
+    void* b = hp::find_symbol(kLibC, "__hp_absent_for_cache_test");
+    CHECK(a == nullptr);
+    CHECK(b == nullptr);  // second call hits cached miss, not re-scan
+}
+
