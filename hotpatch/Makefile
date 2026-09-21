@@ -2,17 +2,17 @@ include ../common.mk
 
 all: hotpatch_test libhotpatch_test.$(LIB_EXT) libhotpatch_bench.$(LIB_EXT)
 
-hotpatch_test: hotpatch_test.cpp hotpatch.h slot_descriptors.h
+hotpatch_test: hotpatch_test.cpp hotpatch.h
 	$(CXX) -std=c++17 -O1 -Wall -I.. -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) -o $@ hotpatch_test.cpp
 	@echo "Built: $@"
 
-libhotpatch_test.$(LIB_EXT): hotpatch_test.cpp hotpatch.h slot_descriptors.h
+libhotpatch_test.$(LIB_EXT): hotpatch_test.cpp hotpatch.h
 	$(CXX) -std=c++17 -O1 -Wall $(LIB_FLAGS) \
 	    -I.. -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) \
 	    -DHOTPATCH_TEST_AGENT \
 	    -o $@ hotpatch_test.cpp
 
-libhotpatch_bench.$(LIB_EXT): hotpatch_bench.cpp hotpatch.h slot_descriptors.h
+libhotpatch_bench.$(LIB_EXT): hotpatch_bench.cpp hotpatch.h
 	$(CXX) -std=c++17 -O2 -Wall $(LIB_FLAGS) \
 	    -I.. -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) \
 	    -o $@ hotpatch_bench.cpp
