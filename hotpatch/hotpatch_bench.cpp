@@ -1,6 +1,9 @@
 /*
  * hotpatch_bench.cpp — benchmark find_symbol cold vs cached, find_vtable_slot, scan_vtable_base.
  * Build and run: make -C hotpatch bench
+ *
+ * Slots use universally-available HotSpot symbols (Thread, VMThread) so the
+ * bench works on any GC configuration (G1, ZGC, Shenandoah, etc.).
  */
 
 #include "hotpatch.h"
@@ -9,31 +12,19 @@
 #include <cstring>
 #include <ctime>
 
-// ── Inline slot array (replaces deleted slot_descriptors.h) ──────────────────
-// A representative sample of slots from multiple subsystems for benchmarking.
-
 static const hp::VtableSlot BENCH_SLOTS[] = {
     { "libjvm", "__ZTV10JavaThread",
       "__ZNK6Thread28is_hidden_from_external_viewEv",
-      "JavaThread::is_hidden_from_external_view()" },
+      "Thread::is_hidden_from_external_view()" },
     { "libjvm", "__ZTV10JavaThread",
       "__ZNK10JavaThread4nameEv",
       "JavaThread::name()" },
-    { "libjvm", "__ZTV15G1CollectedHeap",
-      "__ZN15G1CollectedHeap7collectEN7GCCause5CauseE",
-      "G1CollectedHeap::collect(GCCause::Cause)" },
-    { "libjvm", "__ZTV15G1CollectedHeap",
-      "__ZN15G1CollectedHeap18do_full_collectionEb",
-      "G1CollectedHeap::do_full_collection(bool)" },
-    { "libjvm", "__ZTV25VM_G1CollectForAllocation",
-      "__ZN25VM_G1CollectForAllocation4doitEv",
-      "VM_G1CollectForAllocation::doit()" },
-    { "libjvm", "__ZTV16VM_G1CollectFull",
-      "__ZN16VM_G1CollectFull4doitEv",
-      "VM_G1CollectFull::doit()" },
-    { "libjvm", "__ZTV10G1EdenPool",
-      "__ZN10G1EdenPool16get_memory_usageEv",
-      "G1EdenPool::get_memory_usage()" },
+    { "libjvm", "__ZTV8VMThread",
+      "__ZN8VMThread18evaluate_operationEP12VM_Operation",
+      "VMThread::evaluate_operation(VM_Operation*)" },
+    { "libjvm", "__ZTV8VMThread",
+      "__ZN8VMThread13inner_executeEP12VM_Operation",
+      "VMThread::inner_execute(VM_Operation*)" },
 };
 
 static constexpr int N_BENCH_SLOTS = (int)(sizeof(BENCH_SLOTS) / sizeof(BENCH_SLOTS[0]));
@@ -46,7 +37,7 @@ static long long now_ns() {
 
 static void print_sep() { fprintf(stdout, "─────────────────────────────────────────\n"); }
 
-static void sort5(long long* t) {  // insertion sort, 5 elements
+static void sort5(long long* t) {
     for (int i = 1; i < 5; i++) {
         long long v = t[i]; int j = i - 1;
         while (j >= 0 && t[j] > v) { t[j+1] = t[j]; j--; }
@@ -92,7 +83,6 @@ static void bench_cached() {
 
     int saved = hp::g_log_level; hp::g_log_level = 0;
 
-    // prime cache
     hp::clear_symbol_cache();
     for (int i = 0; i < N_BENCH_SLOTS; i++) {
         hp::find_symbol(BENCH_SLOTS[i].lib, BENCH_SLOTS[i].vtable_sym);
@@ -115,9 +105,6 @@ static void bench_cached() {
     int total = ITERS * n;
     fprintf(stdout, "  %.1f ns/call  (%d calls, total %.2f ms)\n",
             (double)elapsed/total, total, elapsed/1e6);
-    fprintf(stdout, "  Speedup vs cold: ~%.0fx\n",
-            // re-use cold median from bench_cold_serial if available, else estimate
-            (251.0 * 1000.0) / ((double)elapsed / total));
 }
 
 // ── [3] find_vtable_slot cold: find_symbol × 2 + vtable scan ─────────────────
