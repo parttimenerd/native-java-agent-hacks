@@ -66,7 +66,7 @@ Level is resolved in this priority order (highest wins):
 - Every `InlinePatch` reverted: symbol name, original bytes restored
 - Every `InstanceVtablePatch` applied: object address, slot, replacement
 - `AgentContext` init summary: agent name, JVM version string, number of patches
-- `AgentContext` VMDeath: patches reverted, on_death callbacks fired
+- `AgentContext` VMDeath: patches reverted
 - Slot auto-recovery: old slot → new slot (already logged today, stays at info)
 
 **debug**
@@ -160,9 +160,6 @@ auto& p2 = ctx.patch_inline<MillisFn>("libjvm", "_ZN2os...", my_hook2);
 // Register JNI native methods (optional)
 ctx.natives("Lcom/example/Agent;", kNativeMethods, kNativeCount);
 
-// Register cleanup callback fired at VMDeath before revert_all (optional)
-ctx.on_death([] { /* flush buffers, close fds */ });
-
 if (!ctx.ok()) {
     // ctx.error_message() → first failure reason as std::string_view
     return JNI_ERR;  // ~AgentContext reverts all successfully-applied patches
@@ -177,7 +174,7 @@ Rules:
 - **`ok()` returns false if any patch failed.**
 - **`error_message()` returns the first failure reason** as `std::string_view` (empty if `ok()`).
 - **`~AgentContext` reverts all active patches** unconditionally.
-- **`on_death` callbacks fire before `revert_all`** at VMDeath.
+- No `on_death` callback — agents use JVMTI `VMDeath` directly for cleanup, which is the right place.
 
 `commit()` is removed — patches apply immediately when registered.
 
@@ -303,8 +300,6 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 - `AgentContext` destructor reverts all active patches when `ok()`: same — destructor always reverts.
 - `AgentContext::patch_vtable<Fn>` returns reference: `p.orig` is non-null and callable.
 - `AgentContext::patch_vtable<Fn>` type-safety: `static_assert` fires for non-function-pointer replacement (compile-time test, verified in comments).
-- `AgentContext::on_death` callback fires before revert_all: patched function still active when callback runs.
-- `AgentContext::on_death` with multiple callbacks: all fire in registration order.
 - Two sequential `AgentContext` objects in the same scope: second applies its patches cleanly after first is destroyed.
 - `AgentContext` with zero patches: `ok()` true, `error_message()` empty, destruction is a no-op.
 
@@ -354,16 +349,14 @@ Each `test_*.cpp` (except `test_agent.cpp`) compiles to both standalone and agen
 **test_agent_context.cpp (agent section)**
 - `AgentContext` with one vtable + one inline patch, both succeed: `ok()` true, both intercepts fire.
 - `AgentContext` with deliberately bad symbol: `ok()` false, `error_message()` non-empty, good patch reverted by destructor.
-- `AgentContext` revert_all at VMDeath: all patched functions restored before JVM exits.
+- `AgentContext` `revert_all()` called from JVMTI VMDeath: all patched functions restored before JVM exits.
 
 **test_logging.cpp (agent section)**
 - `log_patch_inventory()` called after `AgentContext` construction: output contains all applied patches with correct symbols and addresses.
 - `HOTPATCH_LOG=trace` env var: symbol scan trace messages appear in stderr (verified by grep on captured output).
 
 **test_agent.cpp (agent-mode only)**
-- Full lifecycle: construct `AgentContext`, register patches, check `ok()`, revert_all at VMDeath: no errors.
-- `on_death` callback fires before revert_all (ordering verified by flag): patched function still active inside callback.
-- Multiple `on_death` callbacks: all fire in registration order before revert_all.
+- Full lifecycle: construct `AgentContext`, register patches, check `ok()`, `revert_all()` called from JVMTI VMDeath: no errors.
 - `AgentContext::natives()` registers JNI methods: Java code can call the registered native after `ok()`.
 - Deferred patching from VMInit callback: `patch_vtable` called inside JVMTI VMInit fires correctly; `ok()` reflects result; VMDeath reverts cleanly.
 - `patch_vtable` `orig` called from within the hook on a live JVM: returns correct original result, no crash.
