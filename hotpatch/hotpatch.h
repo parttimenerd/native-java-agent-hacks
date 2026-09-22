@@ -1718,6 +1718,7 @@ struct InstanceVtablePatch : detail::PatchBase {
     void**  fake_vtable_alloc_ = nullptr;
 
     ~InstanceVtablePatch() {
+        revert();  // restore vptr before freeing the fake vtable
         free(fake_vtable_alloc_);
         fake_vtable       = nullptr;
         fake_vtable_alloc_ = nullptr;
