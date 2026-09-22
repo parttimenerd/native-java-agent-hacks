@@ -16,12 +16,25 @@ struct MethodEntryOffsets {
 
 using resolve_jmethod_id_fn = void* (*)(void* /*jmethodID*/);
 
+// Candidates for the jmethodID -> Method* resolver, tried in order:
+//
+//   Method::checked_resolve_jmethod_id  — asserts validity, preferred.
+//   Method::resolve_jmethod_id          — unchecked fallback.
+//
+// Each appears twice: once with the macOS/Darwin double-underscore prefix
+// (__ZN...) and once with the Linux single-underscore prefix (_ZN...).
+//
+// Known gaps:
+//   temurin 21 Linux — neither symbol is exported from libjvm.so.
+//   The function exists in the JDK source but the build strips or hides it.
+//   find_resolve_jmethod_id() returns nullptr on those builds; callers must
+//   treat that as a graceful skip, not a fatal error.
 inline const char* const* resolve_jmethod_id_symbol_candidates(size_t& count) {
     static constexpr const char* kResolverSymbols[] = {
-        "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID",
-        "_ZN6Method26checked_resolve_jmethod_idEP10_jmethodID",
-        "__ZN6Method19resolve_jmethod_idEP10_jmethodID",
-        "_ZN6Method19resolve_jmethod_idEP10_jmethodID",
+        "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID",  // macOS
+        "_ZN6Method26checked_resolve_jmethod_idEP10_jmethodID",   // Linux
+        "__ZN6Method19resolve_jmethod_idEP10_jmethodID",          // macOS fallback
+        "_ZN6Method19resolve_jmethod_idEP10_jmethodID",           // Linux fallback
     };
     count = sizeof(kResolverSymbols) / sizeof(kResolverSymbols[0]);
     return kResolverSymbols;
