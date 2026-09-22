@@ -82,8 +82,10 @@ static constexpr int THIS_OFFSET_SERVICE    = 16;  // JfrSafepointWriteVMOperati
 
 using chunk_path_fn    = const char* (*)(void* chunk);
 using chunkwriter_fn   = void* (*)();          // JfrRepository::chunkwriter()
+using repository_fn    = void* (*)();          // JfrRepository::instance()
 static chunk_path_fn   g_chunk_path     = nullptr;
 static chunkwriter_fn  g_chunkwriter_fn = nullptr;
+static repository_fn   g_repository_fn  = nullptr;
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -572,6 +574,7 @@ static bool scan_jfr_dir(const char* dir) {
 static bool scan_tmpdir_for_jfr() {
     char pid_sfx[32];
     snprintf(pid_sfx, sizeof(pid_sfx), "_%d", (int)getpid());
+    HP_INFO("jfr-gz-writer: fallback: scanning for PID suffix '%s'", pid_sfx);
 
     const char* bases[] = { getenv("TMPDIR"), "/tmp", "/private/tmp", nullptr };
     for (int i = 0; bases[i]; ++i) {
@@ -584,6 +587,7 @@ static bool scan_tmpdir_for_jfr() {
         size_t bl = strlen(b);
         if (bl > 1 && b[bl - 1] == '/') b[--bl] = '\0';
 
+        HP_INFO("jfr-gz-writer: fallback: scanning base: %s", b);
         DIR* d = opendir(b);
         if (!d) continue;
 
@@ -616,7 +620,19 @@ static void fallback_compress() {
             }
         }
     }
-    // Strategy 2: find the JFR temp directory for this PID.
+
+    // Strategy 2: use JfrRepository::instance() to find the recording directory.
+    if (g_repository_fn) {
+        void* repo = g_repository_fn();
+        if (repo) {
+            const char* repo_path = *(const char**)repo;  // path at offset 0
+            HP_INFO("jfr-gz-writer: fallback: repository path: %s",
+                    repo_path ? repo_path : "(null)");
+            if (repo_path && repo_path[0] && scan_jfr_dir(repo_path)) return;
+        }
+    }
+
+    // Strategy 3: scan $TMPDIR for the JFR-managed temp directory.
     if (!scan_tmpdir_for_jfr())
         HP_ERR("jfr-gz-writer: fallback: no JFR chunk found — output will be empty");
 }
@@ -748,7 +764,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     // JfrRepository::chunkwriter() — used in shutdown fallback.
     g_chunkwriter_fn = (chunkwriter_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository11chunkwriterEv");
     if (!g_chunkwriter_fn)
-        HP_INFO("jfr-gz-writer: JfrRepository::chunkwriter not found — shutdown fallback disabled");
+        HP_INFO("jfr-gz-writer: JfrRepository::chunkwriter not found — fallback strategy 1 disabled");
+
+    // JfrRepository::instance() — used to find recording directory in fallback.
+    g_repository_fn = (repository_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository8instanceEv");
+    if (!g_repository_fn)
+        HP_INFO("jfr-gz-writer: JfrRepository::instance not found — fallback strategy 2 disabled");
 
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
