@@ -6,6 +6,8 @@ BUILD_DIR := build
 
 all: $(BUILD_DIR)/Makefile
 	$(MAKE) -C $(BUILD_DIR)
+	@cp $(BUILD_DIR)/hotpatch_agent_tests.$(LIB_EXT) libhotpatch_test.$(LIB_EXT)
+	@cp $(BUILD_DIR)/libhotpatch_bench.$(LIB_EXT)    libhotpatch_bench.$(LIB_EXT) 2>/dev/null || true
 
 $(BUILD_DIR)/Makefile:
 	cmake -B $(BUILD_DIR) -S .

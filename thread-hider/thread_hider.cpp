@@ -48,6 +48,15 @@ static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_hidden_threads;
 
 static bool replacement_is_hidden(void* /*self*/) { return true; }
 
+// is_hidden_from_external_view is defined on Thread (base class), not JavaThread.
+// Use VtableSlot with the mangled symbol so the scan finds it via address match.
+static const hp::VtableSlot k_is_hidden_slot = {
+    "libjvm",
+    "__ZTV10JavaThread",
+    "__ZNK6Thread28is_hidden_from_external_viewEv",
+    "Thread::is_hidden_from_external_view()"
+};
+
 // ---------------------------------------------------------------------------
 // JVMTI helper: resolve jthread → native JavaThread*
 // ---------------------------------------------------------------------------
@@ -77,7 +86,7 @@ static bool hide_thread(void* native_thread) {
     if (g_hidden_threads.count(key)) return true;
 
     auto* patch = new hp::InstanceVtablePatch();
-    if (!patch->apply(native_thread, HP_SLOT(JavaThread, is_hidden_from_external_view),
+    if (!patch->apply(native_thread, k_is_hidden_slot,
                       (void*)replacement_is_hidden)) {
         delete patch;
         return false;

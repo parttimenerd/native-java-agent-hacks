@@ -82,6 +82,72 @@ static void test_method_entry_resolver_symbol() {
     report("method_entry_patch: resolve_jmethod_id variant resolves under libjvm", true);
 }
 
+// Canonical slot descriptors: verify against the live JVM at agent-load time.
+// Uses VtableSlot (mangled-name address scan) for methods whose class ownership
+// differs from the vtable owner (e.g. Thread::is_hidden_from_external_view
+// in the JavaThread vtable), and SlotSpec (demangled-name scan) for the rest.
+static void test_all_slot_descriptors() {
+    // VtableSlot entries (mangled symbol → vtable address scan)
+    static const hp::VtableSlot k_vs[] = {
+        { "libjvm", "__ZTV10JavaThread",
+          "__ZNK6Thread28is_hidden_from_external_viewEv",
+          "JavaThread::is_hidden_from_external_view()" },
+        { "libjvm", "__ZTV10JavaThread",
+          "__ZNK10JavaThread4nameEv",
+          "JavaThread::name()" },
+    };
+
+    // SlotSpec entries (demangled class::method name scan)
+    static const hp::SlotSpec k_ss[] = {
+        { "libjvm", "VM_G1CollectForAllocation", "doit", nullptr },
+        { "libjvm", "VM_G1CollectFull",          "doit", nullptr },
+        { "libjvm", "ThreadDumpDCmd",             "execute", nullptr },
+        { "libjvm", "ThreadDumpToFileDCmd",       "execute", nullptr },
+        { "libjvm", "G1CollectedHeap",            "do_full_collection", nullptr },
+        { "libjvm", "defaultStream",              "write", nullptr },
+        { "libjvm", "VM_Operation",               "doit_prologue", nullptr },
+        { "libjvm", "VM_Operation",               "doit_epilogue", nullptr },
+        { "libjvm", "SuspendThreadHandshake",     "do_thread", nullptr },
+        { "libjvm", "SystemGCDCmd",               "execute", nullptr },
+        { "libjvm", "HeapDumpDCmd",               "execute", nullptr },
+        { "libjvm", "JfrStartFlightRecordingDCmd",        "execute", nullptr },
+        { "libjvm", "JfrConfigureFlightRecorderDCmd",     "execute", nullptr },
+        { "libjvm", "JfrDumpFlightRecordingDCmd",         "execute", nullptr },
+        { "libjvm", "JfrStopFlightRecordingDCmd",         "execute", nullptr },
+    };
+
+    int checked = 0, failed = 0;
+    // suppress find_vtable_slot noise for expected-miss probes
+    int saved_log = hp::g_log_level;
+
+    for (const auto& s : k_vs) {
+        int slot = hp::find_vtable_slot(s);
+        bool ok = (slot >= 0);
+        if (ok) fprintf(stderr, "  OK:   %s at slot %d\n", s.description, slot);
+        else    fprintf(stderr, "  FAIL: %s not found\n", s.description);
+        checked++; if (!ok) failed++;
+    }
+    for (const auto& s : k_ss) {
+        int slot = hp::find_vtable_slot(s);
+        bool ok = (slot >= 0);
+        if (ok) {
+            // build a display string: class_name::method_name(...)
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s::%s(...)", s.class_name, s.method_name);
+            fprintf(stderr, "  OK:   %s at slot %d\n", buf, slot);
+        } else {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s::%s", s.class_name, s.method_name);
+            fprintf(stderr, "  FAIL: %s not found\n", buf);
+        }
+        checked++; if (!ok) failed++;
+    }
+    hp::g_log_level = saved_log;
+
+    fprintf(stderr, "  %d slot(s) checked, %d failure(s)\n", checked, failed);
+    report("test_all_slot_descriptors", failed == 0);
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Agent_OnLoad(JavaVM* vm, char* options, void*) {
     jvmtiEnv* jvmti = nullptr;
@@ -95,6 +161,7 @@ Agent_OnLoad(JavaVM* vm, char* options, void*) {
     test_agent_context_lifecycle();
     test_bad_symbol();
     test_method_entry_resolver_symbol();
+    test_all_slot_descriptors();
 
     int total = g_pass + g_fail;
     fprintf(stderr, "=== %d/%d passed ===\n", (int)g_pass, total);
