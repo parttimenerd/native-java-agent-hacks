@@ -117,6 +117,7 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/, jthread /*t
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
     g_g1_patch.revert();
     g_ctx.revert_all();
+    g_ctx.release();  // disarm destructor — static destruction order is undefined
     HP_INFO("VMDeath — vtables restored");
 }
 
