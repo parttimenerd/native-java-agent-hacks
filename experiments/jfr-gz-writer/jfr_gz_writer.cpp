@@ -447,7 +447,6 @@ static void hooked_cw_close(void* self) {
 }
 
 static void hooked_write_doit(void* self) {
-    HP_INFO("jfr-gz-writer: hooked_write_doit called (self=%p)", self);
     // Capture fd and path BEFORE calling original — safepoint_write() closes
     // the chunk (fd → -1) before returning, so enqueue must happen first.
     void* cw = get_chunk_writer(self);
@@ -478,7 +477,6 @@ static void hooked_write_doit(void* self) {
 }
 
 static void hooked_clear_doit(void* self) {
-    HP_INFO("jfr-gz-writer: hooked_clear_doit called (self=%p)", self);
     if (g_orig_clear_doit) g_orig_clear_doit(self);
     signal_compressor();
 }
