@@ -16,7 +16,6 @@ public class Demo {
         Files.deleteIfExists(gzPath);
 
         Recording rec = new Recording();
-        rec.setToDisk(true);  // write chunks to disk periodically, not only on close
         rec.start();
 
         long sink = 0;
@@ -28,9 +27,6 @@ public class Demo {
         System.out.println("load done sink=" + sink);
 
         rec.stop();
-        // Give JFR's safepoint write VM-op time to fire and the compressor
-        // thread time to compress the closed chunk before we validate.
-        Thread.sleep(500);
         rec.close();
 
         // Poll until the gz appears — the compressor thread writes it
