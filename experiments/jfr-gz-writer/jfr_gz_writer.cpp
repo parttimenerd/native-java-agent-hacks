@@ -633,8 +633,37 @@ static void fallback_compress() {
     }
 
     // Strategy 3: scan $TMPDIR for the JFR-managed temp directory.
-    if (!scan_tmpdir_for_jfr())
-        HP_ERR("jfr-gz-writer: fallback: no JFR chunk found — output will be empty");
+    if (scan_tmpdir_for_jfr()) return;
+
+    // Strategy 4: if output= ends in .gz, strip the suffix to find the raw
+    // .jfr path that JFR may have written as filename= on the command line.
+    if (g_output_path[0]) {
+        size_t n = strlen(g_output_path);
+        if (n > 3 && strcmp(g_output_path + n - 3, ".gz") == 0) {
+            char raw[MAXPATHLEN];
+            snprintf(raw, sizeof(raw), "%s", g_output_path);
+            raw[n - 3] = '\0';  // strip ".gz"
+            struct stat st;
+            if (stat(raw, &st) == 0 && st.st_size >= 4) {
+                HP_INFO("jfr-gz-writer: fallback: compressing JFR output file: %s", raw);
+                int fd = open(raw, O_RDONLY);
+                if (fd >= 0) {
+                    CompressTask task;
+                    task.cw_fd_ptr = nullptr;
+                    task.dup_fd    = fd;
+                    snprintf(task.jfr_path, sizeof(task.jfr_path), "%s", raw);
+                    snprintf(task.out_path,  sizeof(task.out_path),  "%s", g_output_path);
+                    compress_chunk(&task);
+                    if (g_total_chunks > 0) {
+                        unlink(raw);  // delete raw .jfr after compressing
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    HP_ERR("jfr-gz-writer: fallback: no JFR chunk found — output will be empty");
 }
 
 // ── install / uninstall ───────────────────────────────────────────────────────
@@ -698,6 +727,30 @@ static void uninstall() {
         double saving = 100.0 - ratio;
         HP_INFO("jfr-gz-writer: session total — %d chunks, %lld → %lld B, %.1f%% (%.1f%% saved)",
                 g_total_chunks, g_total_raw_bytes, g_total_cmp_bytes, ratio, saving);
+
+        // If output= ends in .gz/.zst, the JFR filename= output file may still
+        // exist alongside our compressed file.  Delete it so only the compressed
+        // output remains on disk.
+        if (g_output_path[0]) {
+            const char* sfx_gz  = ".gz";
+            const char* sfx_zst = ".zst";
+            size_t n = strlen(g_output_path);
+            const char* sfx = nullptr;
+            size_t slen = 0;
+            if (n > 3 && strcmp(g_output_path + n - 3, sfx_gz) == 0)  { sfx = sfx_gz;  slen = 3; }
+            if (n > 4 && strcmp(g_output_path + n - 4, sfx_zst) == 0) { sfx = sfx_zst; slen = 4; }
+            (void)sfx;
+            if (slen > 0) {
+                char raw[MAXPATHLEN];
+                snprintf(raw, sizeof(raw), "%s", g_output_path);
+                raw[n - slen] = '\0';
+                struct stat st;
+                if (stat(raw, &st) == 0) {
+                    HP_INFO("jfr-gz-writer: removing raw JFR output: %s", raw);
+                    unlink(raw);
+                }
+            }
+        }
     }
 
     HP_INFO("jfr-gz-writer: uninstalled");

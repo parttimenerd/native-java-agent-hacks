@@ -27,7 +27,7 @@ Bench.class: Bench.java
 test: libjfr_gz_writer.$(LIB_EXT) Demo.class
 	@rm -f /tmp/jfr-gz-writer-test.jfr /tmp/jfr-gz-writer-test.jfr.gz
 	@java -agentpath:$(CURDIR)/libjfr_gz_writer.$(LIB_EXT)=info,output=/tmp/jfr-gz-writer-test.jfr.gz \
-	  -XX:StartFlightRecording=disk=true,duration=3s,filename=/dev/null \
+	  -XX:StartFlightRecording=disk=true,duration=3s,filename=/tmp/jfr-gz-writer-test.jfr \
 	  -cp . Demo > /tmp/jfr_gz_writer_out.txt 2>&1 \
 	  || { cat /tmp/jfr_gz_writer_out.txt; echo "FAIL: jfr-gz-writer (demo exit)"; exit 1; }
 	@cat /tmp/jfr_gz_writer_out.txt
