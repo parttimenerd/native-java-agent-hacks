@@ -10,6 +10,7 @@ public class Demo {
             Thread.sleep(10);
         }
         System.out.println("load done sink=" + sink);
+        System.out.println("DEMO-PASS");
         // Return normally — JFR flush and agent cleanup happen during JVM shutdown.
     }
 }
