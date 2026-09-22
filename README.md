@@ -2,14 +2,15 @@
 
 > **⚠️ WARNING — DO NOT USE IN PRODUCTION**
 >
-> These agents manipulate undocumented, version-specific JVM internals
-> (vtable slots, private symbols, Metaspace fields) that **will crash your JVM**
-> if the slot numbers, struct offsets, or symbol names differ from the ones
-> verified here. Every offset has been confirmed only on **SapMachine 25 aarch64
-> macOS Sequoia**. On any other JVM build, version, OS, or architecture you are
-> flying blind. This is research code — not a library, not a framework, not
-> production software. If you are not comfortable reading `nm` output, aarch64
-> disassembly, and HotSpot source, stop here.
+> These agents manipulate undocumented JVM internals (vtable slots, private
+> symbols, Metaspace fields) that **will crash your JVM** if symbol names,
+> struct offsets, or vtable layouts differ from what is expected. Vtable slots
+> are now discovered dynamically at load time via demangled symbol scanning
+> (no hardcoded slot numbers), but the symbol names themselves are still
+> version-specific — a refactored or renamed HotSpot class will break a patch
+> silently or fatally. This is research code — not a library, not a framework,
+> not production software. If you are not comfortable reading `nm` output,
+> aarch64/x86_64 disassembly, and HotSpot source, stop here.
 
 Low-level JVM internals manipulation via JVMTI agents.
 Each hack is self-contained in its own directory with a Makefile, a Java demo class, and CI-tested assertions.
@@ -118,19 +119,15 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
 > **Note:** `AgentContext` is only compiled when `<jvmti.h>` is included **before** `"hotpatch/hotpatch.h"`.
 
-### Slot descriptors: `hotpatch/slots/` + per-experiment `slots.h`
+### `HP_SLOT` — human-readable vtable slot descriptors
 
-Each experiment carries a thin `slots.h` next to its `.cpp` that includes only the sub-headers it needs:
+Slots are declared at each call site with the `HP_SLOT` macro — no mangled names, no hardcoded numbers:
 
-```
-experiments/system-gc-guard/slots.h  →  #include "hotpatch/slots/system_gc.h"
-experiments/attach-audit/slots.h     →  #include "hotpatch/slots/system_gc.h"
-                                         #include "hotpatch/slots/heap_dump.h"
-                                         #include "hotpatch/slots/thread_dump.h"
-                                         #include "hotpatch/slots/jfr.h"
+```cpp
+g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit), replacement_fn);
 ```
 
-Sub-headers in `hotpatch/slots/` group descriptors by vtable class (one file per class). The aggregator `hotpatch/slot_descriptors.h` re-exports all 25 slots and is used only by the bulk-verification test in `hotpatch/hotpatch_test.cpp`.
+At load time, `find_vtable_slot()` scans the live vtable and resolves the slot by demangled name. Use `HP_SLOT_ARGS(cls, method, arg_types...)` to disambiguate overloads, or `HP_SLOT_IN(lib, cls, method)` for non-`libjvm` targets.
 
 ---
 
@@ -146,7 +143,7 @@ See [`hotpatch/README.md`](hotpatch/README.md) for the quick-start guide and [`h
 
 ## Agents
 
-Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux amd64 (needs porting: replace Mach-O symbol scan + `vm_protect` with ELF/`mprotect` equivalents) · **🔬** = JVMTI-only, more portable but still JDK-version-specific
+Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux x86_64/aarch64 (vtable patching ported; `mprotect` replaces Mach `vm_protect`) · **🔬** = JVMTI-only, more portable but still JDK-version-specific
 
 | Directory | What it does | Technique | Platform | Fun angle | Useful angle | Risk |
 |---|---|---|---|---|---|---|
@@ -233,21 +230,26 @@ cd heap-watermark-hooks && make test
 
 ---
 
-## Understanding the Vtable Slot Numbers
+## How Vtable Slots Are Found
 
-Slot numbers are JVM-version specific. To verify a slot before using it:
+Slot numbers are discovered at agent load time — nothing is hardcoded. The `HP_SLOT(ClassName, methodName)` macro resolves to a `hp::SlotSpec` at compile time (just strings), and `hp::find_vtable_slot()` at runtime:
+
+1. Looks up the vtable symbol (`__ZTV<N>ClassName`) in the loaded `libjvm` image.
+2. Walks each slot, calls `dladdr` to get the mangled symbol name, and demangles it.
+3. Returns the first slot whose demangled name matches `ClassName::methodName(`.
+
+This means patches survive vtable reorderings between JDK minor versions as long as the class and method names stay the same. If a class is renamed or the method is removed, the patch simply fails at load time with a clear error rather than writing to the wrong slot.
+
+To inspect what slots are present in your `libjvm`:
 
 ```sh
-# Find the vtable symbol
+# List all virtual methods of a class by scanning its vtable
 nm -U $(java -XshowSettings:all -version 2>&1 | grep java.home | awk '{print $3}')/lib/server/libjvm.dylib \
   | grep '__ZTV25VM_G1CollectForAllocation'
 
-# Disassemble the vtable to count slots
-lldb -- /path/to/libjvm.dylib
-(lldb) image lookup -s '__ZTV25VM_G1CollectForAllocation'
+# Or use c++filt to demangle a specific symbol
+echo '__ZN26VM_G1CollectForAllocation4doitEv' | c++filt
 ```
-
-See [hotpatch/README.md](hotpatch/README.md) for the full methodology.
 
 ---
 
