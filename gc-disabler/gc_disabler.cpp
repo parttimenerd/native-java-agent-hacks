@@ -115,10 +115,8 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/, jthread /*t
 }
 
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
-    g_g1_patch.revert();
-    g_g1_patch.release();  // disarm destructor
-    g_ctx.revert_all();
-    g_ctx.release();       // disarm destructor
+    g_g1_patch.shutdown();
+    g_ctx.shutdown();
     HP_INFO("VMDeath — vtables restored");
 }
 
