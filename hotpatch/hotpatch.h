@@ -1740,7 +1740,7 @@ struct InstanceVtablePatch : detail::PatchBase {
     // Single-slot convenience, raw slot number
     bool apply(void* obj, int slot, void* replacement, int nslots = 64) {
         if (!prepare(obj, nslots)) return false;
-        if (!patch_slot(slot, replacement)) { free(fake_vtable); fake_vtable = nullptr; return false; }
+        if (!patch_slot(slot, replacement)) { free(fake_vtable_alloc_); fake_vtable_alloc_ = nullptr; fake_vtable = nullptr; return false; }
         orig = orig_vtable ? orig_vtable[slot] : nullptr;
         commit(obj);
         detail::registry_add(detail::PatchType::Instance, "InstanceVtablePatch",
@@ -1847,9 +1847,9 @@ struct InstanceVtablePatch : detail::PatchBase {
         static_assert(std::is_pointer<Fn>::value, "apply: fn must be a function pointer");
         if (!prepare(obj, slot)) return false;
         int actual = find_vtable_slot(slot);
-        if (actual < 0) { free(fake_vtable); fake_vtable = nullptr; return false; }
+        if (actual < 0) { free(fake_vtable_alloc_); fake_vtable_alloc_ = nullptr; fake_vtable = nullptr; return false; }
         if (orig_vtable && actual < nslots_) orig = orig_vtable[actual];
-        if (!patch_slot(actual, (void*)fn)) { free(fake_vtable); fake_vtable = nullptr; return false; }
+        if (!patch_slot(actual, (void*)fn)) { free(fake_vtable_alloc_); fake_vtable_alloc_ = nullptr; fake_vtable = nullptr; return false; }
         commit(obj);
         detail::registry_add(detail::PatchType::Instance, slot.method_name,
                              vptr_loc_saved_, orig, (void*)fn);
