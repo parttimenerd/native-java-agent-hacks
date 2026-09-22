@@ -21,8 +21,8 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: 21
+          distribution: sapmachine
+          java-version: 25
 
       - name: Configure
         run: cmake -B hotpatch/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -S hotpatch
@@ -39,15 +39,7 @@ jobs:
           cmake --build hotpatch/build-san
           ctest --test-dir hotpatch/build-san -L standalone --output-on-failure
 
-      - name: Agent tests (JDK 21)
-        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 24
-
-      - name: Agent tests (JDK 24)
+      - name: Agent tests (SapMachine 25)
         run: ctest --test-dir hotpatch/build -L agent --output-on-failure
 
   linux-x64:
@@ -60,8 +52,8 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: 21
+          distribution: sapmachine
+          java-version: 25
 
       - name: Configure
         run: cmake -B hotpatch/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -S hotpatch
@@ -78,15 +70,7 @@ jobs:
           cmake --build hotpatch/build-san
           ctest --test-dir hotpatch/build-san -L standalone --output-on-failure
 
-      - name: Agent tests (JDK 21)
-        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 24
-
-      - name: Agent tests (JDK 24)
+      - name: Agent tests (SapMachine 25)
         run: ctest --test-dir hotpatch/build -L agent --output-on-failure
 
   linux-arm64:
@@ -99,8 +83,8 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: 21
+          distribution: sapmachine
+          java-version: 25
 
       - name: Configure
         run: cmake -B hotpatch/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -S hotpatch
@@ -117,13 +101,5 @@ jobs:
           cmake --build hotpatch/build-san
           ctest --test-dir hotpatch/build-san -L standalone --output-on-failure
 
-      - name: Agent tests (JDK 21)
-        run: ctest --test-dir hotpatch/build -L agent --output-on-failure
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 24
-
-      - name: Agent tests (JDK 24)
+      - name: Agent tests (SapMachine 25)
         run: ctest --test-dir hotpatch/build -L agent --output-on-failure
