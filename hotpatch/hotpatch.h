@@ -764,7 +764,6 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
 
     result = ctx.result;
     if (!result) goto not_found;
-    found: ;
 #endif
 
     // Cache and return the found address.
