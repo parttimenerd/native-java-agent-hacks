@@ -79,8 +79,10 @@ static constexpr int THIS_OFFSET_SERVICE    = 16;  // JfrSafepointWriteVMOperati
 
 // ── JfrChunk::path() function pointer ────────────────────────────────────────
 
-using chunk_path_fn = const char* (*)(void* chunk);
-static chunk_path_fn g_chunk_path = nullptr;
+using chunk_path_fn    = const char* (*)(void* chunk);
+using chunkwriter_fn   = void* (*)();          // JfrRepository::chunkwriter()
+static chunk_path_fn   g_chunk_path     = nullptr;
+static chunkwriter_fn  g_chunkwriter_fn = nullptr;
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -501,6 +503,72 @@ static void hooked_clear_doit(void* self) {
     signal_compressor();
 }
 
+// ── Shutdown fallback ─────────────────────────────────────────────────────────
+//
+// If neither JfrChunkWriter::close nor the safepoint VM-ops fired (e.g. on CI
+// where InlinePatch fails due to Apple Silicon PPL and no periodic rotation
+// occurred), call JfrRepository::chunkwriter() at shutdown to get the closed
+// chunk's path and compress it synchronously.
+//
+// Safety: chunk path strings in JfrChunkState/JfrChunk are C-string pointers
+// stored at known offsets.  They are set at chunk open and not cleared on
+// close — only the fd field is reset to -1.  Calling chunkwriter() while
+// the JfrChunkWriter object is still live (during VMDeath) is safe.
+
+static void fallback_compress_from_repository() {
+    if (!g_chunkwriter_fn) {
+        HP_INFO("jfr-gz-writer: fallback: JfrRepository::chunkwriter not found — cannot compress");
+        return;
+    }
+    void* cw = g_chunkwriter_fn();
+    if (!cw) {
+        HP_ERR("jfr-gz-writer: fallback: JfrRepository::chunkwriter() returned null");
+        return;
+    }
+
+    const char* jfr_path = nullptr;
+
+    // SapMachine 25 / JDK 21+: JfrChunk* at CW+CW_OFFSET_CHUNK_PTR (+80).
+    if (g_chunk_path) {
+        void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
+        if (chunk) jfr_path = g_chunk_path(chunk);
+    }
+    // Older layout: JfrChunkState* at CW+0x50; path = *(char**)state.
+    if (!jfr_path || !jfr_path[0]) {
+        void* chunk_state = *(void**)((uint8_t*)cw + 0x50);
+        if (chunk_state) jfr_path = *(const char**)chunk_state;
+    }
+
+    if (!jfr_path || !jfr_path[0]) {
+        HP_ERR("jfr-gz-writer: fallback: could not determine chunk path from JfrChunkWriter");
+        return;
+    }
+
+    struct stat st;
+    if (stat(jfr_path, &st) != 0 || st.st_size < 4) {
+        HP_ERR("jfr-gz-writer: fallback: chunk file missing/empty: %s", jfr_path);
+        return;
+    }
+
+    char out_path[MAXPATHLEN];
+    make_out_path(jfr_path, out_path, sizeof(out_path));
+    HP_INFO("jfr-gz-writer: fallback: %s → %s (%lld B)", jfr_path, out_path, (long long)st.st_size);
+
+    int fd = open(jfr_path, O_RDONLY);
+    if (fd < 0) {
+        HP_ERR("jfr-gz-writer: fallback: open(%s): %s", jfr_path, strerror(errno));
+        return;
+    }
+
+    // Reuse compress_chunk with a stack-allocated task (no pool needed here).
+    CompressTask task;
+    task.cw_fd_ptr = nullptr;  // fd already closed; we opened a fresh one
+    task.dup_fd    = fd;
+    snprintf(task.jfr_path, sizeof(task.jfr_path), "%s", jfr_path);
+    snprintf(task.out_path,  sizeof(task.out_path),  "%s", out_path);
+    compress_chunk(&task);
+}
+
 // ── install / uninstall ───────────────────────────────────────────────────────
 
 static void install() {
@@ -548,6 +616,13 @@ static void uninstall() {
     g_orig_cw_close   = nullptr;
     g_orig_write_doit = nullptr;
     g_orig_clear_doit = nullptr;
+
+    // If no chunks were compressed via hooks (InlinePatch failed on PPL-protected
+    // system or no safepoint rotation occurred), fall back to reading the chunk
+    // path directly from JfrRepository::chunkwriter().
+    if (g_total_chunks == 0) {
+        fallback_compress_from_repository();
+    }
 
     if (g_total_chunks > 0) {
         double ratio  = (g_total_raw_bytes > 0)
@@ -617,6 +692,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_chunk_path = (chunk_path_fn)hp::find_symbol("libjvm", "__ZNK8JfrChunk4pathEv");
     if (!g_chunk_path)
         HP_INFO("jfr-gz-writer: JfrChunk::path not found — will use F_GETPATH");
+
+    // JfrRepository::chunkwriter() — used in shutdown fallback.
+    g_chunkwriter_fn = (chunkwriter_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository11chunkwriterEv");
+    if (!g_chunkwriter_fn)
+        HP_INFO("jfr-gz-writer: JfrRepository::chunkwriter not found — shutdown fallback disabled");
 
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
