@@ -447,31 +447,33 @@ static void hooked_cw_close(void* self) {
 }
 
 static void hooked_write_doit(void* self) {
-    if (g_orig_write_doit) g_orig_write_doit(self);
-
-    // Belt-and-suspenders: also enqueue from the safepoint write path in case
-    // JfrChunkWriter::close() hook missed the chunk (shouldn't happen, but safe).
+    // Capture fd and path BEFORE calling original — safepoint_write() closes
+    // the chunk (fd → -1) before returning, so enqueue must happen first.
     void* cw = get_chunk_writer(self);
-    if (!cw) return;
-    int* fd_ptr = (int*)((uint8_t*)cw + CW_OFFSET_FD);
-    int  cur_fd = *fd_ptr;
-    if (cur_fd < 0) return;
-
-    char jfr_path[MAXPATHLEN] = {};
-    if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
-        if (g_chunk_path) {
-            void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
-            if (chunk) {
-                const char* p = g_chunk_path(chunk);
-                if (p && *p) snprintf(jfr_path, sizeof(jfr_path), "%s", p);
+    if (cw) {
+        int* fd_ptr = (int*)((uint8_t*)cw + CW_OFFSET_FD);
+        int  cur_fd = *fd_ptr;
+        if (cur_fd >= 0) {
+            char jfr_path[MAXPATHLEN] = {};
+            if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
+                if (g_chunk_path) {
+                    void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
+                    if (chunk) {
+                        const char* p = g_chunk_path(chunk);
+                        if (p && *p) snprintf(jfr_path, sizeof(jfr_path), "%s", p);
+                    }
+                }
+            }
+            if (jfr_path[0]) {
+                char out_path[MAXPATHLEN];
+                make_out_path(jfr_path, out_path, sizeof(out_path));
+                enqueue_chunk(fd_ptr, cur_fd, jfr_path, out_path);
             }
         }
     }
-    if (!jfr_path[0]) return;
 
-    char out_path[MAXPATHLEN];
-    make_out_path(jfr_path, out_path, sizeof(out_path));
-    enqueue_chunk(fd_ptr, cur_fd, jfr_path, out_path);
+    if (g_orig_write_doit) g_orig_write_doit(self);  // closes fd → -1
+    signal_compressor();
 }
 
 static void hooked_clear_doit(void* self) {
