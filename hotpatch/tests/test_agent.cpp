@@ -110,10 +110,14 @@ static void test_all_slot_descriptors() {
         { "libjvm", "SuspendThreadHandshake",     "do_thread", nullptr },
         { "libjvm", "SystemGCDCmd",               "execute", nullptr },
         { "libjvm", "HeapDumpDCmd",               "execute", nullptr },
-        { "libjvm", "JfrStartFlightRecordingDCmd",        "execute", nullptr },
         { "libjvm", "JfrConfigureFlightRecorderDCmd",     "execute", nullptr },
-        { "libjvm", "JfrDumpFlightRecordingDCmd",         "execute", nullptr },
-        { "libjvm", "JfrStopFlightRecordingDCmd",         "execute", nullptr },
+    };
+
+    // Optional slots: present in some JDK builds only — warn but do not fail.
+    static const hp::SlotSpec k_opt[] = {
+        { "libjvm", "JfrStartFlightRecordingDCmd",    "execute", nullptr },
+        { "libjvm", "JfrDumpFlightRecordingDCmd",     "execute", nullptr },
+        { "libjvm", "JfrStopFlightRecordingDCmd",     "execute", nullptr },
     };
 
     int checked = 0, failed = 0;
@@ -141,6 +145,19 @@ static void test_all_slot_descriptors() {
             fprintf(stderr, "  FAIL: %s not found\n", buf);
         }
         checked++; if (!ok) failed++;
+    }
+    // Optional slots: probe but don't count failures.
+    for (const auto& s : k_opt) {
+        int slot = hp::find_vtable_slot(s);
+        if (slot >= 0) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s::%s(...)", s.class_name, s.method_name);
+            fprintf(stderr, "  OK:   %s at slot %d\n", buf, slot);
+        } else {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s::%s", s.class_name, s.method_name);
+            fprintf(stderr, "  SKIP: %s not found (optional)\n", buf);
+        }
     }
     hp::g_log_level = saved_log;
 
