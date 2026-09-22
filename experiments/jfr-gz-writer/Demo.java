@@ -15,9 +15,8 @@ public class Demo {
         Files.deleteIfExists(jfrPath);
         Files.deleteIfExists(gzPath);
 
-        // Start a recording and run for at least 2 s so JFR's periodic chunk
-        // flush fires at least once (default interval: 1 s).
         Recording rec = new Recording();
+        rec.setToDisk(true);  // write chunks to disk periodically, not only on close
         rec.start();
 
         long sink = 0;
@@ -29,13 +28,13 @@ public class Demo {
         System.out.println("load done sink=" + sink);
 
         rec.stop();
+        // Give JFR's safepoint write VM-op time to fire and the compressor
+        // thread time to compress the closed chunk before we validate.
+        Thread.sleep(500);
         rec.close();
 
-        // The agent compresses on VMDeath (after main returns), but we need
-        // to validate inside this process.  Poll until the gz appears — the
-        // agent's uninstall() runs concurrently in the shutdown sequence and
-        // writes the file before the JVM fully exits.
-        // We poll up to 5 s with 50 ms steps.
+        // Poll until the gz appears — the compressor thread writes it
+        // shortly after the chunk fd is closed (within ~50 ms).
         for (int i = 0; i < 100 && !Files.exists(gzPath); i++)
             Thread.sleep(50);
 
