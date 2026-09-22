@@ -32,7 +32,7 @@ test: libjfr_gz_writer.$(LIB_EXT) Demo.class
 	  || { cat /tmp/jfr_gz_writer_out.txt; echo "FAIL: jfr-gz-writer (demo exit)"; exit 1; }
 	@cat /tmp/jfr_gz_writer_out.txt
 	@# Validate: no raw .jfr file, .gz must exist and contain valid JFR data.
-	@python3 -c "import sys,os,gzip; gz='/tmp/jfr-gz-writer-test.jfr.gz'; raw='/tmp/jfr-gz-writer-test.jfr'; (os.path.exists(raw) and os.path.getsize(raw) > 512) and (print('FAIL: raw .jfr present') or sys.exit(1)); (not os.path.exists(gz) or os.path.getsize(gz)==0) and (print('FAIL: .gz missing/empty') or sys.exit(1)); h=gzip.open(gz,'rb').read(4); h[:3]!=b'FLR' and (print(f'FAIL: bad JFR magic: {h!r}') or sys.exit(1)); print('PASS: jfr-gz-writer')" || exit 1
+	@python3 $(CURDIR)/validate.py || exit 1
 
 check: test
 
