@@ -6,6 +6,9 @@
  *   Hook JfrSafepointWriteVMOperation::doit (vtable slot 0) via hp::VtablePatch.
  *   Hook JfrSafepointClearVMOperation::doit  (vtable slot 0) via hp::VtablePatch.
  *
+ *   Requires disk-mode recording (e.g. -XX:StartFlightRecording=disk=true,...).
+ *   Memory-mode recordings bypass both safepoint VM operations entirely.
+ *
  *   On Write::doit():
  *     1. Navigate: this→service (+16)→storage (+32)→JfrChunkWriter (+32)
  *     2. Read the current fd at JfrChunkWriter+72.  If fd is valid (≥0), dup()
@@ -18,9 +21,12 @@
  *     complete.  Signal the compressor thread via condvar — no polling needed.
  *
  *   Compressor thread (persistent, started at VMInit):
- *     Blocks on pthread_cond_timedwait (50 ms timeout to catch the final chunk
- *     from rec.close(), which does not trigger Clear::doit).  On wake: drains
- *     the task queue, compressing each closed chunk in order.
+ *     Blocks on pthread_cond_timedwait (50 ms timeout).  On wake: drains the
+ *     task queue, compressing each closed chunk in order.
+ *
+ * Note: JfrChunkWriter::close() is also attempted via InlinePatch as belt-and-
+ * suspenders, but this fails on macOS arm64 where PPL blocks __TEXT patching of
+ * JDK libraries.  The vtable hooks are the primary (and sufficient) path.
  *
  * JfrChunkWriter layout verified by disassembly of SapMachine 25 aarch64:
  *   +0:  char*    buf_base
