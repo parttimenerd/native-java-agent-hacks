@@ -525,6 +525,7 @@ static void fallback_compress_from_repository() {
         HP_ERR("jfr-gz-writer: fallback: JfrRepository::chunkwriter() returned null");
         return;
     }
+    HP_INFO("jfr-gz-writer: fallback: cw=%p chunk*=%p", cw, *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR));
 
     const char* jfr_path = nullptr;
 
