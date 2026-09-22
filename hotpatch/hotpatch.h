@@ -1361,7 +1361,18 @@ inline std::string make_vtable_sym(const char* class_name) {
 }
 
 // Forward declaration for the ASan query API — needed at file scope, not inside a function.
-#if (defined(__has_feature) && __has_feature(address_sanitizer)) || defined(__SANITIZE_ADDRESS__)
+// GCC defines __SANITIZE_ADDRESS__; clang uses __has_feature(address_sanitizer).
+// We cannot write both in a single #if because GCC does not define __has_feature
+// as a macro and will error on __has_feature(...) in a preprocessor expression.
+#ifdef __has_feature
+#  if __has_feature(address_sanitizer)
+#    define HP_ASAN_ACTIVE_ 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(HP_ASAN_ACTIVE_)
+#  define HP_ASAN_ACTIVE_ 1
+#endif
+#ifdef HP_ASAN_ACTIVE_
 extern "C" int __asan_address_is_poisoned(const void*);
 #endif
 
@@ -1400,7 +1411,7 @@ inline int vtable_nslots(const char* lib, const char* vtable_sym, int max_scan =
     }
     for (int i = 0; i < max_scan; i++) {
         if (!detail::is_readable(base + i)) break;
-#if (defined(__has_feature) && __has_feature(address_sanitizer)) || defined(__SANITIZE_ADDRESS__)
+#ifdef HP_ASAN_ACTIVE_
         // Under ASan, reads past a symbol's true end are poisoned even if page-readable.
         // Use the ASan query API to avoid false-positive overflow reports.
         if (__asan_address_is_poisoned(base + i)) break;
