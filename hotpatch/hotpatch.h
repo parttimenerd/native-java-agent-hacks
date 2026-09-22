@@ -14,9 +14,11 @@
  *     hp::scan_vtable_base(...)       — low-level scan helper (for testing)
  *     hp::vtable_nslots(lib, sym)     — measure vtable entry count from loaded image
  *     hp::demangle(sym)               — Itanium demangler (abi::__cxa_demangle wrapper)
+ *     hp::FnSpec                      — descriptor for a non-virtual function (no mangling needed)
+ *     hp::find_fn_by_demangled(spec)  — locate a non-virtual function by demangled name
  *  4. hp::AgentContext                — RAII patch factory; owns and reverts all patches
  *     ag.patch_vtable(HP_SLOT(...), fn)  — patch a shared vtable slot (all instances)
- *     ag.patch_inline<Fn>(...)        — overwrite a non-virtual function
+ *     ag.patch_inline(HP_FN(...), fn)    — overwrite a non-virtual function (no mangling needed)
  *     ag.patch_instance_vtable(...)   — redirect one object's virtual dispatch
  *  5. hp::log_patch_inventory()       — dump active patches to log
  *  6. hp::parse_log_level(options)    — parse log level from agent options string
@@ -32,6 +34,7 @@
  *
  *      using DoitFn = void(*)(void*);
  *      auto& p = g_ctx.patch_vtable(HP_SLOT(ClassName, doit), (DoitFn)my_doit_hook);
+ *      auto& q = g_ctx.patch_inline(HP_FN(SomeClass, close), my_close_hook);
  *      if (!g_ctx.ok()) {
  *          fprintf(stderr, "hotpatch failed: %s\n", g_ctx.error_message().data());
  *          return JNI_ERR;
@@ -45,11 +48,16 @@
  *      return JNI_OK;
  *  }
  *
- * HP_SLOT macros
- * ──────────────
+ * HP_SLOT macros (virtual dispatch)
+ * ──────────────────────────────────
  *  HP_SLOT(ClassName, method)           — libjvm, match first overload
  *  HP_SLOT_ARGS(ClassName, method, ...) — libjvm, disambiguate by arg types
  *  HP_SLOT_IN(lib, ClassName, method)   — explicit library (for non-libjvm targets)
+ *
+ * HP_FN macros (non-virtual / inline-patch)
+ * ──────────────────────────────────────────
+ *  HP_FN(ClassName, method)             — libjvm, locate by demangled name
+ *  HP_FN_IN(lib, ClassName, method)     — explicit library
  *
  * Per-instance vtable patch (InstanceVtablePatch)
  * ─────────────────────────────────────────────────
@@ -1509,6 +1517,170 @@ inline int find_vtable_slot(const SlotSpec& s, int max_scan = 512) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
+ * FnSpec — human-readable descriptor for a non-virtual (free or member) function.
+ *
+ * Analogous to SlotSpec but for inline (non-virtual) functions. No mangled
+ * symbol name required — find_fn_by_demangled() locates the function at runtime
+ * by scanning the loaded image and matching the demangled prefix
+ * "class_name::method_name(".
+ *
+ * Use the HP_FN / HP_FN_IN macros to construct these.
+ */
+struct FnSpec {
+    const char* lib;          // e.g. "libjvm"
+    const char* class_name;   // unmangled class name, e.g. "JfrChunkWriter"
+    const char* method_name;  // unmangled method name, e.g. "close"
+};
+
+/*
+ * find_fn_by_demangled(FnSpec)
+ *
+ * Locate a non-virtual function by demangled name — no mangled symbol needed.
+ * Iterates all exported symbols in the named library and returns the address of
+ * the first one whose demangled name starts with "class_name::method_name(".
+ *
+ * Returns the function address, or nullptr if not found.
+ *
+ * This is O(N) over the exported symbol table of the library and runs once at
+ * agent startup — acceptable cost.
+ */
+inline void* find_fn_by_demangled(const FnSpec& s) {
+    if (!s.lib || !s.class_name || !s.method_name) {
+        HP_ERR("find_fn_by_demangled: null field");
+        return nullptr;
+    }
+    std::string prefix = std::string(s.class_name) + "::" + s.method_name + "(";
+
+#ifdef __APPLE__
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char* img_name = _dyld_get_image_name(i);
+        if (!img_name || !strstr(img_name, s.lib)) continue;
+
+        const mach_header_64* mh = (const mach_header_64*)_dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+
+        const load_command*       lc       = (const load_command*)((char*)mh + sizeof(mach_header_64));
+        const symtab_command*     symtab   = nullptr;
+        const segment_command_64* linkedit = nullptr;
+        for (uint32_t j = 0; j < mh->ncmds; j++) {
+            if (lc->cmdsize == 0) break;
+            if (lc->cmd == LC_SYMTAB)    symtab   = (const symtab_command*)lc;
+            else if (lc->cmd == LC_SEGMENT_64) {
+                const auto* seg = (const segment_command_64*)lc;
+                if (strncmp(seg->segname, "__LINKEDIT", 10) == 0) linkedit = seg;
+            }
+            lc = (const load_command*)((char*)lc + lc->cmdsize);
+        }
+        if (!symtab || !linkedit || symtab->nsyms == 0) continue;
+
+        const char* link_base = (const char*)((uintptr_t)linkedit->vmaddr + (uintptr_t)slide
+                                              - (uintptr_t)linkedit->fileoff);
+        const nlist_64* syms_ptr = (const nlist_64*)(link_base + symtab->symoff);
+        const char*     strtab   = link_base + symtab->stroff;
+
+        for (uint32_t j = 0; j < symtab->nsyms; j++) {
+            const nlist_64& nl = syms_ptr[j];
+            if ((nl.n_type & N_TYPE) != N_SECT) continue;
+            if (nl.n_value == 0) continue;
+            const char* raw = strtab + nl.n_un.n_strx;
+            // Strip leading underscore (Mach-O convention)
+            const char* sname = (raw[0] == '_') ? raw + 1 : raw;
+            std::string dm = demangle(sname);
+            if (dm.find(prefix) == 0) {
+                void* addr = (void*)((uintptr_t)nl.n_value + (uintptr_t)slide);
+                HP_INFO("find_fn_by_demangled: %s::%s found @ %p (%s)",
+                        s.class_name, s.method_name, addr, dm.c_str());
+                return addr;
+            }
+        }
+        break; // found the right image but method not there
+    }
+#else  // Linux: dl_iterate_phdr + DT_GNU_HASH / DT_SYMTAB
+    struct Ctx {
+        const char* lib_substr;
+        std::string prefix;
+        void*       result;
+    };
+    Ctx ctx{ s.lib, prefix, nullptr };
+
+    dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
+        Ctx* c = (Ctx*)data;
+        if (!info->dlpi_name || !strstr(info->dlpi_name, c->lib_substr)) return 0;
+
+        const ElfW(Dyn)* dyn = nullptr;
+        for (int i = 0; i < info->dlpi_phnum; i++) {
+            if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+                dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+                break;
+            }
+        }
+        if (!dyn) return 0;
+
+        const ElfW(Sym)* symtab   = nullptr;
+        const char*      strtab   = nullptr;
+        const uint32_t*  gnu_hash = nullptr;
+        ElfW(Xword)      strsz    = 0;
+        for (const ElfW(Dyn)* d = dyn; d->d_tag != DT_NULL; d++) {
+            switch (d->d_tag) {
+                case DT_SYMTAB:   symtab   = (const ElfW(Sym)*)d->d_un.d_ptr; break;
+                case DT_STRTAB:   strtab   = (const char*)d->d_un.d_ptr;      break;
+                case DT_STRSZ:    strsz    = d->d_un.d_val;                   break;
+                case DT_GNU_HASH: gnu_hash = (const uint32_t*)d->d_un.d_ptr;  break;
+                default: break;
+            }
+        }
+        if (!symtab || !strtab || !gnu_hash) return 0;
+
+        uint32_t nbuckets   = gnu_hash[0];
+        uint32_t symoffset  = gnu_hash[1];
+        uint32_t bloom_size = gnu_hash[2];
+        const uint32_t* buckets = gnu_hash + 4 + bloom_size * (sizeof(ElfW(Addr)) / 4);
+        const uint32_t* chains  = buckets + nbuckets;
+
+        static constexpr uint32_t kMaxSyms = 1u << 20;
+        uint32_t max_idx = symoffset;
+        for (uint32_t b = 0; b < nbuckets; b++) {
+            uint32_t idx = buckets[b];
+            if (idx == 0 || idx < symoffset) continue;
+            while (idx < kMaxSyms) {
+                uint32_t h = chains[idx - symoffset];
+                if (idx > max_idx) max_idx = idx;
+                if (h & 1) break;
+                idx++;
+            }
+        }
+        uint32_t nsyms = max_idx + 1;
+
+        for (uint32_t idx = symoffset; idx < nsyms; idx++) {
+            const ElfW(Sym)& sym = symtab[idx];
+            if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
+            if (strsz > 0 && sym.st_name >= (uint32_t)strsz) continue;
+            std::string dm = demangle(strtab + sym.st_name);
+            if (dm.find(c->prefix) == 0) {
+                c->result = (void*)(info->dlpi_addr + sym.st_value);
+                return 1;
+            }
+        }
+        return 0;
+    }, &ctx);
+
+    if (ctx.result) {
+        HP_INFO("find_fn_by_demangled: %s::%s found @ %p",
+                s.class_name, s.method_name, ctx.result);
+        return ctx.result;
+    }
+#endif
+
+    HP_ERR("find_fn_by_demangled: %s::%s not found in '%s'",
+           s.class_name, s.method_name, s.lib);
+    return nullptr;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+/*
  * verify_slot(lib, vtable_sym, slot, expected_fn)
  *
  * Confirm that vtable slot N currently holds expected_fn.
@@ -2008,26 +2180,39 @@ struct InlinePatch : detail::PatchBase {
     void revert_base() override { revert(); }
     bool is_active_base() const override { return is_active(); }
 
+    bool _init(const FnSpec& s, Fn replacement) {
+        void* addr = find_fn_by_demangled(s);
+        if (!addr) return false;
+        std::string label = std::string(s.class_name) + "::" + s.method_name;
+        return _init_at(addr, label.c_str(), replacement);
+    }
+
     bool _init(const char* lib, const char* sym, Fn replacement) {
-        fn_ = find_symbol(lib, sym);
-        if (!fn_) {
+        void* addr = find_symbol(lib, sym);
+        if (!addr) {
             HP_ERR("InlinePatch: symbol '%s' not found in '%s'", sym, lib);
             return false;
         }
-        fn_saved_   = fn_;
+        return _init_at(addr, sym, replacement);
+    }
+
+private:
+    bool _init_at(void* fn_addr, const char* label, Fn replacement) {
+        fn_         = fn_addr;
+        fn_saved_   = fn_addr;
         repl_saved_ = (void*)replacement;
 
         // Always allocate bounce stub
 #ifdef __APPLE__
-        mach_port_t  task = mach_task_self();
-        vm_address_t addr = 0;
-        kern_return_t kr  = vm_allocate(task, &addr, 4096, VM_FLAGS_ANYWHERE);
+        mach_port_t  task    = mach_task_self();
+        vm_address_t vm_addr = 0;
+        kern_return_t kr  = vm_allocate(task, &vm_addr, 4096, VM_FLAGS_ANYWHERE);
         if (kr != KERN_SUCCESS) {
             HP_ERR("InlinePatch: vm_allocate for bounce stub failed: %d", kr);
             fn_ = nullptr;
             return false;
         }
-        bounce_ = (void*)addr;
+        bounce_ = (void*)vm_addr;
 #else
         void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2085,8 +2270,8 @@ struct InlinePatch : detail::PatchBase {
         restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
 #endif
 
-        HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, (void*)replacement);
-        detail::registry_add(detail::PatchType::Inline, sym, fn_saved_, fn_saved_, (void*)replacement);
+        HP_INFO("InlinePatch: patched %s @ %p → %p", label, fn_, (void*)replacement);
+        detail::registry_add(detail::PatchType::Inline, label, fn_saved_, fn_saved_, (void*)replacement);
 
         if (!_write_bounce()) {
             if (make_text_writable(fn_, saved_len_)) {
@@ -2115,6 +2300,7 @@ struct InlinePatch : detail::PatchBase {
         return true;
     }
 
+public:
     void revert() {
         if (!fn_) return;
         if (!make_text_writable(fn_, saved_len_)) {
@@ -2396,6 +2582,16 @@ struct AgentContext {
         return *p;
     }
 
+    // FnSpec overload — Fn deduced from replacement, no mangled name needed
+    template<typename Fn>
+    InlinePatch<Fn>& patch_inline(const FnSpec& spec, Fn replacement) {
+        static_assert(std::is_pointer<Fn>::value, "patch_inline: Fn must be a function pointer");
+        auto* p = new InlinePatch<Fn>();
+        bool ok = p->_init(spec, replacement);
+        _register(p, ok, spec.method_name);
+        return *p;
+    }
+
     InstanceVtablePatch& patch_instance_vtable(void* obj, int slot,
                                                void* replacement, int nslots = 64) {
         auto* p = new InstanceVtablePatch();
@@ -2523,3 +2719,24 @@ inline void log_patch_inventory() {
 
 #define HP_SLOT_IN(lib, cls, method) \
     hp::SlotSpec{lib, #cls, #method, nullptr}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HP_FN / HP_FN_IN — construct hp::FnSpec literals for InlinePatch
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// HP_FN(ClassName, method_name)
+//   Locates a non-virtual member function by demangled name at runtime.
+//   No mangled symbol string needed.  Default lib is "libjvm".
+//   e.g.  g_ctx.patch_inline(HP_FN(JfrChunkWriter, close), my_hook)
+//
+// HP_FN_IN(lib, ClassName, method_name)
+//   Like HP_FN but with an explicit library name.
+//
+// Both produce an hp::FnSpec literal — zero runtime cost at definition time;
+// the demangled-name scan happens on first use in _init.
+
+#define HP_FN(cls, method) \
+    hp::FnSpec{"libjvm", #cls, #method}
+
+#define HP_FN_IN(lib, cls, method) \
+    hp::FnSpec{lib, #cls, #method}

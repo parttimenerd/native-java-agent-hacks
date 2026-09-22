@@ -903,5 +903,35 @@ TEST_CASE("AgentContext::patch_vtable(SlotSpec): fails gracefully without libjvm
     CHECK_FALSE(ctx.ok());
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// HP_FN / FnSpec tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("HP_FN produces correct FnSpec fields") {
+    auto s = HP_FN(JfrChunkWriter, close);
+    CHECK(strcmp(s.class_name,  "JfrChunkWriter") == 0);
+    CHECK(strcmp(s.method_name, "close")          == 0);
+    CHECK(strcmp(s.lib,         "libjvm")         == 0);
+}
+
+TEST_CASE("HP_FN_IN uses custom lib") {
+    auto s = HP_FN_IN("libSystem", JfrChunkWriter, close);
+    CHECK(strcmp(s.lib, "libSystem") == 0);
+    CHECK(strcmp(s.class_name,  "JfrChunkWriter") == 0);
+    CHECK(strcmp(s.method_name, "close")          == 0);
+}
+
+TEST_CASE("find_fn_by_demangled: returns nullptr when libjvm not loaded") {
+    CHECK(hp::find_fn_by_demangled(HP_FN(JfrChunkWriter, close)) == nullptr);
+}
+
+TEST_CASE("AgentContext::patch_inline(FnSpec): fails gracefully when lib absent") {
+    struct H { static void hook(void*) {} };
+    typedef void (*close_fn)(void*);
+    hp::AgentContext ctx("test-fnspec-ctx");
+    ctx.patch_inline(HP_FN(JfrChunkWriter, close), (close_fn)H::hook);
+    CHECK_FALSE(ctx.ok());
+}
+
 #endif // !HOTPATCH_TEST_AGENT
 
