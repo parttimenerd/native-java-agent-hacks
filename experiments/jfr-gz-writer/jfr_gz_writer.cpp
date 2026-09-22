@@ -480,7 +480,7 @@ static void install() {
 
     // JfrChunkWriter::close() — fires for every chunk close (periodic + rec.close()).
     // This is the primary hook; the safepoint VM-ops below are belt-and-suspenders.
-    if (g_patch_cw_close._init("libjvm", "__ZN14JfrChunkWriter5closeEv", hooked_cw_close)) {
+    if (g_patch_cw_close._init(HP_FN(JfrChunkWriter, close), hooked_cw_close)) {
         g_orig_cw_close = g_patch_cw_close.orig;
         HP_INFO("jfr-gz-writer: JfrChunkWriter::close hooked");
     } else {
