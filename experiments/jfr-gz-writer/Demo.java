@@ -1,4 +1,3 @@
-import jdk.jfr.Recording;
 import java.io.BufferedInputStream;
 import java.io.FileInputStream;
 import java.nio.file.Files;
@@ -12,12 +11,6 @@ public class Demo {
         Path jfrPath = Path.of("/tmp/jfr-gz-writer-test.jfr");
         Path gzPath  = Path.of("/tmp/jfr-gz-writer-test.jfr.gz");
 
-        Files.deleteIfExists(jfrPath);
-        Files.deleteIfExists(gzPath);
-
-        Recording rec = new Recording();
-        rec.start();
-
         long sink = 0;
         long end = System.currentTimeMillis() + 2500;
         while (System.currentTimeMillis() < end) {
@@ -26,13 +19,15 @@ public class Demo {
         }
         System.out.println("load done sink=" + sink);
 
-        rec.stop();
-        rec.close();
-
-        // Poll until the gz appears — the compressor thread writes it
-        // shortly after the chunk fd is closed (within ~50 ms).
-        for (int i = 0; i < 100 && !Files.exists(gzPath); i++)
+        // Poll until the gz appears and stops growing (compressor thread writes it).
+        long gzPrev = -1;
+        for (int i = 0; i < 100; i++) {
             Thread.sleep(50);
+            if (!Files.exists(gzPath)) continue;
+            long cur = Files.size(gzPath);
+            if (cur > 0 && cur == gzPrev) break;  // stable size → done
+            gzPrev = cur;
+        }
 
         validate(jfrPath, gzPath);
     }

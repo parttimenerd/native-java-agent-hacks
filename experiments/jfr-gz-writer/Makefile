@@ -25,10 +25,12 @@ Bench.class: Bench.java
 # ── Smoke test ────────────────────────────────────────────────────────────────
 
 test: libjfr_gz_writer.$(LIB_EXT) Demo.class
-	@rm -f /tmp/jfr-gz-writer-test.jfr /tmp/jfr-gz-writer-test.jfr.gz
+	@rm -f /tmp/jfr-gz-writer-test.jfr /tmp/jfr-gz-writer-test.jfr.gz hotspot-pid-*.jfr
 	@java -agentpath:$(CURDIR)/libjfr_gz_writer.$(LIB_EXT)=info,output=/tmp/jfr-gz-writer-test.jfr.gz \
+	  -XX:StartFlightRecording=disk=true,duration=3s \
 	  -cp . Demo > /tmp/jfr_gz_writer_out.txt 2>&1 \
 	  || { cat /tmp/jfr_gz_writer_out.txt; echo "FAIL: jfr-gz-writer (demo exit)"; exit 1; }
+	@rm -f hotspot-pid-*.jfr
 	@grep -q "DEMO-PASS" /tmp/jfr_gz_writer_out.txt \
 	  && cat /tmp/jfr_gz_writer_out.txt \
 	  && echo "PASS: jfr-gz-writer" \
@@ -118,6 +120,7 @@ bench: libjfr_gz_writer.$(LIB_EXT) Bench.class
 clean:
 	rm -f $(TARGETS) Demo.class Bench.class /tmp/jfr_gz_writer_out.txt \
 	  /tmp/jfr-gz-writer-test.jfr /tmp/jfr-gz-writer-test.jfr.gz \
+	  hotspot-pid-*.jfr \
 	  /tmp/jfr-gz-bench-plain.jfr \
 	  /tmp/jfr-gz-bench-gz9.jfr.gz \
 	  /tmp/jfr-gz-bench-zstdmax.jfr.zst \
