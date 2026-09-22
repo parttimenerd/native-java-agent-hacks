@@ -1136,9 +1136,14 @@ struct PatchRegistry {
     ~PatchRegistry() = default;
 };
 
+// Intentional leak: allocated once and never freed, so g_registry() is always
+// valid even when called from static destructors during CRT teardown.
+// This avoids "mutex lock failed: Invalid argument" crashes that occur when
+// file-scope AgentContext / InstanceVtablePatch statics are destroyed after
+// a function-local static would normally have been torn down.
 inline PatchRegistry& g_registry() {
-    static PatchRegistry r;
-    return r;
+    static PatchRegistry* r = new PatchRegistry();
+    return *r;
 }
 
 inline void registry_add(PatchType t, const char* sym, void* slot_ptr, void* orig, void* repl) {
