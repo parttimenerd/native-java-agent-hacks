@@ -1896,10 +1896,17 @@ struct InstanceVtablePatch : detail::PatchBase {
         // nslots_ intentionally NOT cleared — paired with preserved orig_vtable/fake_vtable state
     }
 
-    // Call from VMDeath after revert() to disarm the destructor.
-    // Zeroes vptr_loc_saved_ so the destructor's revert() skips registry_deactivate_by_slot,
-    // avoiding a mutex lock on an already-destroyed g_registry() during static destruction.
-    void release() {
+    // shutdown() — call from VMDeath instead of revert().
+    // Reverts the patch AND disarms the destructor by zeroing vptr_loc_saved_,
+    // so that the inevitable static-destructor call at program exit is a no-op.
+    //
+    // WHY THIS IS NEEDED: if this object is a file-scope static, its destructor
+    // fires during CRT teardown, after the function-local static g_registry() may
+    // already have been destroyed. The destructor calls revert() -> registry_deactivate
+    // -> mutex lock -> crash ("mutex lock failed: Invalid argument").
+    // shutdown() prevents that second revert() by leaving vptr_loc_saved_ == nullptr.
+    void shutdown() {
+        revert();
         vptr_loc_saved_ = nullptr;
     }
 
@@ -2305,26 +2312,41 @@ private:
  * ok() returns false after the first failed patch.  error_message() names
  * the failing symbol.  Subsequent patch calls still execute (best effort).
  *
+ * STATIC OBJECT LIFETIME HAZARD
+ * ───────────────────────────────
+ * When AgentContext (or a standalone InstanceVtablePatch) is a file-scope
+ * static, its destructor fires during CRT teardown — after the function-local
+ * static g_registry() may already have been destroyed.  The destructor calls
+ * revert_all() → registry_deactivate → mutex lock → crash:
+ *   "mutex lock failed: Invalid argument"
+ *
+ * Fix: call shutdown() from VMDeath.  shutdown() reverts all patches AND
+ * disarms the destructor, so the later static-destructor call is a no-op.
+ * Do the same for any standalone InstanceVtablePatch statics.
+ *
+ * Typical VMDeath pattern:
+ *
+ *   static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+ *       g_instance_patch.shutdown();  // reverts + disarms
+ *       g_ctx.shutdown();             // reverts + disarms
+ *   }
+ *
  * Typical usage:
  *
  *   static hp::AgentContext g_ctx("my-agent");
  *
  *   JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
  *       hp::g_log_level = hp::parse_log_level(options);
- *       auto& p = g_ctx.patch_vtable<execute_fn_t>(
- *           "libjvm", "__ZTV25VM_GC", "__ZN25VM_GC4doitEv", my_doit);
+ *       auto& p = g_ctx.patch_vtable(HP_SLOT(VM_GC, doit), my_doit);
  *       if (!g_ctx.ok()) return JNI_ERR;
- *       g_orig_execute = p.orig;
+ *       g_orig_doit = p.orig;
  *       return JNI_OK;
  *   }
  */
 struct AgentContext {
     explicit AgentContext(const char* name) : name_(name) { init_logging(); }
 
-    ~AgentContext() {
-        revert_all();
-        release();
-    }
+    ~AgentContext() { shutdown(); }
 
     AgentContext(const AgentContext&)            = delete;
     AgentContext& operator=(const AgentContext&) = delete;
@@ -2391,12 +2413,12 @@ struct AgentContext {
         HP_INFO("%s: %d patches reverted", name_, reverted);
     }
 
-    // Call from VMDeath after revert_all() to disarm the destructor.
-    // The destructor would otherwise call revert_all() again at program exit,
-    // which tries to lock g_registry().lock — a static whose destruction order
-    // relative to file-scope AgentContext statics is undefined, causing
-    // "mutex lock failed: Invalid argument" crashes on macOS/Linux.
-    void release() {
+    // shutdown() — call from VMDeath for all static AgentContext objects.
+    // Reverts all patches and deletes owned patch objects, leaving npatch_ == 0
+    // so the destructor's shutdown() call at program exit is a no-op.
+    // See the class comment above for why this is required.
+    void shutdown() {
+        revert_all();
         for (int i = 0; i < npatch_; i++) { delete patches_[i]; patches_[i] = nullptr; }
         npatch_ = 0;
     }
