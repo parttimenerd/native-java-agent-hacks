@@ -1704,7 +1704,7 @@ private:
  *   p.revert();
  */
 struct InstanceVtablePatch : detail::PatchBase {
-    void**  fake_vtable   = nullptr;
+    void**  fake_vtable   = nullptr;  // points to function-slot 0 of the copy (vptr value)
     void**  orig_vtable   = nullptr;
     void*** vptr_loc      = nullptr;
     void*** vptr_loc_saved_ = nullptr;  // never cleared — used by apply()
@@ -1712,10 +1712,15 @@ struct InstanceVtablePatch : detail::PatchBase {
     void*   orig          = nullptr;  // original fn at the patched slot (single-slot convenience)
     bool    dirty_        = false;
     bool    installed_    = false;
+    // Raw allocation base — includes the 2-word Itanium prefix (offset-to-top + RTTI)
+    // that precedes the function-slot array. UBSan validates vptr[-1] (RTTI), so the
+    // prefix must be copied into the fake vtable to keep vptr[-1] valid.
+    void**  fake_vtable_alloc_ = nullptr;
 
     ~InstanceVtablePatch() {
-        free(fake_vtable);
-        fake_vtable = nullptr;
+        free(fake_vtable_alloc_);
+        fake_vtable       = nullptr;
+        fake_vtable_alloc_ = nullptr;
     }
 
     void revert_base() override { revert(); }
@@ -1768,12 +1773,16 @@ struct InstanceVtablePatch : detail::PatchBase {
         nslots_     = nslots;
         dirty_      = false;
         installed_  = false;
-        fake_vtable = (void**)malloc((size_t)nslots * sizeof(void*));
-        if (!fake_vtable) {
+        // Allocate nslots + 2 words: 2-word Itanium ABI prefix (offset-to-top + RTTI)
+        // followed by nslots function pointers. UBSan validates vptr[-1] (the RTTI
+        // pointer), so we must copy the prefix to keep virtual calls UBSan-clean.
+        fake_vtable_alloc_ = (void**)malloc((size_t)(nslots + 2) * sizeof(void*));
+        if (!fake_vtable_alloc_) {
             HP_ERR("InstanceVtablePatch::prepare: malloc(%d slots) failed", nslots);
             return false;
         }
-        memcpy(fake_vtable, orig_vtable, (size_t)nslots * sizeof(void*));
+        memcpy(fake_vtable_alloc_, orig_vtable - 2, (size_t)(nslots + 2) * sizeof(void*));
+        fake_vtable = fake_vtable_alloc_ + 2;  // vptr points to slot 0, not the prefix
         HP_DBG("InstanceVtablePatch::prepare: obj=%p nslots=%d vtable_copy=%p", obj, nslots, (void*)fake_vtable);
         return true;
     }
