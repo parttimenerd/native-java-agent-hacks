@@ -1,7 +1,7 @@
 /*
  * gc_disabler: JVMTI agent that suppresses all G1GC pauses by patching two vtables.
  *
- * Patch 1 — G1CollectedHeap vtable (slots 23 and 24, per-instance copy-on-write):
+ * Patch 1 — G1CollectedHeap vtable (per-instance copy-on-write):
  *   collect(GCCause)         → no-op  (explicit System.gc() etc.)
  *   do_full_collection(bool) → no-op
  *
@@ -25,7 +25,6 @@
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -37,8 +36,6 @@
 // ---------------------------------------------------------------------------
 // G1CollectedHeap vtable (per-instance copy-on-write)
 // ---------------------------------------------------------------------------
-static constexpr int G1_VTABLE_SLOTS = 70;
-
 static hp::InstanceVtablePatch g_g1_patch;
 
 static void replacement_collect(void* /*self*/, int /*cause*/) {
@@ -50,10 +47,9 @@ static void replacement_do_full_collection(void* /*self*/, bool /*clear_all*/) {
 }
 
 // ---------------------------------------------------------------------------
-// VM_G1CollectForAllocation / VM_G1CollectFull vtables (in-place via VtablePatch)
+// VM_G1CollectForAllocation / VM_G1CollectFull vtables (in-place via AgentContext)
 // ---------------------------------------------------------------------------
-static hp::VtablePatch g_vmop_patch;
-static hp::VtablePatch g_vmfull_patch;
+static hp::AgentContext g_ctx("gc-disabler");
 
 typedef void* (*attempt_at_sp_fn)(void* heap, size_t word_size, bool expect_null);
 static attempt_at_sp_fn g_attempt_at_safepoint = nullptr;
@@ -76,6 +72,8 @@ static void replacement_collect_full_doit(void* /*op*/) {
     HP_INFO("VM_G1CollectFull::doit() suppressed");
 }
 
+typedef void (*doit_fn_t)(void*);
+
 // ---------------------------------------------------------------------------
 // Patch vtables at VMInit
 // ---------------------------------------------------------------------------
@@ -92,19 +90,20 @@ static bool patch_vtables() {
         HP_ERR("attempt_allocation_at_safepoint not found");
 
     HP_DBG("G1CollectedHeap @ %p  vptr @ %p", heap_obj, *(void***)heap_obj);
-    if (!g_g1_patch.prepare(heap_obj, G1_VTABLE_SLOTS)) return false;
-    g_g1_patch.patch_slot(hp::slots::G1HEAP_COLLECT,  (void*)replacement_collect);
-    g_g1_patch.patch_slot(hp::slots::G1HEAP_DO_FULL,  (void*)replacement_do_full_collection);
+
+    // Auto-size the per-instance vtable copy from the loaded vtable
+    if (!g_g1_patch.prepare(heap_obj, HP_SLOT(G1CollectedHeap, collect))) return false;
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect),           (void*)replacement_collect);
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection), (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
     HP_INFO("G1CollectedHeap vtable patched");
 
-    bool ok = true;
-    ok &= g_vmop_patch.apply(hp::slots::VMOP_G1_COLLECT_FOR_ALLOC_DOIT,
-                             (void*)replacement_collect_for_alloc_doit);
-    ok &= g_vmfull_patch.apply(hp::slots::VMOP_G1_COLLECT_FULL_DOIT,
-                               (void*)replacement_collect_full_doit);
-    if (ok) HP_INFO("VM-op vtables patched");
-    return ok;
+    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit),
+                       (doit_fn_t)replacement_collect_for_alloc_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull, doit),
+                       (doit_fn_t)replacement_collect_full_doit);
+    if (g_ctx.ok()) HP_INFO("VM-op vtables patched");
+    return g_ctx.ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -117,8 +116,7 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/, jthread /*t
 
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
     g_g1_patch.revert();
-    g_vmop_patch.revert();
-    g_vmfull_patch.revert();
+    g_ctx.revert_all();
     HP_INFO("VMDeath — vtables restored");
 }
 

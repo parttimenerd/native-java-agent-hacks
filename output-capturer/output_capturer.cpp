@@ -47,7 +47,7 @@ static void replacement_write(void* stream, const char* data, unsigned long len)
     }
 }
 
-static hp::VtablePatch g_patch;
+static hp::AgentContext g_ctx("output-capturer");
 
 // ---------------------------------------------------------------------------
 // Agent entry point

@@ -40,7 +40,6 @@
 #include <jvmti.h>
 #include <jni.h>
 #include "hotpatch/hotpatch.h"
-#include "slots.h"
 #include <zlib.h>
 #include <zstd.h>
 #include <fcntl.h>
@@ -427,9 +426,7 @@ static void install() {
     g_stop.store(false, std::memory_order_relaxed);
 
     bool ok = true;
-    if (g_patch_write._init(JFR_SAFEPOINT_WRITE_DOIT.lib,
-                             JFR_SAFEPOINT_WRITE_DOIT.vtable_sym,
-                             JFR_SAFEPOINT_WRITE_DOIT.method_sym,
+    if (g_patch_write._init(HP_SLOT(JfrSafepointWriteVMOperation, doit),
                              hooked_write_doit)) {
         g_orig_write_doit = g_patch_write.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointWriteVMOperation::doit hooked");
@@ -438,9 +435,7 @@ static void install() {
         ok = false;
     }
 
-    if (g_patch_clear._init(JFR_SAFEPOINT_CLEAR_DOIT.lib,
-                             JFR_SAFEPOINT_CLEAR_DOIT.vtable_sym,
-                             JFR_SAFEPOINT_CLEAR_DOIT.method_sym,
+    if (g_patch_clear._init(HP_SLOT(JfrSafepointClearVMOperation, doit),
                              hooked_clear_doit)) {
         g_orig_clear_doit = g_patch_clear.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointClearVMOperation::doit hooked");

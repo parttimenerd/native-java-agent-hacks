@@ -10,7 +10,6 @@
 
 #include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
-#include "slots.h"
 
 #include <atomic>
 #include <stddef.h>
@@ -89,11 +88,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable<next_window_params_fn_t>(
-        JFR_EVENT_THROTTLER_NEXT_WINDOW.lib,
-        JFR_EVENT_THROTTLER_NEXT_WINDOW.vtable_sym,
-        JFR_EVENT_THROTTLER_NEXT_WINDOW.method_sym,
-        replacement_next_window_params);
+    auto& p = g_ctx.patch_vtable(HP_SLOT(JfrEventThrottler, next_window_params),
+                                  (next_window_params_fn_t)replacement_next_window_params);
     if (!g_ctx.ok()) {
         HP_ERR("jfr-throttle-override: vtable patch failed");
         return JNI_ERR;

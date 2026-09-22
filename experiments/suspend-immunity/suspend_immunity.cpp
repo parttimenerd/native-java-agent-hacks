@@ -22,9 +22,8 @@
 
 #include <jvmti.h>
 #include <jni.h>
-#include "hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 #include "../../hotpatch/hotpatch_jni.h"
-#include "slots.h"
 #include <atomic>
 #include <string.h>
 
@@ -134,35 +133,24 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    bool patched = g_patch._init(
-        SUSPENDTHREAD_DO_THREAD.lib,
-        SUSPENDTHREAD_DO_THREAD.vtable_sym,
-        SUSPENDTHREAD_DO_THREAD.method_sym,
-        replacement_do_thread);
+    bool patched = g_patch._init(HP_SLOT(SuspendThreadHandshake, do_thread),
+                                  replacement_do_thread);
 
     if (!patched) {
         // JDK >= 26 renamed the class.
-        static const hp::VtableSlot SUSPENDTHREAD_CLOSURE_DO_THREAD = {
-            "libjvm",
-            "__ZTV29SuspendThreadHandshakeClosure",
-            "__ZN29SuspendThreadHandshakeClosure9do_threadEP6Thread",
-            "SuspendThreadHandshakeClosure::do_thread(Thread*)"
-        };
         HP_INFO("suspend-immunity: SuspendThreadHandshake symbol missing — "
                 "trying JDK>=26 SuspendThreadHandshakeClosure");
-        patched = g_patch._init(
-            SUSPENDTHREAD_CLOSURE_DO_THREAD.lib,
-            SUSPENDTHREAD_CLOSURE_DO_THREAD.vtable_sym,
-            SUSPENDTHREAD_CLOSURE_DO_THREAD.method_sym,
-            replacement_do_thread);
+        patched = g_patch._init(HP_SLOT(SuspendThreadHandshakeClosure, do_thread),
+                                 replacement_do_thread);
 
         if (!patched) {
             // JDK 28 defines do_thread inline; method symbol may be absent.
             // Last resort: patch slot 0 of the >=26 vtable blindly.
-            if (hp::find_symbol("libjvm", "__ZTV29SuspendThreadHandshakeClosure")) {
+            std::string vtable_sym = hp::make_vtable_sym("SuspendThreadHandshakeClosure");
+            if (hp::find_symbol("libjvm", vtable_sym.c_str())) {
                 HP_INFO("suspend-immunity: >=26 vtable found but method symbol inlined away — "
                         "patching slot 0 blindly");
-                patched = patch_slot0_blind("libjvm", "__ZTV29SuspendThreadHandshakeClosure");
+                patched = patch_slot0_blind("libjvm", vtable_sym.c_str());
             }
         }
     }

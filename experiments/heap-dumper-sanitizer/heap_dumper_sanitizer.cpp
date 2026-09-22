@@ -16,7 +16,6 @@
 #include <jni.h>
 #include "hotpatch/hotpatch.h"
 #include "../../hotpatch/hotpatch_jni.h"
-#include "slots.h"
 
 #include <algorithm>
 #include <atomic>
@@ -37,12 +36,6 @@ static jvmtiEnv*           g_jvmti = nullptr;
 
 // Standalone patch for DumpWriter::flush — applied/reverted dynamically
 // inside replacement_doit, so cannot be owned by g_ctx.
-static const hp::VtableSlot DUMPWRITER_FLUSH = {
-    "libjvm",
-    "__ZTV10DumpWriter",
-    "__ZN10DumpWriter5flushEv",
-    "DumpWriter::flush()"
-};
 static hp::VtablePatch<void(*)(void*)> g_flush_patch;
 
 static pthread_mutex_t     g_mutex  = PTHREAD_MUTEX_INITIALIZER;
@@ -600,9 +593,9 @@ static void JNICALL replacement_doit(void* vmhd) {
 
     // Patch DumpWriter::flush (standalone, dynamic — installed only during doit)
     bool patched = g_flush_patch._init(
-        DUMPWRITER_FLUSH.lib,
-        DUMPWRITER_FLUSH.vtable_sym,
-        DUMPWRITER_FLUSH.method_sym,
+        "libjvm",
+        hp::make_vtable_sym("DumpWriter").c_str(),
+        "__ZN10DumpWriter5flushEv",
         (flush_fn_t)replacement_flush);
     if (!patched)
         HP_ERR("heap-dumper-sanitizer: VtablePatch on DumpWriter::flush failed");
@@ -658,11 +651,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
         return JNI_ERR;
 
-    auto& p = g_ctx.patch_vtable<doit_fn_t>(
-        VM_HEAP_DUMPER_DOIT.lib,
-        VM_HEAP_DUMPER_DOIT.vtable_sym,
-        VM_HEAP_DUMPER_DOIT.method_sym,
-        replacement_doit);
+    auto& p = g_ctx.patch_vtable(HP_SLOT(VM_HeapDumper, doit),
+                                  (doit_fn_t)replacement_doit);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_doit = p.orig;
 

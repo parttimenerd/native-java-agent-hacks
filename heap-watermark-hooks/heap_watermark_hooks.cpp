@@ -21,7 +21,6 @@
  * Category: 🛠 Useful
  */
 
-#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
 
 #include <jvmti.h>
@@ -63,49 +62,50 @@ struct VMGCOpView {
 enum OrigGroup { GC_OP = 0, Z_OP = 1, SHENA_BASE = 2, SHENA_REF = 3, N_GROUPS = 4 };
 
 // ── vtable patch targets ──────────────────────────────────────────────────────
-struct VtableTarget { const char* sym; int slot; OrigGroup group; };
+struct VtableTarget { const char* class_name; const char* method_sym; OrigGroup group; };
 static constexpr VtableTarget TARGETS[] = {
     // ── G1 ────────────────────────────────────────────────────────────────────
-    { "__ZTV15VM_GC_Operation",               2,  GC_OP },
-    { "__ZTV25VM_G1CollectForAllocation",      2,  GC_OP },
-    { "__ZTV16VM_G1CollectFull",               2,  GC_OP },
-    { "__ZTV24VM_G1TryInitiateConcMark",       2,  GC_OP },
-    { "__ZTV20VM_GC_HeapInspection",           2,  GC_OP },
-    { "__ZTV20VM_GC_Sync_Operation",           2,  GC_OP },
-    { "__ZTV20VM_G1PauseConcurrent",          15,  GC_OP },
+    { "VM_GC_Operation",               "__ZN15VM_GC_Operation13doit_epilogueEv",    GC_OP },
+    { "VM_G1CollectForAllocation",     "__ZN15VM_GC_Operation13doit_epilogueEv",    GC_OP },
+    { "VM_G1CollectFull",              "__ZN15VM_GC_Operation13doit_epilogueEv",    GC_OP },
+    { "VM_G1TryInitiateConcMark",      "__ZN15VM_GC_Operation13doit_epilogueEv",    GC_OP },
+    { "VM_GC_HeapInspection",          "__ZN15VM_GC_Operation13doit_epilogueEv",    GC_OP },
+    { "VM_GC_Sync_Operation",          "__ZN20VM_GC_Sync_Operation13doit_epilogueEv",GC_OP },
+    { "VM_G1PauseConcurrent",          "__ZN20VM_G1PauseConcurrent13doit_epilogueEv",GC_OP },
     // ── Serial ────────────────────────────────────────────────────────────────
-    { "__ZTV29VM_SerialCollectForAllocation",  2,  GC_OP },
-    { "__ZTV18VM_SerialGCCollect",             2,  GC_OP },
+    { "VM_SerialCollectForAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv",    GC_OP },
+    { "VM_SerialGCCollect",            "__ZN15VM_GC_Operation13doit_epilogueEv",    GC_OP },
     // ── Parallel ─────────────────────────────────────────────────────────────
-    { "__ZTV31VM_ParallelCollectForAllocation",2,  GC_OP },
-    { "__ZTV20VM_ParallelGCCollect",           2,  GC_OP },
-    { "__ZTV23VM_CollectForAllocation",        2,  GC_OP },
-    { "__ZTV31VM_CollectForMetadataAllocation",2,  GC_OP },
+    { "VM_ParallelCollectForAllocation","__ZN15VM_GC_Operation13doit_epilogueEv",   GC_OP },
+    { "VM_ParallelGCCollect",           "__ZN15VM_GC_Operation13doit_epilogueEv",   GC_OP },
+    { "VM_CollectForAllocation",        "__ZN15VM_GC_Operation13doit_epilogueEv",   GC_OP },
+    { "VM_CollectForMetadataAllocation","__ZN15VM_GC_Operation13doit_epilogueEv",   GC_OP },
     // ── ZGC ──────────────────────────────────────────────────────────────────
-    { "__ZTV24VM_ZMarkStartYoungAndOld",       2,  Z_OP },
-    { "__ZTV18VM_ZMarkStartYoung",             2,  Z_OP },
-    { "__ZTV16VM_ZMarkEndYoung",               2,  Z_OP },
-    { "__ZTV22VM_ZRelocateStartYoung",         2,  Z_OP },
-    { "__ZTV14VM_ZMarkEndOld",                 2,  Z_OP },
-    { "__ZTV20VM_ZRelocateStartOld",           2,  Z_OP },
+    { "VM_ZMarkStartYoungAndOld",      "__ZN12VM_ZOperation13doit_epilogueEv",      Z_OP },
+    { "VM_ZMarkStartYoung",            "__ZN12VM_ZOperation13doit_epilogueEv",      Z_OP },
+    { "VM_ZMarkEndYoung",              "__ZN12VM_ZOperation13doit_epilogueEv",      Z_OP },
+    { "VM_ZRelocateStartYoung",        "__ZN12VM_ZOperation13doit_epilogueEv",      Z_OP },
+    { "VM_ZMarkEndOld",                "__ZN12VM_ZOperation13doit_epilogueEv",      Z_OP },
+    { "VM_ZRelocateStartOld",          "__ZN12VM_ZOperation13doit_epilogueEv",      Z_OP },
     // ── Shenandoah (base) ─────────────────────────────────────────────────────
-    { "__ZTV22VM_ShenandoahOperation",         2,  SHENA_BASE },
-    { "__ZTV21VM_ShenandoahInitMark",          2,  SHENA_BASE },
-    { "__ZTV31VM_ShenandoahFinalMarkStartEvac",2,  SHENA_BASE },
-    { "__ZTV27VM_ShenandoahInitUpdateRefs",    2,  SHENA_BASE },
-    { "__ZTV28VM_ShenandoahFinalUpdateRefs",   2,  SHENA_BASE },
-    { "__ZTV23VM_ShenandoahFinalRoots",        2,  SHENA_BASE },
+    { "VM_ShenandoahOperation",        "__ZN22VM_ShenandoahOperation13doit_epilogueEv",        SHENA_BASE },
+    { "VM_ShenandoahInitMark",         "__ZN22VM_ShenandoahOperation13doit_epilogueEv",        SHENA_BASE },
+    { "VM_ShenandoahFinalMarkStartEvac","__ZN22VM_ShenandoahOperation13doit_epilogueEv",       SHENA_BASE },
+    { "VM_ShenandoahInitUpdateRefs",   "__ZN22VM_ShenandoahOperation13doit_epilogueEv",        SHENA_BASE },
+    { "VM_ShenandoahFinalUpdateRefs",  "__ZN22VM_ShenandoahOperation13doit_epilogueEv",        SHENA_BASE },
+    { "VM_ShenandoahFinalRoots",       "__ZN22VM_ShenandoahOperation13doit_epilogueEv",        SHENA_BASE },
     // ── Shenandoah (reference) ───────────────────────────────────────────────
-    { "__ZTV31VM_ShenandoahReferenceOperation",2,  SHENA_REF },
-    { "__ZTV26VM_ShenandoahDegeneratedGC",     2,  SHENA_REF },
-    { "__ZTV19VM_ShenandoahFullGC",            2,  SHENA_REF },
+    { "VM_ShenandoahReferenceOperation","__ZN31VM_ShenandoahReferenceOperation13doit_epilogueEv",SHENA_REF },
+    { "VM_ShenandoahDegeneratedGC",    "__ZN31VM_ShenandoahReferenceOperation13doit_epilogueEv",SHENA_REF },
+    { "VM_ShenandoahFullGC",           "__ZN31VM_ShenandoahReferenceOperation13doit_epilogueEv",SHENA_REF },
 };
 static constexpr int N_TARGETS = (int)(sizeof(TARGETS)/sizeof(TARGETS[0]));
 
 // ── global state ──────────────────────────────────────────────────────────────
-static hp::VtablePatch       g_patches[N_TARGETS];
+using doit_epilogue_fn_t = void (*)(void*);
+static hp::VtablePatch<doit_epilogue_fn_t> g_patches[N_TARGETS];
 // One original function pointer per orig-group; populated during Agent_OnLoad.
-static void (*g_orig[N_GROUPS])(void*) = {};
+static doit_epilogue_fn_t    g_orig[N_GROUPS] = {};
 static void**                g_heap_ptr  = nullptr;
 static JavaVM*               g_jvm       = nullptr;
 // Vtable pointer of G1CollectedHeap; set at load time.
@@ -230,11 +230,11 @@ static void repl_z_op      (void* self) { g_orig[Z_OP      ](self); do_hook_logi
 static void repl_shena_base(void* self) { g_orig[SHENA_BASE](self); do_hook_logic(self); }
 static void repl_shena_ref (void* self) { g_orig[SHENA_REF ](self); do_hook_logic(self); }
 
-static void* const REPLACEMENTS[N_GROUPS] = {
-    (void*)repl_gc_op,
-    (void*)repl_z_op,
-    (void*)repl_shena_base,
-    (void*)repl_shena_ref,
+static doit_epilogue_fn_t const REPLACEMENTS[N_GROUPS] = {
+    repl_gc_op,
+    repl_z_op,
+    repl_shena_base,
+    repl_shena_ref,
 };
 
 // ── shared hook logic (called by every trampoline) ───────────────────────────
@@ -381,10 +381,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     int applied = 0;
     for (int i = 0; i < N_TARGETS; i++) {
         OrigGroup grp = TARGETS[i].group;
-        if (g_patches[i].apply("libjvm", TARGETS[i].sym, TARGETS[i].slot,
+        std::string vtable_sym = hp::make_vtable_sym(TARGETS[i].class_name);
+        if (g_patches[i]._init("libjvm", vtable_sym.c_str(),
+                               TARGETS[i].method_sym,
                                REPLACEMENTS[grp])) {
             if (!g_orig[grp])
-                g_orig[grp] = (void (*)(void*))g_patches[i].orig_fn;
+                g_orig[grp] = g_patches[i].orig;
             applied++;
         }
     }

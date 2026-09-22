@@ -18,7 +18,6 @@
 
 #include "hotpatch/hotpatch.h"
 #include "../../hotpatch/hotpatch_jni.h"
-#include "slots.h"
 
 #include <atomic>
 #include <cstring>
@@ -90,19 +89,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
         return JNI_ERR;
 
-    auto& p1 = g_ctx.patch_vtable<vmop_doit_fn_t>(
-        VMOP_G1_COLLECT_FOR_ALLOC_DOIT.lib,
-        VMOP_G1_COLLECT_FOR_ALLOC_DOIT.vtable_sym,
-        VMOP_G1_COLLECT_FOR_ALLOC_DOIT.method_sym,
-        replacement_collect_for_allocation_doit);
+    auto& p1 = g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit),
+                                   (vmop_doit_fn_t)replacement_collect_for_allocation_doit);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_collect_for_alloc = p1.orig;
 
-    auto& p2 = g_ctx.patch_vtable<vmop_doit_fn_t>(
-        VMOP_G1_COLLECT_FULL_DOIT.lib,
-        VMOP_G1_COLLECT_FULL_DOIT.vtable_sym,
-        VMOP_G1_COLLECT_FULL_DOIT.method_sym,
-        replacement_collect_full_doit);
+    auto& p2 = g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull, doit),
+                                   (vmop_doit_fn_t)replacement_collect_full_doit);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_collect_full = p2.orig;
 

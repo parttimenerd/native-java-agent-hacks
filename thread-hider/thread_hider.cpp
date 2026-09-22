@@ -29,7 +29,6 @@
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -46,8 +45,6 @@
 // ---------------------------------------------------------------------------
 static std::mutex g_hidden_lock;
 static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_hidden_threads;
-
-static constexpr int JAVATHREAD_VTABLE_SLOTS = 35;
 
 static bool replacement_is_hidden(void* /*self*/) { return true; }
 
@@ -80,8 +77,8 @@ static bool hide_thread(void* native_thread) {
     if (g_hidden_threads.count(key)) return true;
 
     auto* patch = new hp::InstanceVtablePatch();
-    if (!patch->apply(native_thread, hp::slots::JAVATHREAD_IS_HIDDEN,
-                      (void*)replacement_is_hidden, JAVATHREAD_VTABLE_SLOTS)) {
+    if (!patch->apply(native_thread, HP_SLOT(JavaThread, is_hidden_from_external_view),
+                      (void*)replacement_is_hidden)) {
         delete patch;
         return false;
     }

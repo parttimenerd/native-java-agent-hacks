@@ -3,7 +3,7 @@
  * to observe heap allocation sizes and frequencies.
  *
  * Demonstrates:
- *   - Shared vtable patching with hp::VtablePatch
+ *   - Shared vtable patching with hp::AgentContext
  *   - Calling through the original method
  *   - Statistics collection during VM lifetime
  *
@@ -14,7 +14,6 @@
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
 
-#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
 #include <jvmti.h>
 #include <jni.h>
@@ -44,14 +43,13 @@ static void* replacement_mem_allocate(void* heap, unsigned long size, bool* gc_o
                 (unsigned long long)g_total_allocated.load(std::memory_order_relaxed));
     }
 
-    // Call the original if available (for a real working agent)
     if (g_original_mem_allocate) {
         return g_original_mem_allocate(heap, size, gc_overhead_limit_was_exceeded);
     }
     return nullptr;
 }
 
-static hp::VtablePatch g_patch;
+static hp::AgentContext g_ctx("allocation-tracker");
 
 // ---------------------------------------------------------------------------
 // Agent entry point
@@ -61,14 +59,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
                                      void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    // Patch G1CollectedHeap::mem_allocate() slot 2
-    if (g_patch.apply("libjvm", "__ZTV15G1CollectedHeap", 2,
-                     (void*)replacement_mem_allocate)) {
-        HP_INFO("allocation_tracker: successfully patched G1CollectedHeap::mem_allocate()");
-    } else {
+    auto& p = g_ctx.patch_vtable(HP_SLOT(G1CollectedHeap, mem_allocate),
+                                  (mem_allocate_t)replacement_mem_allocate);
+    if (!g_ctx.ok()) {
         HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate()");
         return 1;
     }
+    g_original_mem_allocate = p.orig;
+    HP_INFO("allocation_tracker: successfully patched G1CollectedHeap::mem_allocate()");
 
     return 0;
 }
@@ -85,5 +83,5 @@ JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
                (unsigned long long)(total_bytes / total_allocs));
     }
 
-    g_patch.revert();
+    g_ctx.revert_all();
 }

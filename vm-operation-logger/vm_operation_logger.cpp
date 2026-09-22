@@ -13,7 +13,6 @@
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
 
-#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
 #include <jvmti.h>
 #include <jni.h>
@@ -36,7 +35,6 @@ static name_t g_original_name = nullptr;
 static const char* replacement_name(const void* vmop) {
     g_vmop_count.fetch_add(1, std::memory_order_relaxed);
 
-    // Call original if available
     const char* op_name = "UnknownOp";
     if (g_original_name) {
         op_name = g_original_name(vmop);
@@ -56,7 +54,7 @@ static const char* replacement_name(const void* vmop) {
     return op_name;
 }
 
-static hp::VtablePatch g_patch;
+static hp::AgentContext g_ctx("vm-operation-logger");
 
 // ---------------------------------------------------------------------------
 // Agent entry point
@@ -66,14 +64,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
                                      void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    // Patch VM_Operation::name() slot 8
-    if (g_patch.apply("libjvm", "__ZTV12VM_Operation", 8,
-                     (void*)replacement_name)) {
-        HP_INFO("vm_operation_logger: patched VM_Operation::name()");
-    } else {
+    auto& p = g_ctx.patch_vtable(HP_SLOT(VM_Operation, name),
+                                  (name_t)replacement_name);
+    if (!g_ctx.ok()) {
         HP_ERR("vm_operation_logger: failed to patch");
         return 1;
     }
+    g_original_name = p.orig;
+    HP_INFO("vm_operation_logger: patched VM_Operation::name()");
 
     return 0;
 }
@@ -90,5 +88,5 @@ JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
         }
     }
 
-    g_patch.revert();
+    g_ctx.revert_all();
 }
