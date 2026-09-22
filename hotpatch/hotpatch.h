@@ -1887,13 +1887,20 @@ struct InstanceVtablePatch : detail::PatchBase {
             detail::atomic_store_ptr(vptr_loc, orig_vtable);
             HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", (void*)orig_vtable);
         }
-        detail::registry_deactivate_by_slot(vptr_loc_saved_);
+        if (vptr_loc_saved_) detail::registry_deactivate_by_slot(vptr_loc_saved_);
         vptr_loc    = nullptr;
         installed_  = false;
         // vptr_loc_saved_ intentionally NOT cleared — needed for apply()
         // orig_vtable intentionally NOT cleared — needed for saved_slot() and re-apply metadata
         // fake_vtable intentionally NOT freed here — freed in destructor, needed for re-apply
         // nslots_ intentionally NOT cleared — paired with preserved orig_vtable/fake_vtable state
+    }
+
+    // Call from VMDeath after revert() to disarm the destructor.
+    // Zeroes vptr_loc_saved_ so the destructor's revert() skips registry_deactivate_by_slot,
+    // avoiding a mutex lock on an already-destroyed g_registry() during static destruction.
+    void release() {
+        vptr_loc_saved_ = nullptr;
     }
 
     bool is_active() const { return installed_; }
