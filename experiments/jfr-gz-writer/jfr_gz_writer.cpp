@@ -319,70 +319,49 @@ static void* compress_thread(void* /*arg*/) {
 }
 
 // ── Hook functions ────────────────────────────────────────────────────────────
+//
+// Two interception points:
+//
+// 1. JfrChunkWriter::close()  [inline patch, non-virtual]
+//    Called on every chunk close: periodic rotation AND rec.close() final flush.
+//    Before calling original: fd is open, so we can dup() it and read the path.
+//    After calling original:  fd is -1, file is complete — signal compressor.
+//    This is the authoritative "chunk done" trigger.
+//
+// 2. JfrSafepointWriteVMOperation::doit()  [vtable patch]
+//    Fires only for periodic safepoint-scheduled rotation (not on rec.close()).
+//    Used as an additional early-enqueue path for long-running recordings,
+//    but close() already covers this case too.  We keep it as belt-and-suspenders.
 
-using doit_fn = void (*)(void* self);
-static doit_fn         g_orig_write_doit = nullptr;
-static doit_fn         g_orig_clear_doit = nullptr;
-static hp::VtablePatch<doit_fn> g_patch_write;
-static hp::VtablePatch<doit_fn> g_patch_clear;
+using doit_fn  = void (*)(void* self);
+using close_fn = void (*)(void* self);
 
-static void hooked_write_doit(void* self) {
-    // Always call original first — it writes safepoint checkpoint events.
-    if (g_orig_write_doit) g_orig_write_doit(self);
+static doit_fn  g_orig_write_doit = nullptr;
+static doit_fn  g_orig_clear_doit = nullptr;
+static close_fn g_orig_cw_close   = nullptr;
 
-    void* cw = get_chunk_writer(self);
-    if (!cw) return;
+static hp::VtablePatch<doit_fn>    g_patch_write;
+static hp::VtablePatch<doit_fn>    g_patch_clear;
+static hp::InlinePatch<close_fn>   g_patch_cw_close;
 
-    int* fd_ptr = (int*)((uint8_t*)cw + CW_OFFSET_FD);
-    int  cur_fd = *fd_ptr;
-    if (cur_fd < 0) return;
-
-    // Determine chunk file path.
-    char jfr_path[MAXPATHLEN] = {};
-    if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
-        if (g_chunk_path) {
-            void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
-            if (chunk) {
-                const char* p = g_chunk_path(chunk);
-                if (p && *p) snprintf(jfr_path, sizeof(jfr_path), "%s", p);
-            }
-        }
-    }
-    if (!jfr_path[0]) {
-        HP_ERR("jfr-gz-writer: could not determine chunk path — skipping");
-        return;
-    }
-
-    // Check if this chunk is already queued (same fd_ptr).
+// Enqueue a chunk for compression.  fd must be open when called.
+// Returns true on success; false if pool exhausted or dup failed.
+static bool enqueue_chunk(int* fd_ptr, int cur_fd,
+                          const char* jfr_path, const char* out_path) {
     pthread_mutex_lock(&g_queue_mu);
     for (auto* t : g_work_queue) {
         if (t->cw_fd_ptr == fd_ptr) {
             pthread_mutex_unlock(&g_queue_mu);
-            return;  // already enqueued
+            return true;  // already queued
         }
     }
-
-    // Grab a task slot from the free list.
     CompressTask* task = nullptr;
-    if (!g_free_list.empty()) {
-        task = g_free_list.front();
-        g_free_list.pop_front();
-    }
+    if (!g_free_list.empty()) { task = g_free_list.front(); g_free_list.pop_front(); }
     pthread_mutex_unlock(&g_queue_mu);
 
     if (!task) {
         HP_ERR("jfr-gz-writer: task pool exhausted — dropping chunk %s", jfr_path);
-        return;
-    }
-
-    // Build output path (no malloc — stack buffers only).
-    char out_path[MAXPATHLEN];
-    if (g_output_path[0]) {
-        snprintf(out_path, sizeof(out_path), "%s", g_output_path);
-    } else {
-        const char* ext = (g_compress == Compress::ZSTD || g_compress == Compress::ZSTDMAX)
-                          ? ".zst" : ".gz";
-        snprintf(out_path, sizeof(out_path), "%s%s", jfr_path, ext);
+        return false;
     }
 
     int dup_fd = dup(cur_fd);
@@ -391,7 +370,7 @@ static void hooked_write_doit(void* self) {
         pthread_mutex_lock(&g_queue_mu);
         g_free_list.push_back(task);
         pthread_mutex_unlock(&g_queue_mu);
-        return;
+        return false;
     }
 
     task->cw_fd_ptr = fd_ptr;
@@ -403,21 +382,95 @@ static void hooked_write_doit(void* self) {
     g_work_queue.push_back(task);
     pthread_mutex_unlock(&g_queue_mu);
 
-    HP_INFO("jfr-gz-writer: queued chunk: %s", task->jfr_path);
+    HP_INFO("jfr-gz-writer: queued chunk: %s", jfr_path);
+    return true;
 }
 
-static void hooked_clear_doit(void* self) {
-    if (g_orig_clear_doit) g_orig_clear_doit(self);
-
-    // Clear::doit fires after post_safepoint_write closes the chunk.
+// Signal compressor that at least one task is ready.
+static void signal_compressor() {
     pthread_mutex_lock(&g_queue_mu);
-    bool has_work = !g_work_queue.empty();
-    if (has_work) {
+    if (!g_work_queue.empty()) {
         g_queue_sig = true;
         pthread_cond_signal(&g_queue_cv);
     }
     pthread_mutex_unlock(&g_queue_mu);
-    if (has_work) HP_DBG("jfr-gz-writer: Clear::doit — signalled compressor");
+}
+
+// Build output path from jfr_path (appends .gz / .zst or uses g_output_path).
+static void make_out_path(const char* jfr_path, char* out_path, size_t outlen) {
+    if (g_output_path[0]) {
+        snprintf(out_path, outlen, "%s", g_output_path);
+    } else {
+        const char* ext = (g_compress == Compress::ZSTD || g_compress == Compress::ZSTDMAX)
+                          ? ".zst" : ".gz";
+        snprintf(out_path, outlen, "%s%s", jfr_path, ext);
+    }
+}
+
+// Hook: JfrChunkWriter::close() — fires for every chunk close.
+// Called with self = JfrChunkWriter*.  fd is still open at entry.
+static void hooked_cw_close(void* self) {
+    int* fd_ptr = (int*)((uint8_t*)self + CW_OFFSET_FD);
+    int  cur_fd = *fd_ptr;
+
+    char jfr_path[MAXPATHLEN] = {};
+    if (cur_fd >= 0) {
+        if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
+            if (g_chunk_path) {
+                void* chunk = *(void**)((uint8_t*)self + CW_OFFSET_CHUNK_PTR);
+                if (chunk) {
+                    const char* p = g_chunk_path(chunk);
+                    if (p && *p) snprintf(jfr_path, sizeof(jfr_path), "%s", p);
+                }
+            }
+        }
+        if (jfr_path[0]) {
+            char out_path[MAXPATHLEN];
+            make_out_path(jfr_path, out_path, sizeof(out_path));
+            enqueue_chunk(fd_ptr, cur_fd, jfr_path, out_path);
+        } else {
+            HP_ERR("jfr-gz-writer: close(): could not determine chunk path — skipping");
+        }
+    }
+
+    // Call original — this closes the fd and sets it to -1.
+    if (g_orig_cw_close) g_orig_cw_close(self);
+
+    // fd is now -1 — compressor can process immediately.
+    signal_compressor();
+}
+
+static void hooked_write_doit(void* self) {
+    if (g_orig_write_doit) g_orig_write_doit(self);
+
+    // Belt-and-suspenders: also enqueue from the safepoint write path in case
+    // JfrChunkWriter::close() hook missed the chunk (shouldn't happen, but safe).
+    void* cw = get_chunk_writer(self);
+    if (!cw) return;
+    int* fd_ptr = (int*)((uint8_t*)cw + CW_OFFSET_FD);
+    int  cur_fd = *fd_ptr;
+    if (cur_fd < 0) return;
+
+    char jfr_path[MAXPATHLEN] = {};
+    if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
+        if (g_chunk_path) {
+            void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
+            if (chunk) {
+                const char* p = g_chunk_path(chunk);
+                if (p && *p) snprintf(jfr_path, sizeof(jfr_path), "%s", p);
+            }
+        }
+    }
+    if (!jfr_path[0]) return;
+
+    char out_path[MAXPATHLEN];
+    make_out_path(jfr_path, out_path, sizeof(out_path));
+    enqueue_chunk(fd_ptr, cur_fd, jfr_path, out_path);
+}
+
+static void hooked_clear_doit(void* self) {
+    if (g_orig_clear_doit) g_orig_clear_doit(self);
+    signal_compressor();
 }
 
 // ── install / uninstall ───────────────────────────────────────────────────────
@@ -425,26 +478,30 @@ static void hooked_clear_doit(void* self) {
 static void install() {
     g_stop.store(false, std::memory_order_relaxed);
 
-    bool ok = true;
-    if (g_patch_write._init(HP_SLOT(JfrSafepointWriteVMOperation, doit),
-                             hooked_write_doit)) {
+    // JfrChunkWriter::close() — fires for every chunk close (periodic + rec.close()).
+    // This is the primary hook; the safepoint VM-ops below are belt-and-suspenders.
+    if (g_patch_cw_close._init("libjvm", "__ZN14JfrChunkWriter5closeEv", hooked_cw_close)) {
+        g_orig_cw_close = g_patch_cw_close.orig;
+        HP_INFO("jfr-gz-writer: JfrChunkWriter::close hooked");
+    } else {
+        HP_ERR("jfr-gz-writer: failed to hook JfrChunkWriter::close — compression may miss final chunk");
+    }
+
+    if (g_patch_write._init(HP_SLOT(JfrSafepointWriteVMOperation, doit), hooked_write_doit)) {
         g_orig_write_doit = g_patch_write.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointWriteVMOperation::doit hooked");
     } else {
         HP_ERR("jfr-gz-writer: failed to hook JfrSafepointWriteVMOperation::doit");
-        ok = false;
     }
 
-    if (g_patch_clear._init(HP_SLOT(JfrSafepointClearVMOperation, doit),
-                             hooked_clear_doit)) {
+    if (g_patch_clear._init(HP_SLOT(JfrSafepointClearVMOperation, doit), hooked_clear_doit)) {
         g_orig_clear_doit = g_patch_clear.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointClearVMOperation::doit hooked");
     } else {
         HP_ERR("jfr-gz-writer: failed to hook JfrSafepointClearVMOperation::doit");
-        ok = false;
     }
 
-    if (ok) HP_INFO("jfr-gz-writer: installed");
+    HP_INFO("jfr-gz-writer: installed");
 }
 
 static void uninstall() {
@@ -457,15 +514,17 @@ static void uninstall() {
         pthread_join(g_compress_tid, nullptr);
         g_compress_tid = 0;
     }
+    g_patch_cw_close.revert();
     g_patch_write.revert();
     g_patch_clear.revert();
+    g_orig_cw_close   = nullptr;
     g_orig_write_doit = nullptr;
     g_orig_clear_doit = nullptr;
 
     if (g_total_chunks > 0) {
-        double ratio   = (g_total_raw_bytes > 0)
-                         ? (double)g_total_cmp_bytes / (double)g_total_raw_bytes * 100.0 : 0.0;
-        double saving  = 100.0 - ratio;
+        double ratio  = (g_total_raw_bytes > 0)
+                        ? (double)g_total_cmp_bytes / (double)g_total_raw_bytes * 100.0 : 0.0;
+        double saving = 100.0 - ratio;
         HP_INFO("jfr-gz-writer: session total — %d chunks, %lld → %lld B, %.1f%% (%.1f%% saved)",
                 g_total_chunks, g_total_raw_bytes, g_total_cmp_bytes, ratio, saving);
     }
