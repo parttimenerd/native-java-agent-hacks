@@ -2316,8 +2316,7 @@ struct AgentContext {
 
     ~AgentContext() {
         revert_all();
-        for (int i = 0; i < npatch_; i++) { delete patches_[i]; patches_[i] = nullptr; }
-        npatch_ = 0;
+        release();
     }
 
     AgentContext(const AgentContext&)            = delete;
@@ -2383,6 +2382,16 @@ struct AgentContext {
             }
         }
         HP_INFO("%s: %d patches reverted", name_, reverted);
+    }
+
+    // Call from VMDeath after revert_all() to disarm the destructor.
+    // The destructor would otherwise call revert_all() again at program exit,
+    // which tries to lock g_registry().lock — a static whose destruction order
+    // relative to file-scope AgentContext statics is undefined, causing
+    // "mutex lock failed: Invalid argument" crashes on macOS/Linux.
+    void release() {
+        for (int i = 0; i < npatch_; i++) { delete patches_[i]; patches_[i] = nullptr; }
+        npatch_ = 0;
     }
 
 private:
