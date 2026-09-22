@@ -296,7 +296,27 @@ static void* compress_thread(void* /*arg*/) {
         g_queue_sig = false;
         pthread_mutex_unlock(&g_queue_mu);
 
-        if (g_stop.load(std::memory_order_acquire)) break;
+        if (g_stop.load(std::memory_order_acquire)) {
+            // Drain any remaining tasks before exiting.
+            // At this point cw_fd_ptr may be dangling (JVM teardown), so
+            // treat all queued tasks as ready regardless of fd state.
+            while (true) {
+                CompressTask* t = nullptr;
+                pthread_mutex_lock(&g_queue_mu);
+                if (!g_work_queue.empty()) {
+                    t = g_work_queue.front();
+                    g_work_queue.pop_front();
+                }
+                pthread_mutex_unlock(&g_queue_mu);
+                if (!t) break;
+                t->cw_fd_ptr = nullptr;  // mark as not tracking fd
+                compress_chunk(t);
+                pthread_mutex_lock(&g_queue_mu);
+                g_free_list.push_back(t);
+                pthread_mutex_unlock(&g_queue_mu);
+            }
+            break;
+        }
 
         // Drain all tasks whose chunk fd is closed (-1).
         while (true) {
