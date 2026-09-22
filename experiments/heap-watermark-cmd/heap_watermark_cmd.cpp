@@ -86,35 +86,34 @@ static Config g_cfg;
 using doit_epilogue_fn_t = void (*)(void* self);
 
 // Patches for every concrete VM_GC_Operation subclass so we intercept all GCs.
-// VtableSlot descriptors: each entry has (lib, vtable_sym, method_sym, description).
 // For subclasses that inherit VM_GC_Operation::doit_epilogue, we use the base
 // class method symbol — find_vtable_slot() will locate it in each vtable.
 struct VtableTarget {
-    const char* vtable_sym;
+    const char* class_name;
     const char* method_sym;
     const char* description;
 };
 
 static constexpr VtableTarget TARGETS[] = {
-    { "__ZTV15VM_GC_Operation",
+    { "VM_GC_Operation",
       "__ZN15VM_GC_Operation13doit_epilogueEv",
       "VM_GC_Operation::doit_epilogue()" },
-    { "__ZTV25VM_G1CollectForAllocation",
+    { "VM_G1CollectForAllocation",
       "__ZN15VM_GC_Operation13doit_epilogueEv",
       "VM_G1CollectForAllocation::doit_epilogue()" },
-    { "__ZTV16VM_G1CollectFull",
+    { "VM_G1CollectFull",
       "__ZN15VM_GC_Operation13doit_epilogueEv",
       "VM_G1CollectFull::doit_epilogue()" },
-    { "__ZTV24VM_G1TryInitiateConcMark",
+    { "VM_G1TryInitiateConcMark",
       "__ZN15VM_GC_Operation13doit_epilogueEv",
       "VM_G1TryInitiateConcMark::doit_epilogue()" },
-    { "__ZTV20VM_GC_HeapInspection",
+    { "VM_GC_HeapInspection",
       "__ZN15VM_GC_Operation13doit_epilogueEv",
       "VM_GC_HeapInspection::doit_epilogue()" },
-    { "__ZTV20VM_GC_Sync_Operation",
+    { "VM_GC_Sync_Operation",
       "__ZN20VM_GC_Sync_Operation13doit_epilogueEv",
       "VM_GC_Sync_Operation::doit_epilogue()" },
-    { "__ZTV20VM_G1PauseConcurrent",
+    { "VM_G1PauseConcurrent",
       "__ZN20VM_G1PauseConcurrent13doit_epilogueEv",
       "VM_G1PauseConcurrent::doit_epilogue()" },
 };
@@ -319,7 +318,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
 
     // Patch the base class vtable first to get g_orig.
     if (!g_patches[0]._init("libjvm",
-                             TARGETS[0].vtable_sym,
+                             hp::make_vtable_sym(TARGETS[0].class_name).c_str(),
                              TARGETS[0].method_sym,
                              replacement_doit_epilogue)) {
         HP_ERR("heap-watermark-cmd: vtable patch failed for %s", TARGETS[0].description);
@@ -330,7 +329,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
     int applied = 1;
     for (int i = 1; i < N_TARGETS; i++) {
         if (g_patches[i]._init("libjvm",
-                               TARGETS[i].vtable_sym,
+                               hp::make_vtable_sym(TARGETS[i].class_name).c_str(),
                                TARGETS[i].method_sym,
                                replacement_doit_epilogue))
             applied++;

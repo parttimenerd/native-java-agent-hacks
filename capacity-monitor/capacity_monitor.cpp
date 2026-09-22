@@ -13,7 +13,6 @@
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
 
-#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
 #include <jvmti.h>
 #include <jni.h>
@@ -33,7 +32,6 @@ static capacity_t g_original_capacity = nullptr;
 static unsigned long replacement_capacity(const void* heap) {
     g_capacity_queries.fetch_add(1, std::memory_order_relaxed);
 
-    // Call original if available
     unsigned long cap = 0;
     if (g_original_capacity) {
         cap = g_original_capacity(heap);
@@ -49,7 +47,7 @@ static unsigned long replacement_capacity(const void* heap) {
     return cap;
 }
 
-static hp::VtablePatch g_patch;
+static hp::AgentContext g_ctx("capacity-monitor");
 
 // ---------------------------------------------------------------------------
 // Agent entry point
@@ -59,14 +57,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
                                      void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    // Patch G1CollectedHeap::capacity() slot 11
-    if (g_patch.apply("libjvm", "__ZTV15G1CollectedHeap", 11,
-                     (void*)replacement_capacity)) {
-        HP_INFO("capacity_monitor: patched G1CollectedHeap::capacity()");
-    } else {
+    auto& p = g_ctx.patch_vtable(HP_SLOT(G1CollectedHeap, capacity),
+                                  (capacity_t)replacement_capacity);
+    if (!g_ctx.ok()) {
         HP_ERR("capacity_monitor: failed to patch");
         return 1;
     }
+    g_original_capacity = p.orig;
+    HP_INFO("capacity_monitor: patched G1CollectedHeap::capacity()");
 
     return 0;
 }
@@ -74,5 +72,5 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
     HP_INFO("capacity_monitor: %d capacity queries during VM lifetime",
             g_capacity_queries.load(std::memory_order_relaxed));
-    g_patch.revert();
+    g_ctx.revert_all();
 }

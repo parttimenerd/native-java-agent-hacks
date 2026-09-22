@@ -16,6 +16,17 @@ struct MethodEntryOffsets {
 
 using resolve_jmethod_id_fn = void* (*)(void* /*jmethodID*/);
 
+inline const char* const* resolve_jmethod_id_symbol_candidates(size_t& count) {
+    static constexpr const char* kResolverSymbols[] = {
+        "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID",
+        "_ZN6Method26checked_resolve_jmethod_idEP10_jmethodID",
+        "__ZN6Method19resolve_jmethod_idEP10_jmethodID",
+        "_ZN6Method19resolve_jmethod_idEP10_jmethodID",
+    };
+    count = sizeof(kResolverSymbols) / sizeof(kResolverSymbols[0]);
+    return kResolverSymbols;
+}
+
 inline bool read_method_entry_offsets(MethodEntryOffsets& out) {
     VMStructLayout layout;
     if (!load_vmstruct_layout(layout)) {
@@ -36,8 +47,15 @@ inline bool read_method_entry_offsets(MethodEntryOffsets& out) {
 }
 
 inline resolve_jmethod_id_fn find_resolve_jmethod_id() {
-    return reinterpret_cast<resolve_jmethod_id_fn>(
-        find_symbol("libjvm", "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID"));
+    size_t candidate_count = 0;
+    const char* const* candidates = resolve_jmethod_id_symbol_candidates(candidate_count);
+    for (size_t i = 0; i < candidate_count; i++) {
+        const char* sym = candidates[i];
+        if (void* addr = find_symbol("libjvm", sym)) {
+            return reinterpret_cast<resolve_jmethod_id_fn>(addr);
+        }
+    }
+    return nullptr;
 }
 
 struct MethodEntryPatch {

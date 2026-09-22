@@ -45,29 +45,6 @@
 #include <pthread.h>
 #include <atomic>
 
-static constexpr int VTABLE_SLOTS = 32;
-
-static const hp::VtableSlot DEFAULT_STREAM_WRITE = {
-    "libjvm",
-    "__ZTV13defaultStream",
-    "__ZN13defaultStream5writeEPKcm",
-    "defaultStream::write(const char*, size_t)"
-};
-
-static const hp::VtableSlot LOG_STDOUT_WRITE = {
-    "libjvm",
-    "__ZTV15LogStdoutOutput",
-    "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
-    "LogStdoutOutput::write(LogDecorations const&, char const*)"
-};
-
-static const hp::VtableSlot LOG_STDERR_WRITE = {
-    "libjvm",
-    "__ZTV15LogStderrOutput",
-    "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
-    "LogStderrOutput::write(LogDecorations const&, char const*)"
-};
-
 // ── write ring buffer ─────────────────────────────────────────────────────────
 // Written by hooks (any thread, no JNI allowed).
 // Drained by drain_buffer() from the dedicated drain thread only.
@@ -395,8 +372,8 @@ static bool install() {
         void* stream = *(void**)tty_sym;
         if (stream) {
             void** orig_vptr = *(void***)stream;
-            int write_slot = hp::find_vtable_slot(DEFAULT_STREAM_WRITE);
-            if (write_slot >= 0 && g_tty_patch.prepare(stream, VTABLE_SLOTS)) {
+            int write_slot = hp::find_vtable_slot(HP_SLOT(defaultStream, write));
+            if (write_slot >= 0 && g_tty_patch.prepare(stream, HP_SLOT(defaultStream, write))) {
                 g_orig_tty_write = (tty_write_fn_t)orig_vptr[write_slot];
                 g_tty_patch.patch_slot(write_slot, (void*)hooked_tty_write);
                 g_tty_patch.commit(stream);
@@ -407,9 +384,9 @@ static bool install() {
     }
 
     // Hook LogStdoutOutput::write — captures -Xlog:...:stdout output
-    if (g_patch_stdout._init(LOG_STDOUT_WRITE.lib,
-                              LOG_STDOUT_WRITE.vtable_sym,
-                              LOG_STDOUT_WRITE.method_sym,
+    if (g_patch_stdout._init("libjvm",
+                              hp::make_vtable_sym("LogStdoutOutput").c_str(),
+                              "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
                               hooked_xlog_stdout)) {
         g_orig_xlog_stdout = g_patch_stdout.orig;
         HP_INFO("tty-hijack-jfr: LogStdoutOutput::write hooked");
@@ -417,15 +394,14 @@ static bool install() {
     }
 
     // Hook LogStderrOutput::write — captures -Xlog:...:stderr output
-    if (g_patch_stderr._init(LOG_STDERR_WRITE.lib,
-                              LOG_STDERR_WRITE.vtable_sym,
-                              LOG_STDERR_WRITE.method_sym,
+    if (g_patch_stderr._init("libjvm",
+                              hp::make_vtable_sym("LogStderrOutput").c_str(),
+                              "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
                               hooked_xlog_stderr)) {
         g_orig_xlog_stderr = g_patch_stderr.orig;
         HP_INFO("tty-hijack-jfr: LogStderrOutput::write hooked");
         ok = true;
     }
-
     return ok;
 }
 

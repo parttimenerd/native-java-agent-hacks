@@ -6,11 +6,16 @@
  *  1. hp::find_symbol(lib, sym)       — locate private symbols at runtime
  *  2. hp::make_writable / restore_protection
  *                                     — page-protection primitives
- *  3. hp::VtableSlot                  — descriptor for a virtual dispatch slot
- *     hp::find_vtable_slot(desc)      — resolve slot index by scanning the vtable
+ *  3. hp::SlotSpec                    — descriptor for a virtual dispatch slot
+ *     hp::VtableSlot                  — legacy descriptor (mangled names)
+ *     hp::VtableSlotCandidates<N>     — N alternative (vtable, method) pairs for cross-JDK compat
+ *     hp::find_vtable_slot(spec)      — resolve slot index by scanning the vtable
+ *     hp::make_vtable_sym(class_name) — build Itanium-mangled vtable symbol at runtime
  *     hp::scan_vtable_base(...)       — low-level scan helper (for testing)
+ *     hp::vtable_nslots(lib, sym)     — measure vtable entry count from loaded image
+ *     hp::demangle(sym)               — Itanium demangler (abi::__cxa_demangle wrapper)
  *  4. hp::AgentContext                — RAII patch factory; owns and reverts all patches
- *     ag.patch_vtable<Fn>(...)        — patch a shared vtable slot (all instances)
+ *     ag.patch_vtable(HP_SLOT(...), fn)  — patch a shared vtable slot (all instances)
  *     ag.patch_inline<Fn>(...)        — overwrite a non-virtual function
  *     ag.patch_instance_vtable(...)   — redirect one object's virtual dispatch
  *  5. hp::log_patch_inventory()       — dump active patches to log
@@ -25,12 +30,8 @@
  *      jvmtiEnv* jvmti = nullptr;
  *      if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) return JNI_ERR;
  *
- *      static const hp::VtableSlot MY_SLOT = {
- *          "libjvm", "__ZTV...", "_ZN...4doitEv", "ClassName::doit()"
- *      };
  *      using DoitFn = void(*)(void*);
- *      auto& p = g_ctx.patch_vtable<DoitFn>(
- *          MY_SLOT.lib, MY_SLOT.vtable_sym, MY_SLOT.method_sym, my_doit_hook);
+ *      auto& p = g_ctx.patch_vtable(HP_SLOT(ClassName, doit), (DoitFn)my_doit_hook);
  *      if (!g_ctx.ok()) {
  *          fprintf(stderr, "hotpatch failed: %s\n", g_ctx.error_message().data());
  *          return JNI_ERR;
@@ -43,6 +44,19 @@
  *      jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
  *      return JNI_OK;
  *  }
+ *
+ * HP_SLOT macros
+ * ──────────────
+ *  HP_SLOT(ClassName, method)           — libjvm, match first overload
+ *  HP_SLOT_ARGS(ClassName, method, ...) — libjvm, disambiguate by arg types
+ *  HP_SLOT_IN(lib, ClassName, method)   — explicit library (for non-libjvm targets)
+ *
+ * Per-instance vtable patch (InstanceVtablePatch)
+ * ─────────────────────────────────────────────────
+ *  hp::InstanceVtablePatch p;
+ *  p.prepare(obj_ptr, HP_SLOT(MyClass, vfunc));  // auto-sizes from class vtable
+ *  p.patch_slot(HP_SLOT(MyClass, vfunc), (void*)my_hook);
+ *  p.commit(obj_ptr);
  *
  * Logging
  * ───────
@@ -57,7 +71,7 @@
  *  • Apple Silicon PPL blocks mprotect on __DATA_CONST — use make_writable().
  *  • InlinePatch supports aarch64 (macOS + Linux) and x86_64 Linux.
  *    The bounce page uses vm_allocate on macOS, mmap on Linux.
- *  • Vtable slot numbers change between JDK versions — use VtableSlot descriptors
+ *  • Vtable slot numbers change between JDK versions — use HP_SLOT() macros
  *    with find_vtable_slot() to scan at runtime (never hardcode a slot number).
  *
  * Verified on: SapMachine 25/OpenJDK 25 aarch64 macOS Sequoia, x86_64 Linux.
@@ -72,8 +86,10 @@
 #include <pthread.h>
 #include <mutex>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <type_traits>
+#include <cxxabi.h>
 
 #ifdef __APPLE__
 #  include <mach-o/dyld.h>
@@ -81,6 +97,7 @@
 #  include <mach-o/nlist.h>
 #  include <mach/mach.h>
 #  include <libkern/OSCacheControl.h>
+#  include <dlfcn.h>
 #else
 #  include <dlfcn.h>
 #  include <elf.h>
@@ -148,16 +165,42 @@ inline int parse_log_level(const char* options) {
 #  undef HP_INFO
 #  undef HP_DBG
 #  undef HP_TRACE
+#  include <cstdarg>
+#  include <cstdio>
+#  include <string>
+#  include <vector>
 #  include <spdlog/spdlog.h>
 #  include <spdlog/sinks/stdout_color_sinks.h>
+
+namespace hp {
+inline std::string vformat_printf(const char* fmt, va_list ap) {
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
+    int needed = vsnprintf(nullptr, 0, fmt, ap_copy);
+    va_end(ap_copy);
+    if (needed < 0) return std::string(fmt ? fmt : "");
+    std::vector<char> buf(static_cast<size_t>(needed) + 1);
+    vsnprintf(buf.data(), buf.size(), fmt, ap);
+    return std::string(buf.data(), static_cast<size_t>(needed));
+}
+
+inline std::string format_printf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::string out = vformat_printf(fmt, ap);
+    va_end(ap);
+    return out;
+}
+} // namespace hp
+
 #  define HP_ERR(fmt, ...)   do { auto _l = spdlog::get("hotpatch"); \
-     if (_l) _l->error(fmt, ##__VA_ARGS__); } while(0)
+     if (_l) _l->error("{}", hp::format_printf(fmt, ##__VA_ARGS__)); } while(0)
 #  define HP_INFO(fmt, ...)  do { auto _l = spdlog::get("hotpatch"); \
-     if (_l) _l->info(fmt, ##__VA_ARGS__); } while(0)
+     if (_l) _l->info("{}", hp::format_printf(fmt, ##__VA_ARGS__)); } while(0)
 #  define HP_DBG(fmt, ...)   do { auto _l = spdlog::get("hotpatch"); \
-     if (_l) _l->debug(fmt, ##__VA_ARGS__); } while(0)
+     if (_l) _l->debug("{}", hp::format_printf(fmt, ##__VA_ARGS__)); } while(0)
 #  define HP_TRACE(fmt, ...) do { auto _l = spdlog::get("hotpatch"); \
-     if (_l) _l->trace(fmt, ##__VA_ARGS__); } while(0)
+     if (_l) _l->trace("{}", hp::format_printf(fmt, ##__VA_ARGS__)); } while(0)
 #endif
 
 namespace hp {
@@ -266,6 +309,236 @@ inline bool is_readable(const void* addr) {
     return mincore((void*)((uintptr_t)addr & ~4095UL), 4096, &vec) == 0 && (vec & 1);
 #endif
 }
+
+// ── x86_64 instruction length decoder ────────────────────────────────────────
+//
+// Minimal decoder used by InlinePatch to find a clean instruction boundary at
+// or past byte N so the bounce stub's resume jump points to a valid opcode.
+// Only needs to be correct for the first ~32 bytes of any function we might
+// patch; instructions beyond 15 bytes don't exist in real code.
+//
+// Returns the total decoded length, or 0 if decoding fails.
+
+#if defined(__x86_64__)
+namespace x86 {
+
+inline int insn_len(const uint8_t* p, int remaining) {
+    if (remaining <= 0) return 0;
+    int off = 0;
+
+    // Legacy prefixes (groups 1-4)
+    for (int np = 0; np < 4 && off < remaining; np++) {
+        uint8_t b = p[off];
+        if (b == 0xF0 || b == 0xF2 || b == 0xF3 ||  // group 1
+            b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65 ||  // group 2
+            b == 0x66 ||  // group 3
+            b == 0x67) {  // group 4
+            off++;
+        } else {
+            break;
+        }
+    }
+
+    // REX prefix (40-4F)
+    bool rex_w = false;
+    if (off < remaining && (p[off] & 0xF0) == 0x40) {
+        rex_w = (p[off] & 0x08) != 0;
+        off++;
+    }
+
+    if (off >= remaining) return 0;
+
+    uint8_t opc = p[off++];
+
+    // Two-byte opcode escape
+    bool two_byte = false;
+    if (opc == 0x0F) {
+        if (off >= remaining) return 0;
+        opc = p[off++];
+        two_byte = true;
+    }
+
+    // Decode ModRM-based instructions
+    // Returns modRM size (modRM byte + SIB + disp), or -1 if no ModRM
+    auto modrm_size = [&]() -> int {
+        if (off >= remaining) return -1;
+        uint8_t modrm = p[off];
+        int mod = (modrm >> 6) & 3;
+        int rm  = modrm & 7;
+        int sz = 1;  // ModRM byte
+        off++;
+
+        if (mod == 3) {
+            // register direct
+        } else {
+            // SIB?
+            if (rm == 4) { // SIB present
+                if (off >= remaining) return -1;
+                off++; sz++;
+                // SIB base == 5 with mod==0 => 4-byte disp
+                if (mod == 0 && (p[off - 1] & 7) == 5) {
+                    sz += 4; off += 4;
+                }
+            }
+            if (mod == 0 && rm == 5) {
+                sz += 4; off += 4;  // RIP-relative disp32
+            } else if (mod == 1) {
+                sz += 1; off += 1;
+            } else if (mod == 2) {
+                sz += 4; off += 4;
+            }
+        }
+        return sz;
+    };
+
+    if (!two_byte) {
+        switch (opc) {
+            // 1-byte instructions (no operands)
+            case 0x50: case 0x51: case 0x52: case 0x53:
+            case 0x54: case 0x55: case 0x56: case 0x57:  // push reg
+            case 0x58: case 0x59: case 0x5A: case 0x5B:
+            case 0x5C: case 0x5D: case 0x5E: case 0x5F:  // pop reg
+            case 0x90: // NOP
+            case 0xC3: case 0xCB: // ret
+            case 0xF3: // actually a prefix handled above, but guard
+            case 0x9C: case 0x9D: // pushf/popf
+                return off;
+
+            // endbr64 (F3 0F 1E FA) — should be handled as prefix+... but
+            // 0xF3 is consumed as prefix, then 0x0F starts two-byte path.
+            // Special-case here just in case prefix loop didn't get it:
+            case 0x1E:
+                // If preceded by F3 0F, this is endbr64 = 4 bytes total
+                // At this point off already consumed the 0x1E
+                // Check the next byte: endbr64 has 0xFA after 0x1E
+                if (off < remaining && p[off] == 0xFA) {
+                    off++; return off;
+                }
+                // else just the 1-byte form (unlikely in practice)
+                return off;
+
+            // 1-byte immediate
+            case 0x6A: // push imm8
+            case 0xEB: // jmp rel8
+            case 0x70: case 0x71: case 0x72: case 0x73:
+            case 0x74: case 0x75: case 0x76: case 0x77:
+            case 0x78: case 0x79: case 0x7A: case 0x7B:
+            case 0x7C: case 0x7D: case 0x7E: case 0x7F:  // jcc rel8
+            case 0xE0: case 0xE1: case 0xE2: case 0xE3:  // loop/jcxz
+                off += 1; return off;
+
+            // 4-byte immediate (or 8 with REX.W)
+            case 0xE8: // call rel32
+            case 0xE9: // jmp rel32
+                off += 4; return off;
+
+            // 4-byte immediate (no REX scaling)
+            case 0x68: // push imm32
+                off += 4; return off;
+
+            // MOV reg, imm (B8-BF)
+            case 0xB8: case 0xB9: case 0xBA: case 0xBB:
+            case 0xBC: case 0xBD: case 0xBE: case 0xBF:
+                off += rex_w ? 8 : 4; return off;
+
+            // MOV AL/AX/EAX/RAX, moffs (A0-A3), MOV moffs, AL/... (A2-A3)
+            case 0xA0: case 0xA1: case 0xA2: case 0xA3:
+                off += 8; return off;  // 64-bit moffs
+
+            // Arithmetic group (80-83)
+            case 0x80: { int ms = modrm_size(); if (ms < 0) return 0; off += 1; return off; }  // imm8
+            case 0x81: { int ms = modrm_size(); if (ms < 0) return 0; off += rex_w ? 4 : 4; return off; }  // imm32
+            case 0x83: { int ms = modrm_size(); if (ms < 0) return 0; off += 1; return off; }  // imm8
+
+            // MOV r/m, r  /  MOV r, r/m (88-8B)
+            case 0x88: case 0x89: case 0x8A: case 0x8B:
+            { int ms = modrm_size(); if (ms < 0) return 0; return off; }
+
+            // Arithmetic op r/m, r  (00-3B pattern: 6 opcodes × 6 ops)
+            case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:  // ADD
+            case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D:  // OR
+            case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15:  // ADC
+            case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D:  // SBB
+            case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:  // AND
+            case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D:  // SUB
+            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:  // XOR
+            case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D:  // CMP
+            {
+                // *04 and *05 forms take no ModRM (AL/rAX, imm)
+                uint8_t lo = opc & 7;
+                if (lo == 4) { off += 1; return off; }  // imm8
+                if (lo == 5) { off += rex_w ? 8 : 4; return off; }  // imm32/64
+                int ms = modrm_size(); if (ms < 0) return 0; return off;
+            }
+
+            // MOV r/m, imm (C6=byte, C7=word/dword/qword)
+            case 0xC6: { int ms = modrm_size(); if (ms < 0) return 0; off += 1; return off; }
+            case 0xC7: { int ms = modrm_size(); if (ms < 0) return 0; off += 4; return off; }
+
+            // LEA r, m
+            case 0x8D: { int ms = modrm_size(); if (ms < 0) return 0; return off; }
+
+            // CALL/JMP r/m (FF /2 and FF /4)
+            case 0xFF: { int ms = modrm_size(); if (ms < 0) return 0; return off; }
+
+            // TEST r/m (84, 85), XCHG (86, 87)
+            case 0x84: case 0x85: case 0x86: case 0x87:
+            { int ms = modrm_size(); if (ms < 0) return 0; return off; }
+
+            // PUSH/POP ES/CS/SS/DS (legacy 16-bit, 1 byte in 64-bit mode)
+            // SUB rsp, imm is C7 /5 already handled; also 48 83 EC xx
+            case 0x48: // already consumed as REX above normally; defensive
+                return 0;
+
+            default:
+                return 0;  // unknown
+        }
+    } else {
+        // Two-byte opcodes (0F xx)
+        switch (opc) {
+            // Jcc rel32 (0F 80-8F)
+            case 0x80: case 0x81: case 0x82: case 0x83:
+            case 0x84: case 0x85: case 0x86: case 0x87:
+            case 0x88: case 0x89: case 0x8A: case 0x8B:
+            case 0x8C: case 0x8D: case 0x8E: case 0x8F:
+                off += 4; return off;
+
+            // MOVZX/MOVSX (0F B6/B7/BE/BF)
+            case 0xB6: case 0xB7: case 0xBE: case 0xBF:
+            { int ms = modrm_size(); if (ms < 0) return 0; return off; }
+
+            // endbr64: 0F 1E FA (but we consume 0F as two_byte, then 0x1E here)
+            case 0x1E:
+                if (off < remaining && p[off] == 0xFA) { off++; return off; }
+                return off;
+
+            // IMUL r, r/m (0F AF)
+            case 0xAF:
+            { int ms = modrm_size(); if (ms < 0) return 0; return off; }
+
+            // MOV r, cr/dr etc.: rarely in user code, skip
+            default:
+                return 0;
+        }
+    }
+}
+
+// Find the smallest N >= min_bytes such that N is on an instruction boundary.
+// Decodes instructions starting at p[0] until the cumulative decoded length >= min_bytes.
+// Returns N (1..max_bytes), or 0 if decoding fails before reaching min_bytes.
+inline int insn_boundary(const uint8_t* p, int min_bytes, int max_bytes = 32) {
+    int pos = 0;
+    while (pos < min_bytes) {
+        int len = insn_len(p + pos, max_bytes - pos);
+        if (len <= 0) return 0;  // decode failure
+        pos += len;
+        if (pos > max_bytes) return 0;  // went too far
+    }
+    return pos;
+}
+
+} // namespace x86
+#endif // __x86_64__
 
 } // namespace detail
 
@@ -507,8 +780,137 @@ inline void* find_symbol(const char* lib_substr, const char* sym_name) {
 
 // (find_symbols_batch removed — find_symbol() caches results after first call)
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 2.  Page protection  +  atomic pointer write
+/*
+ * find_symbol_size(lib_substr, sym_name)
+ *
+ * Returns the byte size of the named symbol in the first matching loaded image,
+ * or 0 if not found or size is unavailable.
+ * On macOS: walks LC_SYMTAB nlist_64 entries; size = next symbol's address - this one's.
+ * On Linux: reads st_size from the ELF dynamic symbol table.
+ */
+inline size_t find_symbol_size(const char* lib_substr, const char* sym_name) {
+    if (!lib_substr || !sym_name) return 0;
+    const char* want = sym_name + (sym_name[0] == '_' ? 1 : 0);
+
+#ifdef __APPLE__
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char* name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, lib_substr)) continue;
+
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const mach_header_64* mh = (const mach_header_64*)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+
+        const load_command*       lc       = (const load_command*)((char*)mh + sizeof(mach_header_64));
+        const symtab_command*     symtab   = nullptr;
+        const segment_command_64* linkedit = nullptr;
+        for (uint32_t j = 0; j < mh->ncmds; j++) {
+            if (lc->cmdsize == 0) break;
+            if (lc->cmd == LC_SYMTAB) symtab = (const symtab_command*)lc;
+            else if (lc->cmd == LC_SEGMENT_64) {
+                const auto* seg = (const segment_command_64*)lc;
+                if (strncmp(seg->segname, "__LINKEDIT", 10) == 0) linkedit = seg;
+            }
+            lc = (const load_command*)((char*)lc + lc->cmdsize);
+        }
+        if (!symtab || !linkedit || symtab->nsyms == 0) continue;
+
+        const char* link_base = (const char*)((uintptr_t)linkedit->vmaddr + (uintptr_t)slide
+                                              - (uintptr_t)linkedit->fileoff);
+        const nlist_64* syms_ptr = (const nlist_64*)(link_base + symtab->symoff);
+        const char*     strtab   = link_base + symtab->stroff;
+        uintptr_t le_start = (uintptr_t)linkedit->vmaddr + (uintptr_t)slide;
+        uintptr_t le_end   = le_start + linkedit->vmsize;
+        if ((uintptr_t)syms_ptr < le_start || (uintptr_t)syms_ptr >= le_end) continue;
+        uint32_t strtab_size = (uint32_t)(le_end - (uintptr_t)strtab);
+
+        // Find our symbol; also track the nearest following symbol in the same section.
+        uintptr_t target_addr = 0;
+        uint8_t   target_sect = 0;
+        uintptr_t next_addr   = UINTPTR_MAX;
+
+        for (uint32_t k = 0; k < symtab->nsyms; k++) {
+            const nlist_64& s = syms_ptr[k];
+            if ((s.n_type & 0xe0) != 0) continue;
+            if (s.n_sect == NO_SECT) continue;
+            if (s.n_un.n_strx >= strtab_size) continue;
+            const char* sname = strtab + s.n_un.n_strx;
+            if (sname[0] == '_') sname++;
+            uintptr_t addr = (uintptr_t)s.n_value + (uintptr_t)slide;
+            if (strcmp(sname, want) == 0) {
+                target_addr = addr;
+                target_sect = s.n_sect;
+            }
+        }
+        if (!target_addr) continue;
+
+        // Second pass: find smallest addr > target_addr in the same section.
+        for (uint32_t k = 0; k < symtab->nsyms; k++) {
+            const nlist_64& s = syms_ptr[k];
+            if ((s.n_type & 0xe0) != 0) continue;
+            if (s.n_sect == NO_SECT || s.n_sect != target_sect) continue;
+            uintptr_t addr = (uintptr_t)s.n_value + (uintptr_t)slide;
+            if (addr > target_addr && addr < next_addr) next_addr = addr;
+        }
+        if (next_addr == UINTPTR_MAX) return 0;
+        return (size_t)(next_addr - target_addr);
+    }
+    return 0;
+#else
+    struct Ctx { const char* lib; const char* want; size_t size; };
+    Ctx ctx{ lib_substr, want, 0 };
+    dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
+        Ctx* c = (Ctx*)data;
+        if (!info->dlpi_name || !strstr(info->dlpi_name, c->lib)) return 0;
+        const ElfW(Dyn)* dyn = nullptr;
+        for (int i = 0; i < info->dlpi_phnum; i++) {
+            if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+                dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+                break;
+            }
+        }
+        if (!dyn) return 0;
+        const ElfW(Sym)* symtab = nullptr;
+        const char*      strtab = nullptr;
+        ElfW(Xword)      strsz  = 0;
+        uint32_t*        gnu_hash = nullptr;
+        for (const ElfW(Dyn)* d = dyn; d->d_tag != DT_NULL; d++) {
+            switch (d->d_tag) {
+                case DT_SYMTAB:   symtab   = (const ElfW(Sym)*)d->d_un.d_ptr; break;
+                case DT_STRTAB:   strtab   = (const char*)d->d_un.d_ptr;      break;
+                case DT_STRSZ:    strsz    = d->d_un.d_val;                   break;
+                case DT_GNU_HASH: gnu_hash = (uint32_t*)d->d_un.d_ptr;        break;
+                default: break;
+            }
+        }
+        if (!symtab || !strtab || !gnu_hash) return 0;
+        // Use gnu_hash bloom/bucket chain to find symbol count.
+        uint32_t nbuckets   = gnu_hash[0];
+        uint32_t symoffset  = gnu_hash[1];
+        uint32_t bloom_size = gnu_hash[2];
+        const uint32_t* buckets = gnu_hash + 4 + (bloom_size * sizeof(ElfW(Addr)) / sizeof(uint32_t));
+        const uint32_t* chains  = buckets + nbuckets;
+        // Find max symbol index to bound scan.
+        uint32_t max_sym = symoffset;
+        for (uint32_t b = 0; b < nbuckets; b++) if (buckets[b] > max_sym) max_sym = buckets[b];
+        for (uint32_t s = symoffset; s <= max_sym + 128; s++) {
+            const ElfW(Sym)& sym = symtab[s];
+            if (strsz > 0 && sym.st_name >= (uint32_t)strsz) break;
+            const char* sname = strtab + sym.st_name;
+            if (strcmp(sname, c->want) == 0) {
+                c->size = (size_t)sym.st_size;
+                return 1;
+            }
+            if (s >= symoffset && (chains[s - symoffset] & 1)) break;  // end of chain
+        }
+        return 0;
+    }, &ctx);
+    return ctx.size;
+#endif
+}
+
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
@@ -609,6 +1011,65 @@ inline bool restore_protection(void* addr, size_t len,
 #endif
 }
 
+inline bool query_page_protection(const void* addr,
+#ifdef __APPLE__
+                                  vm_prot_t* prot_out
+#else
+                                  int* prot_out
+#endif
+) {
+    if (!addr || !prot_out) {
+        HP_ERR("query_page_protection: null argument (addr=%p prot_out=%p)", addr, (void*)prot_out);
+        return false;
+    }
+#ifdef __APPLE__
+    vm_address_t region = (vm_address_t)addr;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &region, &size,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &cnt, &obj);
+    if (kr != KERN_SUCCESS || region > (vm_address_t)addr) {
+        HP_ERR("query_page_protection: vm_region_64 failed for %p (kr=%d)", addr, (int)kr);
+        return false;
+    }
+    *prot_out = info.protection;
+    return true;
+#else
+    uintptr_t target = (uintptr_t)addr;
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) {
+        HP_ERR("query_page_protection: fopen(/proc/self/maps) failed (errno=%d)", (int)errno);
+        return false;
+    }
+
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        char perms[5] = {};
+        if (sscanf(line, "%llx-%llx %4s", &start, &end, perms) != 3) continue;
+        if (target < (uintptr_t)start || target >= (uintptr_t)end) continue;
+
+        int prot = 0;
+        if (perms[0] == 'r') prot |= PROT_READ;
+        if (perms[1] == 'w') prot |= PROT_WRITE;
+        if (perms[2] == 'x') prot |= PROT_EXEC;
+        *prot_out = prot;
+        found = true;
+        break;
+    }
+    fclose(maps);
+    if (!found) {
+        HP_ERR("query_page_protection: address %p not found in /proc/self/maps", addr);
+    }
+    return found;
+#endif
+}
+
 /*
  * write_ptr_atomic(location, new_value)
  *
@@ -648,6 +1109,7 @@ inline void** vptr_base_of(void* vtable_sym_addr) {
 // ── Patch base class ──────────────────────────────────────────────────────────
 
 struct PatchBase {
+    virtual bool is_active_base() const = 0;
     virtual void revert_base() = 0;
     virtual ~PatchBase() = default;
 };
@@ -665,7 +1127,7 @@ struct PatchRecord {
     void*       repl_addr;
 };
 
-static constexpr int kMaxRegistry = 64;
+static constexpr int kMaxRegistry = 65;
 
 struct PatchRegistry {
     PatchRecord        entries[kMaxRegistry] = {};
@@ -719,7 +1181,7 @@ inline void registry_reactivate_by_slot(void* slot_ptr) {
     PatchRegistry& r = g_registry();
     std::lock_guard<std::mutex> guard(r.lock);
     for (int i = 0; i < r.count; i++) {
-        if (r.entries[i].slot_ptr == slot_ptr) {
+        if (r.entries[i].slot_ptr == slot_ptr && !r.entries[i].active) {
             r.entries[i].active = true;
             break;
         }
@@ -804,8 +1266,231 @@ inline int find_vtable_slot(const VtableSlot& s, int max_scan = 512) {
     return slot;
 }
 
+/*
+ * VtableSlotCandidates<N> — try N alternative (vtable_sym, method_sym) pairs in order.
+ *
+ * JDK versions differ in class names, method signatures, and mangling.  Rather than
+ * writing one VtableSlot per JDK version and selecting at compile time, list all
+ * candidates and let find_vtable_slot() try each at runtime.
+ *
+ * Example — handle JDK 21 and JDK 25 method rename:
+ *
+ *   static const hp::VtableSlotCandidates<2> MY_SLOT = { "libjvm",
+ *       "VM_G1Collect::doit()", {
+ *         { "__ZTV25VM_G1CollectForAllocation", "__ZN25VM_G1CollectForAllocation4doitEv" },
+ *         { "__ZTV21VM_G1CollectForAlloc",      "__ZN21VM_G1CollectForAlloc4doitEv" },
+ *       }
+ *   };
+ *   int slot = hp::find_vtable_slot(MY_SLOT);
+ *
+ * On Linux the platform prefix is "_ZTV"/"_ZN"; on macOS it is "__ZTV"/"__ZN".
+ * List the macOS forms — find_symbol() strips one leading underscore automatically.
+ */
+template<int N>
+struct VtableSlotCandidates {
+    static_assert(N >= 1 && N <= 32, "VtableSlotCandidates: N must be 1..32");
+    struct Pair {
+        const char* vtable_sym;  ///< Mangled vtable symbol, e.g. "__ZTV25VM_G1CollectForAllocation"
+        const char* method_sym;  ///< Mangled method symbol, e.g. "__ZN25VM_G1CollectForAllocation4doitEv"
+    };
+    const char* lib;         ///< Library path substring, e.g. "libjvm"
+    const char* description; ///< Human-readable name for logs
+    Pair        candidates[N];
+};
+
+/*
+ * find_vtable_slot(VtableSlotCandidates) — try each candidate in order, return first match.
+ *
+ * Logs which candidate matched (or that all failed).
+ * Returns slot index (≥0) or -1 if no candidate matched.
+ */
+template<int N>
+inline int find_vtable_slot(const VtableSlotCandidates<N>& c, int max_scan = 512) {
+    for (int i = 0; i < N; i++) {
+        const VtableSlot s{ c.lib, c.candidates[i].vtable_sym,
+                            c.candidates[i].method_sym, c.description };
+        void* vtable = find_symbol(s.lib, s.vtable_sym);
+        if (!vtable) continue;
+        void* method = find_symbol(s.lib, s.method_sym);
+        if (!method) continue;
+        void** base = (void**)vtable + 2;
+        int slot = scan_vtable_base(base, method, max_scan, s.description);
+        if (slot >= 0) {
+            HP_INFO("find_vtable_slot: %s found at slot %d (candidate %d/%d: %s)",
+                    c.description, slot, i + 1, N, s.vtable_sym);
+            return slot;
+        }
+    }
+    HP_ERR("find_vtable_slot: %s — none of %d candidate(s) matched", c.description, N);
+    return -1;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// 4.  In-place vtable patch  (shared vtable, affects ALL instances)
+// SlotSpec — human-readable vtable slot descriptor (no mangling required)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/*
+ * SlotSpec — describes a vtable slot by unmangled class/method names.
+ *
+ * Resolved at runtime by building the mangled vtable symbol from class_name,
+ * then walking vtable slots and demangling each pointer to find the match.
+ *
+ * Use the HP_SLOT / HP_SLOT_ARGS / HP_SLOT_IN macros to construct these.
+ */
+struct SlotSpec {
+    const char* lib;         ///< Library path substring, e.g. "libjvm"
+    const char* class_name;  ///< Unmangled class name, e.g. "VM_G1CollectForAllocation"
+    const char* method_name; ///< Unmangled method name, e.g. "doit"
+    const char* arg_types;   ///< Optional arg types for disambiguation,
+                             ///< e.g. "GCCause::Cause" — nullptr = first match
+};
+
+/*
+ * make_vtable_sym(class_name)
+ *
+ * Build the Itanium-mangled vtable symbol at runtime.
+ * "__ZTV" + decimal_length + class_name
+ * e.g. "VM_G1CollectForAllocation" (25 chars) → "__ZTV25VM_G1CollectForAllocation"
+ *
+ * find_symbol() strips one leading underscore automatically, so the
+ * macOS double-underscore form works on Linux too.
+ */
+inline std::string make_vtable_sym(const char* class_name) {
+    if (!class_name) return {};
+    return std::string("__ZTV") + std::to_string(strlen(class_name)) + class_name;
+}
+
+// Forward declaration for the ASan query API — needed at file scope, not inside a function.
+#if (defined(__has_feature) && __has_feature(address_sanitizer)) || defined(__SANITIZE_ADDRESS__)
+extern "C" int __asan_address_is_poisoned(const void*);
+#endif
+
+/*
+ * vtable_nslots(lib, vtable_sym, max_scan)
+ *
+ * Estimate the number of virtual function slots in a vtable by scanning for
+ * consecutive non-null pointers beyond the ABI header (offset-to-top + RTTI).
+ *
+ * Useful for determining the `nslots` argument to InstanceVtablePatch::prepare().
+ * The returned count is the number of slots that appear populated, capped at max_scan.
+ *
+ * Example:
+ *   int n = hp::vtable_nslots("libjvm", "__ZTV15G1CollectedHeap");
+ *   g_patch.prepare(heap_obj, n + 4);  // +4 headroom for derived overrides
+ */
+inline int vtable_nslots(const char* lib, const char* vtable_sym, int max_scan = 512) {
+    void* vtable = find_symbol(lib, vtable_sym);
+    if (!vtable) {
+        HP_ERR("vtable_nslots: '%s' not found", vtable_sym);
+        return -1;
+    }
+    void** base = (void**)vtable + 2;   // skip offset-to-top and RTTI
+    if (!detail::is_readable(base)) {
+        HP_ERR("vtable_nslots: vptr base %p not readable", (void*)base);
+        return -1;
+    }
+    int n = 0;
+    // Clamp max_scan to the symbol's actual byte size when available.
+    // On some builds (e.g. ASan with instrumented globals) the symbol table
+    // may report a larger size than the true vtable; dladdr per slot stops early.
+    size_t sym_size = find_symbol_size(lib, vtable_sym);
+    if (sym_size > 0) {
+        int size_slots = (int)(sym_size / sizeof(void*)) - 2;  // subtract offset-to-top + RTTI
+        if (size_slots > 0 && size_slots < max_scan) max_scan = size_slots;
+    }
+    for (int i = 0; i < max_scan; i++) {
+        if (!detail::is_readable(base + i)) break;
+#if (defined(__has_feature) && __has_feature(address_sanitizer)) || defined(__SANITIZE_ADDRESS__)
+        // Under ASan, reads past a symbol's true end are poisoned even if page-readable.
+        // Use the ASan query API to avoid false-positive overflow reports.
+        if (__asan_address_is_poisoned(base + i)) break;
+#endif
+        void* fn = base[i];
+        if (!fn) break;   // null slot marks end of vtable
+        // Verify this looks like a code pointer via dladdr — stops at the first
+        // slot that doesn't resolve to a known function (e.g. past-the-end padding).
+        Dl_info info{};
+        if (!dladdr(fn, &info) || !info.dli_sname) break;
+        n = i + 1;
+    }
+    HP_DBG("vtable_nslots: %s → %d slots", vtable_sym, n);
+    return n;
+}
+
+/*
+ * demangle(sym)
+ *
+ * Demangle an Itanium-mangled C++ symbol (e.g. "__ZN25VM_G1CollectForAllocation4doitEv")
+ * into a human-readable form (e.g. "VM_G1CollectForAllocation::doit()").
+ * Returns the input unchanged if demangling fails (symbol is already readable).
+ *
+ * Useful for building description strings and for diagnostic output.
+ * Thread-safe: uses a local allocation per call.
+ */
+inline std::string demangle(const char* sym) {
+    if (!sym) return {};
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(sym, nullptr, nullptr, &status);
+    if (status == 0 && demangled) {
+        std::string result(demangled);
+        free(demangled);
+        return result;
+    }
+    return std::string(sym);
+}
+
+/*
+ * find_vtable_slot(SlotSpec, max_scan)
+ *
+ * Locate a vtable slot by demangled name matching — no mangled symbols needed.
+ * Builds the vtable symbol from spec.class_name, walks slots [0, max_scan),
+ * demangles each pointer, and matches "ClassName::method_name(" + optional arg_types.
+ *
+ * Returns slot index (≥0) or -1 on failure.
+ */
+inline int find_vtable_slot(const SlotSpec& s, int max_scan = 512) {
+    if (!s.lib || !s.class_name || !s.method_name) {
+        HP_ERR("find_vtable_slot(SlotSpec): null field");
+        return -1;
+    }
+    std::string vtable_sym = make_vtable_sym(s.class_name);
+    void* vtable = find_symbol(s.lib, vtable_sym.c_str());
+    if (!vtable) {
+        HP_ERR("find_vtable_slot: vtable '%s' not found in '%s'",
+               vtable_sym.c_str(), s.lib);
+        return -1;
+    }
+    void** base = (void**)vtable + 2;
+    if (!detail::is_readable(base)) {
+        HP_ERR("find_vtable_slot: vtable base %p not readable", (void*)base);
+        return -1;
+    }
+    std::string prefix = std::string(s.class_name) + "::" + s.method_name + "(";
+    for (int i = 0; i < max_scan; i++) {
+        if (!detail::is_readable(base + i)) break;
+        if (!base[i]) break;
+        // Use dladdr to get the mangled symbol name for the function at this slot.
+        Dl_info info{};
+        if (!dladdr(base[i], &info) || !info.dli_sname) continue;
+        std::string dm = demangle(info.dli_sname);
+        if (dm.find("::") == std::string::npos) continue;
+        auto pos = dm.find(prefix);
+        if (pos == std::string::npos) continue;
+        if (s.arg_types && s.arg_types[0] != '\0') {
+            if (dm.find(s.arg_types, pos + prefix.size() - 1) == std::string::npos)
+                continue;
+        }
+        HP_INFO("find_vtable_slot: %s::%s found at slot %d (%s)",
+                s.class_name, s.method_name, i, dm.c_str());
+        return i;
+    }
+    HP_ERR("find_vtable_slot: %s::%s%s%s%s not found in '%s' vtable (0..%d)",
+           s.class_name, s.method_name,
+           s.arg_types ? "(" : "", s.arg_types ? s.arg_types : "", s.arg_types ? ")" : "",
+           s.lib, max_scan - 1);
+    return -1;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
@@ -848,21 +1533,34 @@ struct VtablePatch : detail::PatchBase {
     void** slot_ptr        = nullptr;  // nullptr after revert()
     void** slot_ptr_saved_ = nullptr;  // never cleared — used by apply()
     Fn     repl_           = nullptr;
+#ifdef __APPLE__
+    vm_prot_t restore_prot_ = 0;
+#else
+    int       restore_prot_ = 0;
+#endif
 
     bool is_active() const { return slot_ptr != nullptr; }
 
     void revert_base() override { revert(); }
+    bool is_active_base() const override { return is_active(); }
 
     void revert() {
         if (!slot_ptr || !orig) return;
         void** sp = slot_ptr;   // save before clearing
-        if (make_writable(slot_ptr, sizeof(void*))) {
-            detail::atomic_store_ptr(slot_ptr, (void*)orig);
+        bool writable = make_writable(slot_ptr, sizeof(void*));
+        if (!writable) {
+            HP_ERR("VtablePatch::revert: make_writable failed for slot %p — patch remains active", (void*)sp);
+            return;
+        }
+        detail::atomic_store_ptr(slot_ptr, (void*)orig);
+        bool restored = false;
 #ifdef __APPLE__
-            restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+        restored = restore_protection(slot_ptr, sizeof(void*), restore_prot_ ? restore_prot_ : (VM_PROT_READ | VM_PROT_EXECUTE));
 #else
-            restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
+        restored = restore_protection(slot_ptr, sizeof(void*), restore_prot_ ? restore_prot_ : (PROT_READ | PROT_EXEC));
 #endif
+        if (!restored) {
+            HP_ERR("VtablePatch::revert: failed to restore protection for slot %p", (void*)sp);
         }
         slot_ptr = nullptr;
         detail::registry_deactivate_by_slot(sp);
@@ -870,16 +1568,23 @@ struct VtablePatch : detail::PatchBase {
     }
 
     bool apply() {
-        if (is_active()) { HP_ERR("VtablePatch::apply: already active — call revert() first"); return false; }
+        if (is_active()) return true;
         if (!slot_ptr_saved_ || !repl_) return false;
         slot_ptr = slot_ptr_saved_;
         if (!make_writable(slot_ptr, sizeof(void*))) { slot_ptr = nullptr; return false; }
         detail::atomic_store_ptr(slot_ptr, (void*)repl_);
+        bool restored = false;
 #ifdef __APPLE__
-        restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
+        restored = restore_protection(slot_ptr, sizeof(void*), restore_prot_ ? restore_prot_ : (VM_PROT_READ | VM_PROT_EXECUTE));
 #else
-        restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
+        restored = restore_protection(slot_ptr, sizeof(void*), restore_prot_ ? restore_prot_ : (PROT_READ | PROT_EXEC));
 #endif
+        if (!restored) {
+            HP_ERR("VtablePatch::apply: failed to restore protection for slot %p", (void*)slot_ptr);
+            detail::atomic_store_ptr(slot_ptr, (void*)orig);
+            slot_ptr = nullptr;
+            return false;
+        }
         detail::registry_reactivate_by_slot(slot_ptr);
         return true;
     }
@@ -888,23 +1593,61 @@ struct VtablePatch : detail::PatchBase {
         VtableSlot s{ lib, vtable_sym, method_sym, method_sym };
         int slot = find_vtable_slot(s);
         if (slot < 0) return false;
+        return _apply_at_slot(lib, vtable_sym, slot, replacement);
+    }
+
+    template<int N>
+    bool _init(const VtableSlotCandidates<N>& c, Fn replacement) {
+        int slot = find_vtable_slot(c);
+        if (slot < 0) return false;
+        for (int i = 0; i < N; i++) {
+            void* vtable = find_symbol(c.lib, c.candidates[i].vtable_sym);
+            if (!vtable) continue;
+            void* method = find_symbol(c.lib, c.candidates[i].method_sym);
+            if (!method) continue;
+            void** base = (void**)vtable + 2;
+            if (base[slot] == method) {
+                return _apply_at_slot(c.lib, c.candidates[i].vtable_sym, slot, replacement);
+            }
+        }
+        return false;
+    }
+
+    bool _init(const SlotSpec& s, Fn replacement) {
+        int slot = find_vtable_slot(s);
+        if (slot < 0) return false;
+        std::string vtable_sym = make_vtable_sym(s.class_name);
+        return _apply_at_slot(s.lib, vtable_sym.c_str(), slot, replacement);
+    }
+
+private:
+    bool _apply_at_slot(const char* lib, const char* vtable_sym, int slot, Fn replacement) {
         void* vtable = find_symbol(lib, vtable_sym);
         if (!vtable) return false;
-        void** base = (void**)vtable + 2;
+        void** base  = (void**)vtable + 2;
         slot_ptr        = base + slot;
         slot_ptr_saved_ = slot_ptr;
         orig   = (Fn)*slot_ptr;
         repl_  = replacement;
+        if (!query_page_protection(slot_ptr, &restore_prot_)) {
+            slot_ptr = nullptr; slot_ptr_saved_ = nullptr; orig = nullptr; repl_ = nullptr;
+            restore_prot_ = 0;
+            return false;
+        }
         if (!make_writable(slot_ptr, sizeof(void*))) {
-            slot_ptr = nullptr; slot_ptr_saved_ = nullptr; orig = nullptr;
+            slot_ptr = nullptr; slot_ptr_saved_ = nullptr; orig = nullptr; repl_ = nullptr;
+            restore_prot_ = 0;
             return false;
         }
         detail::atomic_store_ptr(slot_ptr, (void*)replacement);
-#ifdef __APPLE__
-        restore_protection(slot_ptr, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
-#else
-        restore_protection(slot_ptr, sizeof(void*), PROT_READ | PROT_EXEC);
-#endif
+        bool restored = restore_protection(slot_ptr, sizeof(void*), restore_prot_);
+        if (!restored) {
+            HP_ERR("VtablePatch::_init: failed to restore protection for slot %p", (void*)slot_ptr);
+            detail::atomic_store_ptr(slot_ptr, (void*)orig);
+            slot_ptr = nullptr; slot_ptr_saved_ = nullptr; orig = nullptr; repl_ = nullptr;
+            restore_prot_ = 0;
+            return false;
+        }
         HP_INFO("VtablePatch: applied %s slot %d → %p (was %p)", vtable_sym, slot, (void*)replacement, (void*)orig);
         detail::registry_add(detail::PatchType::Vtable, vtable_sym, slot_ptr, (void*)orig, (void*)replacement);
         return true;
@@ -965,10 +1708,11 @@ struct InstanceVtablePatch : detail::PatchBase {
     }
 
     void revert_base() override { revert(); }
+    bool is_active_base() const override { return is_active(); }
 
     // Re-apply after revert() — uses saved vptr_loc and existing fake_vtable
     bool apply() {
-        if (is_active()) { HP_ERR("InstanceVtablePatch::apply: already active"); return false; }
+        if (is_active()) return true;
         if (!fake_vtable || !vptr_loc_saved_ || !dirty_) return false;
         vptr_loc = vptr_loc_saved_;
         detail::atomic_store_ptr((void***)vptr_loc, fake_vtable);
@@ -990,6 +1734,14 @@ struct InstanceVtablePatch : detail::PatchBase {
 
     // Single-slot convenience, VtableSlot descriptor (preferred)
     bool apply(void* obj, const VtableSlot& slot, void* replacement, int nslots = 64) {
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) return false;
+        return apply(obj, actual, replacement, nslots);
+    }
+
+    // Single-slot convenience, VtableSlotCandidates (cross-JDK)
+    template<int N>
+    bool apply(void* obj, const VtableSlotCandidates<N>& slot, void* replacement, int nslots = 64) {
         int actual = find_vtable_slot(slot);
         if (actual < 0) return false;
         return apply(obj, actual, replacement, nslots);
@@ -1044,12 +1796,69 @@ struct InstanceVtablePatch : detail::PatchBase {
         return patch_slot(actual, fn);
     }
 
+    // VtableSlotCandidates — finds actual slot from candidates, then patches
+    template<int N>
+    bool patch_slot(const VtableSlotCandidates<N>& slot, void* fn) {
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) return false;
+        return patch_slot(actual, fn);
+    }
+
+    // SlotSpec — finds actual slot by demangled-name scan, then patches
+    bool patch_slot(const SlotSpec& slot, void* fn) {
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) return false;
+        return patch_slot(actual, fn);
+    }
+
+    // Typed patch_slot — stores original fn pointer in orig, no void* cast needed
+    template<typename Fn>
+    bool patch_slot(const SlotSpec& slot, Fn fn) {
+        static_assert(std::is_pointer<Fn>::value, "patch_slot: fn must be a function pointer");
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) return false;
+        if (orig_vtable && actual < nslots_) orig = orig_vtable[actual];
+        return patch_slot(actual, (void*)fn);
+    }
+
+    // Single-slot apply via SlotSpec: auto-size, find slot, patch, commit — one call
+    template<typename Fn>
+    bool apply(void* obj, const SlotSpec& slot, Fn fn) {
+        static_assert(std::is_pointer<Fn>::value, "apply: fn must be a function pointer");
+        if (!prepare(obj, slot)) return false;
+        int actual = find_vtable_slot(slot);
+        if (actual < 0) { free(fake_vtable); fake_vtable = nullptr; return false; }
+        if (orig_vtable && actual < nslots_) orig = orig_vtable[actual];
+        if (!patch_slot(actual, (void*)fn)) { free(fake_vtable); fake_vtable = nullptr; return false; }
+        commit(obj);
+        detail::registry_add(detail::PatchType::Instance, slot.method_name,
+                             vptr_loc_saved_, orig, (void*)fn);
+        return true;
+    }
+
+    // Auto-size from vtable_nslots() using the class name in the SlotSpec
+    bool prepare(void* obj, const SlotSpec& s, int headroom = 4) {
+        std::string vtable_sym = make_vtable_sym(s.class_name);
+        int n = vtable_nslots(s.lib, vtable_sym.c_str());
+        if (n <= 0) {
+            HP_ERR("InstanceVtablePatch::prepare: vtable_nslots failed for %s", vtable_sym.c_str());
+            return false;
+        }
+        return prepare(obj, n + headroom);
+    }
+
     void commit(void* obj) {
         if (!fake_vtable || !dirty_) return;
+        if (obj != (void*)vptr_loc) {
+            HP_ERR("InstanceVtablePatch::commit: object mismatch (prepared=%p commit=%p)", (void*)vptr_loc, obj);
+            return;
+        }
         vptr_loc        = (void***)obj;
         vptr_loc_saved_ = vptr_loc;
         detail::atomic_store_ptr((void***)obj, fake_vtable);
         installed_ = true;
+        detail::registry_add(detail::PatchType::Instance, "InstanceVtablePatch",
+                             vptr_loc_saved_, nullptr, fake_vtable);
         HP_DBG("InstanceVtablePatch::commit: obj=%p vptr → %p", obj, (void*)fake_vtable);
     }
 
@@ -1153,10 +1962,12 @@ struct InlinePatch : detail::PatchBase {
     void*   fn_saved_   = nullptr;  // permanent copy for re-apply
     void*   repl_saved_ = nullptr;  // replacement stored for re-apply
     void*   bounce_     = nullptr;  // bounce stub page
-    uint8_t saved_[16]  = {};       // original first 16 bytes
+    uint8_t saved_[32]  = {};       // original saved bytes (16 on aarch64, up to 32 on x86_64)
+    int     saved_len_  = 16;       // actual number of bytes saved/overwritten
 
     bool is_active() const { return fn_ != nullptr; }
     void revert_base() override { revert(); }
+    bool is_active_base() const override { return is_active(); }
 
     bool _init(const char* lib, const char* sym, Fn replacement) {
         fn_ = find_symbol(lib, sym);
@@ -1199,22 +2010,67 @@ struct InlinePatch : detail::PatchBase {
             fn_     = nullptr;
             return false;
         }
-        memcpy(saved_, fn_, 16);
+
+        // Compute how many bytes we need to copy and restore.
+        // On x86_64 we must cover a complete instruction boundary at >= 16 bytes
+        // (the full trampoline including NOP padding is 16 bytes).
+        // If the decode fails we fall back to 16 bytes and hope for the best.
+#if defined(__x86_64__)
+        {
+            int boundary = detail::x86::insn_boundary((const uint8_t*)fn_, 16, 32);
+            saved_len_ = (boundary > 0 && boundary <= 32) ? boundary : 16;
+        }
+        if (!make_text_writable(fn_, saved_len_)) {
+#ifdef __APPLE__
+            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+#else
+            munmap(bounce_, 4096);
+#endif
+            bounce_ = nullptr;
+            fn_     = nullptr;
+            return false;
+        }
+#else
+        saved_len_ = 16;
+#endif
+
+        memcpy(saved_, fn_, saved_len_);
         _write_trampoline((void*)replacement);
 
 #ifdef __APPLE__
-        sys_icache_invalidate(fn_, 16);
-        if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
-            restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+        sys_icache_invalidate(fn_, saved_len_);
+        if (!restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE))
+            restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
 #else
-        __builtin___clear_cache((char*)fn_, (char*)fn_ + 16);
-        restore_protection(fn_, 16, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
+        restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
 #endif
 
         HP_INFO("InlinePatch: patched %s @ %p → %p", sym, fn_, (void*)replacement);
         detail::registry_add(detail::PatchType::Inline, sym, fn_saved_, fn_saved_, (void*)replacement);
 
-        _write_bounce();
+        if (!_write_bounce()) {
+            if (make_text_writable(fn_, saved_len_)) {
+                memcpy(fn_, saved_, saved_len_);
+#ifdef __APPLE__
+                sys_icache_invalidate(fn_, saved_len_);
+                if (!restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE))
+                    restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+                __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
+                restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
+#endif
+            }
+#ifdef __APPLE__
+            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+#else
+            munmap(bounce_, 4096);
+#endif
+            bounce_ = nullptr;
+            detail::registry_deactivate_by_slot(fn_saved_);
+            fn_ = nullptr;
+            return false;
+        }
         orig = (Fn)bounce_;
         HP_DBG("InlinePatch: bounce stub @ %p", bounce_);
         return true;
@@ -1222,18 +2078,20 @@ struct InlinePatch : detail::PatchBase {
 
     void revert() {
         if (!fn_) return;
-        if (make_text_writable(fn_, 16)) {
-            memcpy(fn_, saved_, 16);
-#ifdef __APPLE__
-            sys_icache_invalidate(fn_, 16);
-            if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
-                restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-#else
-            __builtin___clear_cache((char*)fn_, (char*)fn_ + 16);
-            restore_protection(fn_, 16, PROT_READ | PROT_EXEC);
-#endif
-            HP_DBG("InlinePatch: reverted @ %p", fn_);
+        if (!make_text_writable(fn_, saved_len_)) {
+            HP_ERR("InlinePatch::revert: make_text_writable failed for %p — patch remains active", fn_);
+            return;
         }
+        memcpy(fn_, saved_, saved_len_);
+#ifdef __APPLE__
+        sys_icache_invalidate(fn_, saved_len_);
+        if (!restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE))
+            restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+        __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
+        restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
+#endif
+        HP_DBG("InlinePatch: reverted @ %p", fn_);
         if (bounce_) {
 #ifdef __APPLE__
             vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
@@ -1249,7 +2107,7 @@ struct InlinePatch : detail::PatchBase {
     }
 
     bool apply() {
-        if (is_active()) { HP_ERR("InlinePatch::apply: already active — call revert() first"); return false; }
+        if (is_active()) return true;
         if (!fn_saved_ || !repl_saved_) return false;
         fn_ = fn_saved_;
 
@@ -1267,7 +2125,7 @@ struct InlinePatch : detail::PatchBase {
         bounce_ = p;
 #endif
 
-        if (!make_text_writable(fn_, 16)) {
+        if (!make_text_writable(fn_, saved_len_)) {
 #ifdef __APPLE__
             vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
 #else
@@ -1277,15 +2135,59 @@ struct InlinePatch : detail::PatchBase {
             return false;
         }
         _write_trampoline(repl_saved_);
+        bool restored = false;
 #ifdef __APPLE__
-        sys_icache_invalidate(fn_, 16);
-        if (!restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_EXECUTE))
-            restore_protection(fn_, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+        sys_icache_invalidate(fn_, saved_len_);
+        restored = restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE);
+        if (!restored)
+            restored = restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
 #else
-        __builtin___clear_cache((char*)fn_, (char*)fn_ + 16);
-        restore_protection(fn_, 16, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
+        restored = restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
 #endif
-        _write_bounce();
+        if (!restored) {
+            if (make_text_writable(fn_, saved_len_)) {
+                memcpy(fn_, saved_, saved_len_);
+#ifdef __APPLE__
+                sys_icache_invalidate(fn_, saved_len_);
+                if (!restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE))
+                    restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+                __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
+                restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
+#endif
+            }
+#ifdef __APPLE__
+            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+#else
+            munmap(bounce_, 4096);
+#endif
+            bounce_ = nullptr;
+            fn_ = nullptr;
+            HP_ERR("InlinePatch::apply: failed to restore protection for fn %p", fn_saved_);
+            return false;
+        }
+        if (!_write_bounce()) {
+            if (make_text_writable(fn_, saved_len_)) {
+                memcpy(fn_, saved_, saved_len_);
+#ifdef __APPLE__
+                sys_icache_invalidate(fn_, saved_len_);
+                if (!restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE))
+                    restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+                __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
+                restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
+#endif
+            }
+#ifdef __APPLE__
+            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+#else
+            munmap(bounce_, 4096);
+#endif
+            bounce_ = nullptr;
+            fn_ = nullptr;
+            return false;
+        }
         orig = (Fn)bounce_;
         detail::registry_reactivate_by_slot(fn_saved_);
         return true;
@@ -1314,37 +2216,52 @@ private:
         memcpy(fn_, stub, 16);
     }
 
-    void _write_bounce() {
+    bool _write_bounce() {
 #ifdef __APPLE__
         mach_port_t task = mach_task_self();
-        vm_protect(task, (vm_address_t)bounce_, 4096, false, VM_PROT_READ | VM_PROT_WRITE);
+        if (vm_protect(task, (vm_address_t)bounce_, 4096, false,
+                       VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+            HP_ERR("InlinePatch: vm_protect(RW) for bounce stub failed @ %p", bounce_);
+            return false;
+        }
 #else
-        mprotect(bounce_, 4096, PROT_READ | PROT_WRITE);
+        if (mprotect(bounce_, 4096, PROT_READ | PROT_WRITE) != 0) {
+            HP_ERR("InlinePatch: mprotect(RW) for bounce stub failed @ %p (errno=%d)", bounce_, errno);
+            return false;
+        }
 #endif
 
         uint8_t* p = (uint8_t*)bounce_;
-        memcpy(p, saved_, 16);  // original first 16 bytes
+        memcpy(p, saved_, saved_len_);  // original saved bytes (instruction-aligned)
 
 #if defined(__aarch64__)
         uint32_t ldr_x9 = 0x58000049u;
         uint32_t br_x9  = 0xD61F0120u;
-        uint64_t resume = (uint64_t)fn_ + 16;
-        memcpy(p + 16, &ldr_x9, 4);
-        memcpy(p + 20, &br_x9,  4);
-        memcpy(p + 24, &resume, 8);
+        uint64_t resume = (uint64_t)fn_ + saved_len_;
+        memcpy(p + saved_len_, &ldr_x9, 4);
+        memcpy(p + saved_len_ + 4, &br_x9,  4);
+        memcpy(p + saved_len_ + 8, &resume, 8);
 #elif defined(__x86_64__)
-        uint64_t resume = (uint64_t)fn_ + 16;
-        p[16] = 0x48; p[17] = 0xB8;
-        memcpy(p + 18, &resume, 8);
-        p[26] = 0xFF; p[27] = 0xE0;
+        uint64_t resume = (uint64_t)fn_ + saved_len_;
+        p[saved_len_ + 0] = 0x48; p[saved_len_ + 1] = 0xB8;
+        memcpy(p + saved_len_ + 2, &resume, 8);
+        p[saved_len_ + 10] = 0xFF; p[saved_len_ + 11] = 0xE0;
 #endif
 
-        __builtin___clear_cache((char*)bounce_, (char*)bounce_ + 32);
+        __builtin___clear_cache((char*)bounce_, (char*)bounce_ + saved_len_ + 16);
 #ifdef __APPLE__
-        vm_protect(task, (vm_address_t)bounce_, 4096, false, VM_PROT_READ | VM_PROT_EXECUTE);
+        if (vm_protect(task, (vm_address_t)bounce_, 4096, false,
+                       VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+            HP_ERR("InlinePatch: vm_protect(RX) for bounce stub failed @ %p", bounce_);
+            return false;
+        }
 #else
-        mprotect(bounce_, 4096, PROT_READ | PROT_EXEC);
+        if (mprotect(bounce_, 4096, PROT_READ | PROT_EXEC) != 0) {
+            HP_ERR("InlinePatch: mprotect(RX) for bounce stub failed @ %p (errno=%d)", bounce_, errno);
+            return false;
+        }
 #endif
+        return true;
     }
 };
 
@@ -1398,6 +2315,25 @@ struct AgentContext {
         return *p;
     }
 
+    template<typename Fn, int N>
+    VtablePatch<Fn>& patch_vtable(const VtableSlotCandidates<N>& candidates, Fn replacement) {
+        static_assert(std::is_pointer<Fn>::value, "patch_vtable: Fn must be a function pointer");
+        auto* p = new VtablePatch<Fn>();
+        bool ok = p->_init(candidates, replacement);
+        _register(p, ok, candidates.description);
+        return *p;
+    }
+
+    // SlotSpec overload — Fn deduced from replacement, no explicit <Fn> needed
+    template<typename Fn>
+    VtablePatch<Fn>& patch_vtable(const SlotSpec& spec, Fn replacement) {
+        static_assert(std::is_pointer<Fn>::value, "patch_vtable: Fn must be a function pointer");
+        auto* p = new VtablePatch<Fn>();
+        bool ok = p->_init(spec, replacement);
+        _register(p, ok, spec.method_name);
+        return *p;
+    }
+
     template<typename Fn>
     InlinePatch<Fn>& patch_inline(const char* lib, const char* sym, Fn replacement) {
         static_assert(std::is_pointer<Fn>::value, "patch_inline: Fn must be a function pointer");
@@ -1419,14 +2355,18 @@ struct AgentContext {
     std::string_view error_message() const { return error_msg_; }
 
     void revert_all() {
+        int reverted = 0;
         for (int i = npatch_ - 1; i >= 0; i--) {
-            if (patches_[i]) patches_[i]->revert_base();
+            if (patches_[i] && patches_[i]->is_active_base()) {
+                patches_[i]->revert_base();
+                reverted++;
+            }
         }
-        HP_INFO("%s: %d patches reverted", name_, npatch_);
+        HP_INFO("%s: %d patches reverted", name_, reverted);
     }
 
 private:
-    static constexpr int kMaxPatches = 64;
+    static constexpr int kMaxPatches = 65;
     const char*          name_;
     bool                 ok_        = true;
     const char*          error_msg_ = "";
@@ -1486,10 +2426,37 @@ inline void log_patch_inventory() {
             e.type == detail::PatchType::Vtable   ? "VtablePatch  " :
             e.type == detail::PatchType::Inline   ? "InlinePatch  " :
                                                     "InstancePatch";
-        HP_INFO("  [%d] %s  %s  slot=%p orig=%p repl=%p",
+        HP_INFO("  [%d] [ACTIVE] %s  %s  slot=%p orig=%p repl=%p",
                 i, type_str, e.sym ? e.sym : "?", e.slot_ptr, e.orig_addr, e.repl_addr);
     }
     HP_INFO("=== %d active patches ===", active);
 }
 
 } // namespace hp
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HP_SLOT / HP_SLOT_ARGS / HP_SLOT_IN — construct hp::SlotSpec literals
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// HP_SLOT(ClassName, method_name)
+//   Matches the first overload of method_name in ClassName.
+//   Default lib is "libjvm".
+//
+// HP_SLOT_ARGS(ClassName, method_name, arg_types...)
+//   Matches the overload whose demangled signature contains arg_types.
+//   e.g. HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause)
+//
+// HP_SLOT_IN(lib, ClassName, method_name)
+//   Like HP_SLOT but with an explicit library name.
+//
+// All three produce an hp::SlotSpec literal — zero runtime cost at
+// definition time; the vtable scan happens on first use.
+
+#define HP_SLOT(cls, method) \
+    hp::SlotSpec{"libjvm", #cls, #method, nullptr}
+
+#define HP_SLOT_ARGS(cls, method, ...) \
+    hp::SlotSpec{"libjvm", #cls, #method, #__VA_ARGS__}
+
+#define HP_SLOT_IN(lib, cls, method) \
+    hp::SlotSpec{lib, #cls, #method, nullptr}

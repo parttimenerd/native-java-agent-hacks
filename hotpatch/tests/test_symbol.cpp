@@ -1,7 +1,19 @@
 #include "doctest/doctest.h"
 #include "hotpatch.h"
+#include "method_entry_patch.h"
 #include <ctime>
+#include <cstring>
 #include <dlfcn.h>
+
+// Clang uses __has_feature(address_sanitizer); GCC defines __SANITIZE_ADDRESS__.
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define HP_ASAN_ACTIVE 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(HP_ASAN_ACTIVE)
+#  define HP_ASAN_ACTIVE 1
+#endif
 
 static long long now_ns() {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -17,7 +29,10 @@ static const char* kLibC = "libc";
 TEST_CASE("find_symbol finds printf in libc") {
     void* sym = hp::find_symbol(kLibC, "printf");
     CHECK(sym != nullptr);
+    // Under ASan, &printf resolves to an interposer stub, not the real libc symbol.
+#ifndef HP_ASAN_ACTIVE
     CHECK(sym == (void*)&printf);
+#endif
 }
 
 TEST_CASE("find_symbol wrong lib returns nullptr") {
@@ -79,9 +94,11 @@ TEST_CASE("find_symbol multiple different symbols all resolve correctly") {
     CHECK(sym_printf != sym_malloc);
     CHECK(sym_printf != sym_free);
     CHECK(sym_malloc != sym_free);
-    // Addresses match standard libc symbols
+    // Addresses match standard libc symbols — not true under ASan (interposer wrappers)
+#ifndef HP_ASAN_ACTIVE
     CHECK(sym_malloc == (void*)&malloc);
     CHECK(sym_free   == (void*)&free);
+#endif
 }
 
 TEST_CASE("find_symbol cache stress: 500 lookups across 3 symbols return consistent results") {
@@ -103,5 +120,22 @@ TEST_CASE("find_symbol miss is cached: second miss call does not crash") {
     void* b = hp::find_symbol(kLibC, "__hp_absent_for_cache_test");
     CHECK(a == nullptr);
     CHECK(b == nullptr);  // second call hits cached miss, not re-scan
+}
+
+TEST_CASE("find_resolve_jmethod_id is null-safe when libjvm is not loaded") {
+    auto resolver = hp::find_resolve_jmethod_id();
+    CHECK(resolver == nullptr);
+}
+
+TEST_CASE("resolve_jmethod_id symbol candidates include checked and unchecked variants") {
+    size_t count = 0;
+    auto candidates = hp::resolve_jmethod_id_symbol_candidates(count);
+
+    REQUIRE(candidates != nullptr);
+    CHECK(count == 4);
+    CHECK(std::strcmp(candidates[0], "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID") == 0);
+    CHECK(std::strcmp(candidates[1], "_ZN6Method26checked_resolve_jmethod_idEP10_jmethodID") == 0);
+    CHECK(std::strcmp(candidates[2], "__ZN6Method19resolve_jmethod_idEP10_jmethodID") == 0);
+    CHECK(std::strcmp(candidates[3], "_ZN6Method19resolve_jmethod_idEP10_jmethodID") == 0);
 }
 

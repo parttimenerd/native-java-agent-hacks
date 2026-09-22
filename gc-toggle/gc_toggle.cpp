@@ -14,8 +14,8 @@
  *   VM_G1PauseCleanup::doit()         — cleanup pause
  *
  * Also patches G1CollectedHeap vtable (per-instance copy-on-write):
- *   collect(GCCause)         slot 23 — explicit System.gc() calls
- *   do_full_collection(bool) slot 24 — explicit full collection
+ *   collect(GCCause)         — explicit System.gc() calls
+ *   do_full_collection(bool) — explicit full collection
  *
  * The replacement for VM_G1CollectForAllocation::doit() calls
  * G1CollectedHeap::attempt_allocation_at_safepoint(word_size, false) to try to
@@ -30,9 +30,7 @@
  * Verified on: SapMachine 25 aarch64 macOS.
  */
 
-#define HP_ALLOW_RAW_SLOT
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -55,8 +53,6 @@ static void* g_g1_heap = nullptr;
 // ---------------------------------------------------------------------------
 // G1CollectedHeap vtable state (per-instance copy-on-write via InstanceVtablePatch)
 // ---------------------------------------------------------------------------
-static constexpr int G1_VTABLE_SLOTS = 70;
-
 static hp::InstanceVtablePatch g_g1_patch;
 
 static void replacement_collect(void* /*self*/, int /*cause*/) {
@@ -70,9 +66,11 @@ static void replacement_do_full_collection(void* /*self*/, bool /*clear_all*/) {
 }
 
 // ---------------------------------------------------------------------------
-// VM_G1Collect* vtable state (in-place patch via VtablePatch; one per vtable)
+// VM_G1Collect* vtable state (in-place patch via AgentContext)
 // ---------------------------------------------------------------------------
-static constexpr int SLOT_DOIT = 0;
+static hp::AgentContext g_ctx("gc-toggle");
+
+typedef void (*doit_fn_t)(void*);
 
 static void replacement_conc_mark_doit(void* /*op*/) {
     HP_INFO("VM_G1TryInitiateConcMark::doit() suppressed");
@@ -98,49 +96,27 @@ static void replacement_collect_for_alloc_doit(void* op) {
     memcpy((char*)op + 0x28, &result, sizeof(result));
 }
 
-struct VmOpEntry {
-    const char* sym;
-    void*       replacement;
-};
-
-static const VmOpEntry k_vmop_entries[] = {
-    { "__ZTV25VM_G1CollectForAllocation", (void*)replacement_collect_for_alloc_doit },
-    { "__ZTV16VM_G1CollectFull",          (void*)replacement_collect_full_doit      },
-    { "__ZTV24VM_G1TryInitiateConcMark",  (void*)replacement_conc_mark_doit         },
-    { "__ZTV20VM_G1PauseConcurrent",      (void*)replacement_conc_pause_doit        },
-    { "__ZTV16VM_G1PauseRemark",          (void*)replacement_conc_pause_doit        },
-    { "__ZTV17VM_G1PauseCleanup",         (void*)replacement_conc_pause_doit        },
-};
-static constexpr int N_VMOP = sizeof(k_vmop_entries) / sizeof(k_vmop_entries[0]);
-
-static hp::VtablePatch g_vmop_patches[N_VMOP];
-
 // ---------------------------------------------------------------------------
 // Patch vtables
 // ---------------------------------------------------------------------------
 static bool patch_g1_vtable(void* heap_obj) {
     HP_DBG("G1CollectedHeap @ %p  vptr @ %p", heap_obj, *(void***)heap_obj);
-    if (!g_g1_patch.prepare(heap_obj, G1_VTABLE_SLOTS)) return false;
-    g_g1_patch.patch_slot(hp::slots::G1HEAP_COLLECT,  (void*)replacement_collect);
-    g_g1_patch.patch_slot(hp::slots::G1HEAP_DO_FULL,  (void*)replacement_do_full_collection);
+    if (!g_g1_patch.prepare(heap_obj, HP_SLOT(G1CollectedHeap, collect))) return false;
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect),           (void*)replacement_collect);
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection), (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
     HP_INFO("G1CollectedHeap vtable patched");
     return true;
 }
 
 static bool patch_vmop_vtables() {
-    bool ok = true;
-    for (int i = 0; i < N_VMOP; i++) {
-        if (!g_vmop_patches[i].apply("libjvm", k_vmop_entries[i].sym,
-                                     SLOT_DOIT, k_vmop_entries[i].replacement)) {
-            HP_ERR("failed to patch %s", k_vmop_entries[i].sym);
-            ok = false;
-        } else {
-            HP_DBG("patched %s slot[0] orig=%p",
-                   k_vmop_entries[i].sym, g_vmop_patches[i].orig_fn);
-        }
-    }
-    return ok;
+    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation,  doit), (doit_fn_t)replacement_collect_for_alloc_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull,           doit), (doit_fn_t)replacement_collect_full_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1TryInitiateConcMark,   doit), (doit_fn_t)replacement_conc_mark_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseConcurrent,       doit), (doit_fn_t)replacement_conc_pause_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark,           doit), (doit_fn_t)replacement_conc_pause_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup,          doit), (doit_fn_t)replacement_conc_pause_doit);
+    return g_ctx.ok();
 }
 
 static bool patch_all() {
@@ -216,7 +192,7 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/, jthread /*t
 
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
     g_g1_patch.revert();
-    for (int i = 0; i < N_VMOP; i++) g_vmop_patches[i].revert();
+    g_ctx.revert_all();
     HP_INFO("VMDeath — all patches restored");
 }
 
