@@ -31,34 +31,34 @@ struct JfrSamplerParams {
 //   size_t _projected_population_size;
 //   volatile size_t _measured_population_size;   ← we read this
 struct JfrSamplerWindowOpaque {
-    JfrSamplerParams params;    // 40 bytes (3 size_t + bool + padding)
-    int64_t end_ticks;          // 8 bytes
-    size_t sampling_interval;   // 8 bytes
-    size_t projected_population_size; // 8 bytes
+    JfrSamplerParams params;                  // 40 bytes (3 size_t + bool + padding)
+    int64_t end_ticks;                        // 8 bytes
+    size_t sampling_interval;                 // 8 bytes
+    size_t projected_population_size;         // 8 bytes
     volatile size_t measured_population_size; // 8 bytes
 };
 
-using next_window_params_fn_t =
-    const JfrSamplerParams& (*)(void* self, const JfrSamplerWindowOpaque* expired);
+using next_window_params_fn_t = const JfrSamplerParams& (*)(void* self,
+                                                            const JfrSamplerWindowOpaque* expired);
 
 // ── globals ───────────────────────────────────────────────────────────────────
 
-static hp::AgentContext            g_ctx("jfr-throttle-override");
-static next_window_params_fn_t     g_orig = nullptr;
-static std::atomic<uint64_t>       g_calls{0};
+static hp::AgentContext g_ctx("jfr-throttle-override");
+static next_window_params_fn_t g_orig = nullptr;
+static std::atomic<uint64_t> g_calls{0};
 
 // Pinned params: sample everything, very short windows
 static JfrSamplerParams g_max_params = {
     .sample_points_per_window = 1000000,
-    .window_duration_ms       = 1,
-    .window_lookback_count    = 1,
-    .reconfigure              = true,
+    .window_duration_ms = 1,
+    .window_lookback_count = 1,
+    .reconfigure = true,
 };
 
 // ── replacement ───────────────────────────────────────────────────────────────
 
-static const JfrSamplerParams& replacement_next_window_params(
-        void* self, const JfrSamplerWindowOpaque* expired) {
+static const JfrSamplerParams&
+replacement_next_window_params(void* self, const JfrSamplerWindowOpaque* expired) {
     uint64_t n = g_calls.fetch_add(1) + 1;
 
     size_t measured = expired ? expired->measured_population_size : 0;
@@ -89,7 +89,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     auto& p = g_ctx.patch_vtable(HP_SLOT(JfrEventThrottler, next_window_params),
-                                  (next_window_params_fn_t)replacement_next_window_params);
+                                 (next_window_params_fn_t)replacement_next_window_params);
     if (!g_ctx.ok()) {
         HP_ERR("jfr-throttle-override: vtable patch failed");
         return JNI_ERR;
@@ -104,4 +104,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     HP_INFO("jfr-throttle-override: JfrEventThrottler::next_window_params "
             "patched at slot 3 — all JFR throttling overridden to max rate");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

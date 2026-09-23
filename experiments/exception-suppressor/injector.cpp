@@ -21,10 +21,10 @@
 #include <cstring>
 
 static jvmtiEnv* g_jvmti = nullptr;
-static JavaVM*   g_jvm   = nullptr;
+static JavaVM* g_jvm = nullptr;
 
 static jthread find_victim(JNIEnv*) {
-    jint     count   = 0;
+    jint count = 0;
     jthread* threads = nullptr;
     g_jvmti->GetAllThreads(&count, &threads);
     jthread target = nullptr;
@@ -33,37 +33,41 @@ static jthread find_victim(JNIEnv*) {
         g_jvmti->GetThreadInfo(threads[i], &info);
         bool match = info.name && strcmp(info.name, "victim") == 0;
         g_jvmti->Deallocate((unsigned char*)info.name);
-        if (match) { target = threads[i]; break; }
+        if (match) {
+            target = threads[i];
+            break;
+        }
     }
     g_jvmti->Deallocate((unsigned char*)threads);
     return target;
 }
 
 static void fire(JNIEnv* env, jthread target, const char* class_name) {
-    jclass    cls = env->FindClass(class_name);
-    if (!cls) { fprintf(stderr, "[injector] class %s not found\n", class_name); return; }
+    jclass cls = env->FindClass(class_name);
+    if (!cls) {
+        fprintf(stderr, "[injector] class %s not found\n", class_name);
+        return;
+    }
     jmethodID ctor = env->GetMethodID(cls, "<init>", "(Ljava/lang/String;)V");
-    jstring   msg  = env->NewStringUTF("injected async");
-    jobject   exc  = env->NewObject(cls, ctor, msg);
+    jstring msg = env->NewStringUTF("injected async");
+    jobject exc = env->NewObject(cls, ctor, msg);
     jvmtiError err = g_jvmti->StopThread(target, (jthrowable)exc);
-    fprintf(stderr, "[injector] StopThread(%s): %s\n",
-            class_name, err == JVMTI_ERROR_NONE ? "OK" : "FAILED");
+    fprintf(stderr, "[injector] StopThread(%s): %s\n", class_name,
+            err == JVMTI_ERROR_NONE ? "OK" : "FAILED");
     env->DeleteLocalRef(exc);
     env->DeleteLocalRef(msg);
     env->DeleteLocalRef(cls);
 }
 
 static const char* k_exceptions[] = {
-    "java/lang/RuntimeException",
-    "java/lang/IllegalStateException",
-    "java/lang/NullPointerException",
-    "java/lang/OutOfMemoryError",
+    "java/lang/RuntimeException",     "java/lang/IllegalStateException",
+    "java/lang/NullPointerException", "java/lang/OutOfMemoryError",
     "java/lang/StackOverflowError",
 };
 static constexpr int k_count = (int)(sizeof(k_exceptions) / sizeof(k_exceptions[0]));
 
 static void* injector_thread(void*) {
-    usleep(600 * 1000);  // wait for victim to start
+    usleep(600 * 1000); // wait for victim to start
 
     JNIEnv* env = nullptr;
     g_jvm->AttachCurrentThreadAsDaemon((void**)&env, nullptr);
@@ -104,3 +108,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* /*options*/, void*) {
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     return 0;
 }
+
+// Nothing to revert: this agent only fires JVMTI StopThread injections.
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {}

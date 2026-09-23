@@ -8,29 +8,38 @@
 
 TEST_CASE("scan_vtable_base finds target in middle") {
     const int N = 32;
-    void* arr[N]; for (int i=0;i<N;i++) arr[i]=(void*)(uintptr_t)(0x1000+i);
+    void* arr[N];
+    for (int i = 0; i < N; i++)
+        arr[i] = (void*)(uintptr_t)(0x1000 + i);
     void* target = (void*)0xDEADBEEFULL;
     arr[10] = target;
     CHECK(hp::scan_vtable_base(arr, target, N, "test") == 10);
 }
 
 TEST_CASE("scan_vtable_base finds target at slot 0") {
-    void* arr[8]; void* target=(void*)0xABC;
-    for (int i=0;i<8;i++) arr[i]=(void*)(uintptr_t)(0x100+i);
-    arr[0]=target;
+    void* arr[8];
+    void* target = (void*)0xABC;
+    for (int i = 0; i < 8; i++)
+        arr[i] = (void*)(uintptr_t)(0x100 + i);
+    arr[0] = target;
     CHECK(hp::scan_vtable_base(arr, target, 8, "test") == 0);
 }
 
 TEST_CASE("scan_vtable_base finds target at last slot") {
-    const int N=16; void* arr[N]; void* target=(void*)0xFFF;
-    for (int i=0;i<N;i++) arr[i]=(void*)(uintptr_t)(0x200+i);
-    arr[N-1]=target;
-    CHECK(hp::scan_vtable_base(arr, target, N, "test") == N-1);
+    const int N = 16;
+    void* arr[N];
+    void* target = (void*)0xFFF;
+    for (int i = 0; i < N; i++)
+        arr[i] = (void*)(uintptr_t)(0x200 + i);
+    arr[N - 1] = target;
+    CHECK(hp::scan_vtable_base(arr, target, N, "test") == N - 1);
 }
 
 TEST_CASE("scan_vtable_base returns -1 when not found") {
-    void* arr[8]; void* target=(void*)0xDEAD;
-    for (int i=0;i<8;i++) arr[i]=(void*)(uintptr_t)(0x300+i);
+    void* arr[8];
+    void* target = (void*)0xDEAD;
+    for (int i = 0; i < 8; i++)
+        arr[i] = (void*)(uintptr_t)(0x300 + i);
     CHECK(hp::scan_vtable_base(arr, target, 8, "test") == -1);
 }
 
@@ -39,20 +48,24 @@ TEST_CASE("scan_vtable_base null base returns -1") {
 }
 
 TEST_CASE("scan_vtable_base null target returns -1") {
-    void* arr[4] = {(void*)1,(void*)2,(void*)3,(void*)4};
+    void* arr[4] = {(void*)1, (void*)2, (void*)3, (void*)4};
     CHECK(hp::scan_vtable_base(arr, nullptr, 4, "test") == -1);
 }
 
 TEST_CASE("scan_vtable_base max_scan=0 returns -1") {
-    void* arr[8]; void* target=(void*)0xCAFE;
-    for (int i=0;i<8;i++) arr[i]=(void*)(uintptr_t)(0x400+i);
+    void* arr[8];
+    void* target = (void*)0xCAFE;
+    for (int i = 0; i < 8; i++)
+        arr[i] = (void*)(uintptr_t)(0x400 + i);
     arr[0] = target;
     CHECK(hp::scan_vtable_base(arr, target, 0, "test") == -1);
 }
 
 TEST_CASE("scan_vtable_base max_scan=1 finds only slot 0") {
-    void* arr[8]; void* target=(void*)0xBEEF;
-    for (int i=0;i<8;i++) arr[i]=(void*)(uintptr_t)(0x500+i);
+    void* arr[8];
+    void* target = (void*)0xBEEF;
+    for (int i = 0; i < 8; i++)
+        arr[i] = (void*)(uintptr_t)(0x500 + i);
     arr[0] = target;
     CHECK(hp::scan_vtable_base(arr, target, 1, "test") == 0);
     arr[1] = target;
@@ -60,17 +73,24 @@ TEST_CASE("scan_vtable_base max_scan=1 finds only slot 0") {
 }
 
 TEST_CASE("scan_vtable_base unreadable page returns -1") {
-    void* p = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    void* p = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     REQUIRE(p != MAP_FAILED);
     CHECK(hp::scan_vtable_base((void**)p, (void*)1, 64, "test") == -1);
     munmap(p, 4096);
 }
 
-struct Base { virtual int value() { return 1; } virtual ~Base() {} };
-struct Child : Base { int value() override { return 2; } };
+struct Base {
+    virtual int value() { return 1; }
+    virtual ~Base() {}
+};
+struct Child : Base {
+    int value() override { return 2; }
+};
 
 static int sentinel_result = 99;
-static int my_value_hook(void* /*self*/) { return sentinel_result; }
+static int my_value_hook(void* /*self*/) {
+    return sentinel_result;
+}
 
 struct VtableFixtureLibrary {
     using CreateFn = void* (*)();
@@ -124,20 +144,25 @@ static std::string resolve_vtable_fixture_lookup_key(const VtableFixtureLibrary&
     return {};
 }
 
-static int fixture_vtable_hook(void* /*self*/) { return 1234; }
+static int fixture_vtable_hook(void* /*self*/) {
+    return 1234;
+}
 
 TEST_CASE("patch_vtable with unknown lib: returns inactive patch") {
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     hp::AgentContext ctx("test-vtable-fail");
-    struct H { static int fn(void*) { return 99; } };
-    auto& p = ctx.patch_vtable<ValueFn>("no_such_lib_xyz", "__ZTV4Base", "__ZN4Base5valueEv", H::fn);
+    struct H {
+        static int fn(void*) { return 99; }
+    };
+    auto& p =
+        ctx.patch_vtable<ValueFn>("no_such_lib_xyz", "__ZTV4Base", "__ZN4Base5valueEv", H::fn);
     CHECK_FALSE(ctx.ok());
     CHECK_FALSE(p.is_active());
     CHECK(p.orig == nullptr);
 }
 
 TEST_CASE("patch_vtable apply/revert/re-apply cycle on fixture library") {
-    using PatchFn = int(*)(void*);
+    using PatchFn = int (*)(void*);
     VtableFixtureLibrary fixture;
     REQUIRE(fixture.handle != nullptr);
     REQUIRE(fixture.create != nullptr);
@@ -154,7 +179,8 @@ TEST_CASE("patch_vtable apply/revert/re-apply cycle on fixture library") {
     CHECK(fixture.value(obj) == 11);
 
     hp::AgentContext ctx("test-vtable-fixture-cycle");
-    auto& p = ctx.patch_vtable<PatchFn>(fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv", fixture_vtable_hook);
+    auto& p = ctx.patch_vtable<PatchFn>(fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase",
+                                        "__ZN13HPFixtureBase5valueEv", fixture_vtable_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.orig != nullptr);
@@ -184,7 +210,7 @@ TEST_CASE("patch_vtable apply/revert/re-apply cycle on fixture library") {
 }
 
 TEST_CASE("patch_vtable registry entry deactivates and reactivates without growing count") {
-    using PatchFn = int(*)(void*);
+    using PatchFn = int (*)(void*);
     VtableFixtureLibrary fixture;
     REQUIRE(fixture.handle != nullptr);
     REQUIRE(fixture.create != nullptr);
@@ -198,7 +224,8 @@ TEST_CASE("patch_vtable registry entry deactivates and reactivates without growi
     REQUIRE(obj != nullptr);
 
     hp::AgentContext ctx("test-vtable-fixture-registry");
-    auto& p = ctx.patch_vtable<PatchFn>(fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv", fixture_vtable_hook);
+    auto& p = ctx.patch_vtable<PatchFn>(fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase",
+                                        "__ZN13HPFixtureBase5valueEv", fixture_vtable_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.slot_ptr != nullptr);
@@ -260,7 +287,7 @@ TEST_CASE("patch_vtable registry entry deactivates and reactivates without growi
 }
 
 TEST_CASE("patch_vtable repeated apply while active is a no-op") {
-    using PatchFn = int(*)(void*);
+    using PatchFn = int (*)(void*);
     VtableFixtureLibrary fixture;
     REQUIRE(fixture.handle != nullptr);
     REQUIRE(fixture.create != nullptr);
@@ -274,7 +301,8 @@ TEST_CASE("patch_vtable repeated apply while active is a no-op") {
     REQUIRE(obj != nullptr);
 
     hp::AgentContext ctx("test-vtable-double-apply");
-    auto& p = ctx.patch_vtable<PatchFn>(fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv", fixture_vtable_hook);
+    auto& p = ctx.patch_vtable<PatchFn>(fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase",
+                                        "__ZN13HPFixtureBase5valueEv", fixture_vtable_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.slot_ptr != nullptr);
@@ -307,9 +335,8 @@ TEST_CASE("patch_vtable repeated apply while active is a no-op") {
     fixture.destroy(obj);
 }
 
-
 TEST_CASE("patch_instance_vtable redirects call for one object") {
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     Base a, b;
     hp::AgentContext ctx("test-ivtable");
     int slot = 0;
@@ -317,6 +344,7 @@ TEST_CASE("patch_instance_vtable redirects call for one object") {
     if (ctx.ok()) {
         CHECK(p.is_active());
         ValueFn fa = (ValueFn)(*(void***)((char*)&a))[slot];
+        // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
         ValueFn fb = (ValueFn)(*(void***)((char*)&b))[slot];
         CHECK(fa(&a) == sentinel_result);
         CHECK(fb(&b) == 1);
@@ -342,7 +370,8 @@ TEST_CASE("scan_vtable_base 10k iterations no corruption") {
     const int N = 32;
     void* arr[N];
     void* target = (void*)0xCAFE;
-    for (int i=0;i<N;i++) arr[i]=(void*)(uintptr_t)(0x1000+i);
+    for (int i = 0; i < N; i++)
+        arr[i] = (void*)(uintptr_t)(0x1000 + i);
     arr[15] = target;
     for (int i = 0; i < 10000; i++) {
         int slot = hp::scan_vtable_base(arr, target, N, "cycle");
@@ -352,6 +381,7 @@ TEST_CASE("scan_vtable_base 10k iterations no corruption") {
 
 TEST_CASE("InstanceVtablePatch prepare/patch_slot/commit staged API") {
     Base obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_ptr = (*(void***)((char*)&obj))[0];
 
     hp::InstanceVtablePatch p;
@@ -362,7 +392,7 @@ TEST_CASE("InstanceVtablePatch prepare/patch_slot/commit staged API") {
     CHECK(p.is_active());
 
     // The object now dispatches through the fake vtable
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     ValueFn fn = (ValueFn)(*(void***)((char*)&obj))[0];
     CHECK(fn(&obj) == sentinel_result);
 
@@ -377,9 +407,9 @@ TEST_CASE("InstanceVtablePatch patch_slot out of range returns false") {
     hp::InstanceVtablePatch p;
     REQUIRE(p.prepare(&obj, 3));
     CHECK_FALSE(p.patch_slot(-1, (void*)my_value_hook));
-    CHECK_FALSE(p.patch_slot(4,  (void*)my_value_hook));  // nslots=4, valid: 0..3
-    CHECK_FALSE(p.patch_slot(100,(void*)my_value_hook));
-    p.revert();  // safe even if no commit was called
+    CHECK_FALSE(p.patch_slot(4, (void*)my_value_hook)); // nslots=4, valid: 0..3
+    CHECK_FALSE(p.patch_slot(100, (void*)my_value_hook));
+    p.revert(); // safe even if no commit was called
 }
 
 TEST_CASE("InstanceVtablePatch patch_slot without prepare returns false") {
@@ -389,6 +419,7 @@ TEST_CASE("InstanceVtablePatch patch_slot without prepare returns false") {
 
 TEST_CASE("InstanceVtablePatch commit without any patched slots is a no-op") {
     Base obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.Assign) - object has a vtable, vptr is set
     void** orig_vptr = *(void***)&obj;
 
     hp::InstanceVtablePatch p;
@@ -403,17 +434,19 @@ TEST_CASE("InstanceVtablePatch commit without any patched slots is a no-op") {
 
 TEST_CASE("InstanceVtablePatch saved_slot returns original pointer") {
     Base obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_ptr = (*(void***)((char*)&obj))[0];
     hp::InstanceVtablePatch p;
     REQUIRE(p.prepare(&obj, 4));
     CHECK(p.saved_slot(0) == orig_ptr);
     CHECK(p.saved_slot(-1) == nullptr);
-    CHECK(p.saved_slot(8)  == nullptr);
+    CHECK(p.saved_slot(8) == nullptr);
     p.revert();
 }
 
 TEST_CASE("InstanceVtablePatch saved_slot remains available after revert for staged metadata") {
     Base obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_ptr = (*(void***)((char*)&obj))[0];
 
     hp::InstanceVtablePatch p;
@@ -432,7 +465,7 @@ TEST_CASE("InstanceVtablePatch apply/revert idempotent (multiple reverts safe)")
     REQUIRE(p.patch_slot(0, (void*)my_value_hook));
     p.commit(&obj);
     p.revert();
-    p.revert();  // second revert must not crash
+    p.revert(); // second revert must not crash
     CHECK_FALSE(p.is_active());
 }
 
@@ -449,7 +482,7 @@ TEST_CASE("InstanceVtablePatch repeated apply while active is a no-op") {
     CHECK(p.is_active());
     CHECK(*(void***)&obj == active_vptr);
 
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     ValueFn fn = (ValueFn)(*(void***)((char*)&obj))[0];
     CHECK(fn(&obj) == sentinel_result);
 
@@ -468,9 +501,11 @@ TEST_CASE("InstanceVtablePatch prepare twice does not replace staged vtable copy
     CHECK(p.saved_slot(0) == first_saved);
 }
 
-TEST_CASE("InstanceVtablePatch commit on different object leaves original object patch state unchanged") {
+TEST_CASE(
+    "InstanceVtablePatch commit on different object leaves original object patch state unchanged") {
     Base obj1;
     Child obj2;
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.Assign) - vptr set by the C++ runtime
     void** obj1_orig_vptr = *(void***)&obj1;
     void** obj2_orig_vptr = *(void***)&obj2;
 
@@ -486,6 +521,7 @@ TEST_CASE("InstanceVtablePatch commit on different object leaves original object
 
 TEST_CASE("InstanceVtablePatch staged prepare after revert can be reused on same object") {
     Base obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_ptr = (*(void***)((char*)&obj))[0];
 
     hp::InstanceVtablePatch p;
@@ -500,7 +536,7 @@ TEST_CASE("InstanceVtablePatch staged prepare after revert can be reused on same
     CHECK_FALSE(p.prepare(&obj, 4));
     REQUIRE(p.apply());
     CHECK(p.is_active());
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     ValueFn fn = (ValueFn)(*(void***)((char*)&obj))[0];
     CHECK(fn(&obj) == sentinel_result);
     p.revert();
@@ -508,6 +544,7 @@ TEST_CASE("InstanceVtablePatch staged prepare after revert can be reused on same
 
 TEST_CASE("InstanceVtablePatch patching back to original before commit stays a no-op") {
     Base obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.Assign) - vptr set by the C++ runtime
     void** orig_vptr = *(void***)&obj;
     void* orig_slot0 = orig_vptr[0];
 
@@ -522,7 +559,7 @@ TEST_CASE("InstanceVtablePatch patching back to original before commit stays a n
 }
 
 TEST_CASE("find_vtable_slot with unknown lib returns -1") {
-    hp::VtableSlot s{ "no_such_lib_xyz", "__ZTV4Base", "__ZN4Base5valueEv", "Base::value()" };
+    hp::VtableSlot s{"no_such_lib_xyz", "__ZTV4Base", "__ZN4Base5valueEv", "Base::value()"};
     CHECK(hp::find_vtable_slot(s) == -1);
 }
 
@@ -533,7 +570,7 @@ TEST_CASE("find_vtable_slot with unknown method returns -1") {
 #else
     const char* lib = "libc";
 #endif
-    hp::VtableSlot s{ lib, "__hp_no_vtable_sym", "__hp_no_method_sym", "test" };
+    hp::VtableSlot s{lib, "__hp_no_vtable_sym", "__hp_no_method_sym", "test"};
     CHECK(hp::find_vtable_slot(s) == -1);
 }
 
@@ -541,8 +578,9 @@ TEST_CASE("find_vtable_slot with unknown method returns -1") {
 // after instance patching: patching one object must not affect the other.
 TEST_CASE("patch_instance_vtable two objects get independent vtable copies") {
     Base a, b;
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.Assign) - vptr set by the C++ runtime
     void* orig_vptr = *(void***)&a;
-    REQUIRE(*(void***)&b == orig_vptr);  // same class, same shared vtable
+    REQUIRE(*(void***)&b == orig_vptr); // same class, same shared vtable
 
     hp::AgentContext ctx("test-ivtable-two-objects");
     auto& pa = ctx.patch_instance_vtable(&a, 0, (void*)my_value_hook, 4);
@@ -552,11 +590,11 @@ TEST_CASE("patch_instance_vtable two objects get independent vtable copies") {
     // a has a copy-on-write vtable; b still points to the shared one.
     CHECK(*(void***)&a != *(void***)&b);
 
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     ValueFn fa = (ValueFn)(*(void***)&a)[0];
     ValueFn fb = (ValueFn)(*(void***)&b)[0];
-    CHECK(fa(&a) == sentinel_result);  // a dispatches through hook
-    CHECK(fb(&b) != sentinel_result);  // b dispatches through original
+    CHECK(fa(&a) == sentinel_result); // a dispatches through hook
+    CHECK(fb(&b) != sentinel_result); // b dispatches through original
 
     pa.revert();
     CHECK_FALSE(pa.is_active());
@@ -568,6 +606,7 @@ TEST_CASE("patch_instance_vtable two objects get independent vtable copies") {
 // Patching two different objects of the same class simultaneously must work.
 TEST_CASE("patch_instance_vtable two objects patched simultaneously are independent") {
     Base a, b;
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.Assign) - vptr set by the C++ runtime
     void* orig_vptr = *(void***)&a;
 
     struct Hooks {
@@ -587,14 +626,14 @@ TEST_CASE("patch_instance_vtable two objects patched simultaneously are independ
     CHECK(*(void***)&a != orig_vptr);
     CHECK(*(void***)&b != orig_vptr);
 
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     CHECK(((ValueFn)(*(void***)&a)[0])(&a) == 111);
     CHECK(((ValueFn)(*(void***)&b)[0])(&b) == 222);
 
     pa.revert();
     CHECK_FALSE(pa.is_active());
     CHECK(*(void***)&a == orig_vptr);
-    CHECK(*(void***)&b != orig_vptr);  // b still patched
+    CHECK(*(void***)&b != orig_vptr); // b still patched
 
     pb.revert();
     CHECK_FALSE(pb.is_active());
@@ -605,6 +644,7 @@ TEST_CASE("patch_instance_vtable two objects patched simultaneously are independ
 // after revert when the patch was set up via prepare/patch_slot/commit.
 TEST_CASE("InstanceVtablePatch staged API apply-no-arg after revert re-activates") {
     Base obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_ptr = (*(void***)((char*)&obj))[0];
 
     hp::InstanceVtablePatch p;
@@ -613,7 +653,7 @@ TEST_CASE("InstanceVtablePatch staged API apply-no-arg after revert re-activates
     p.commit(&obj);
     REQUIRE(p.is_active());
 
-    using ValueFn = int(*)(void*);
+    using ValueFn = int (*)(void*);
     CHECK(((ValueFn)(*(void***)&obj)[0])(&obj) == sentinel_result);
 
     p.revert();
@@ -644,12 +684,13 @@ TEST_CASE("patch_vtable using VtableSlot descriptor dispatches correctly") {
     REQUIRE(obj != nullptr);
     REQUIRE(fixture.value(obj) == 11);
 
-    using PatchFn = int(*)(void*);
-    hp::VtableSlot slot{ fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase",
-                         "__ZN13HPFixtureBase5valueEv", "HPFixtureBase::value()" };
+    using PatchFn = int (*)(void*);
+    hp::VtableSlot slot{fixture.lookup_key.c_str(), "__ZTV13HPFixtureBase",
+                        "__ZN13HPFixtureBase5valueEv", "HPFixtureBase::value()"};
 
     hp::AgentContext ctx("test-vtable-slot-descriptor");
-    auto& p = ctx.patch_vtable<PatchFn>(slot.lib, slot.vtable_sym, slot.method_sym, fixture_vtable_hook);
+    auto& p =
+        ctx.patch_vtable<PatchFn>(slot.lib, slot.vtable_sym, slot.method_sym, fixture_vtable_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.orig != nullptr);
@@ -676,11 +717,13 @@ TEST_CASE("VtableSlotCandidates: first candidate matches") {
     fixture.lookup_key = resolve_vtable_fixture_lookup_key(fixture);
     REQUIRE_FALSE(fixture.lookup_key.empty());
 
-    hp::VtableSlotCandidates<2> c{ fixture.lookup_key.c_str(),
-                                   "HPFixtureBase::value()", {
-        { "__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv" },   // correct
-        { "__ZTV13HPFixtureBase", "__hp_no_such_method_xyz" },        // wrong
-    }};
+    hp::VtableSlotCandidates<2> c{
+        fixture.lookup_key.c_str(),
+        "HPFixtureBase::value()",
+        {
+            {"__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv"}, // correct
+            {"__ZTV13HPFixtureBase", "__hp_no_such_method_xyz"},     // wrong
+        }};
     int slot = hp::find_vtable_slot(c);
     CHECK(slot >= 0);
 }
@@ -691,26 +734,29 @@ TEST_CASE("VtableSlotCandidates: second candidate matches when first fails") {
     fixture.lookup_key = resolve_vtable_fixture_lookup_key(fixture);
     REQUIRE_FALSE(fixture.lookup_key.empty());
 
-    hp::VtableSlotCandidates<2> c{ fixture.lookup_key.c_str(),
-                                   "HPFixtureBase::value()", {
-        { "__ZTV13HPFixtureBase", "__hp_no_such_method_xyz" },        // fails
-        { "__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv" },   // correct
-    }};
+    hp::VtableSlotCandidates<2> c{
+        fixture.lookup_key.c_str(),
+        "HPFixtureBase::value()",
+        {
+            {"__ZTV13HPFixtureBase", "__hp_no_such_method_xyz"},     // fails
+            {"__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv"}, // correct
+        }};
     int slot = hp::find_vtable_slot(c);
     CHECK(slot >= 0);
 }
 
 TEST_CASE("VtableSlotCandidates: no candidate matches returns -1") {
-    hp::VtableSlotCandidates<2> c{ "no_such_lib_xyz",
-                                   "Ghost::method()", {
-        { "__ZTV5Ghost", "__ZN5Ghost6methodEv" },
-        { "__ZTV6Ghost2", "__ZN6Ghost26methodEv" },
-    }};
+    hp::VtableSlotCandidates<2> c{"no_such_lib_xyz",
+                                  "Ghost::method()",
+                                  {
+                                      {"__ZTV5Ghost", "__ZN5Ghost6methodEv"},
+                                      {"__ZTV6Ghost2", "__ZN6Ghost26methodEv"},
+                                  }};
     CHECK(hp::find_vtable_slot(c) == -1);
 }
 
 TEST_CASE("patch_vtable via VtableSlotCandidates dispatches correctly") {
-    using PatchFn = int(*)(void*);
+    using PatchFn = int (*)(void*);
     VtableFixtureLibrary fixture;
     REQUIRE(fixture.handle != nullptr);
     REQUIRE(fixture.create != nullptr);
@@ -720,11 +766,12 @@ TEST_CASE("patch_vtable via VtableSlotCandidates dispatches correctly") {
     REQUIRE_FALSE(fixture.lookup_key.empty());
 
     // First candidate has a non-existent method; second is the real one.
-    hp::VtableSlotCandidates<2> c{ fixture.lookup_key.c_str(),
-                                   "HPFixtureBase::value()", {
-        { "__ZTV13HPFixtureBase", "__hp_no_such_method_xyz" },
-        { "__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv" },
-    }};
+    hp::VtableSlotCandidates<2> c{fixture.lookup_key.c_str(),
+                                  "HPFixtureBase::value()",
+                                  {
+                                      {"__ZTV13HPFixtureBase", "__hp_no_such_method_xyz"},
+                                      {"__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv"},
+                                  }};
 
     void* obj = fixture.create();
     REQUIRE(obj != nullptr);
@@ -755,11 +802,12 @@ TEST_CASE("InstanceVtablePatch::apply via VtableSlotCandidates") {
     fixture.lookup_key = resolve_vtable_fixture_lookup_key(fixture);
     REQUIRE_FALSE(fixture.lookup_key.empty());
 
-    hp::VtableSlotCandidates<2> c{ fixture.lookup_key.c_str(),
-                                   "HPFixtureBase::value()", {
-        { "__ZTV13HPFixtureBase", "__hp_no_such_method_xyz" },
-        { "__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv" },
-    }};
+    hp::VtableSlotCandidates<2> c{fixture.lookup_key.c_str(),
+                                  "HPFixtureBase::value()",
+                                  {
+                                      {"__ZTV13HPFixtureBase", "__hp_no_such_method_xyz"},
+                                      {"__ZTV13HPFixtureBase", "__ZN13HPFixtureBase5valueEv"},
+                                  }};
 
     void* obj = fixture.create();
     REQUIRE(obj != nullptr);
@@ -834,17 +882,17 @@ TEST_CASE("demangle: empty string returned unchanged") {
 
 TEST_CASE("HP_SLOT produces correct SlotSpec fields") {
     auto s = HP_SLOT(VM_G1CollectForAllocation, doit);
-    CHECK(strcmp(s.lib,         "libjvm")                    == 0);
-    CHECK(strcmp(s.class_name,  "VM_G1CollectForAllocation") == 0);
-    CHECK(strcmp(s.method_name, "doit")                      == 0);
+    CHECK(strcmp(s.lib, "libjvm") == 0);
+    CHECK(strcmp(s.class_name, "VM_G1CollectForAllocation") == 0);
+    CHECK(strcmp(s.method_name, "doit") == 0);
     CHECK(s.arg_types == nullptr);
 }
 
 TEST_CASE("HP_SLOT_ARGS captures arg types as string") {
     auto s = HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause);
-    CHECK(strcmp(s.lib,         "libjvm")             == 0);
-    CHECK(strcmp(s.class_name,  "G1CollectedHeap")    == 0);
-    CHECK(strcmp(s.method_name, "collect")            == 0);
+    CHECK(strcmp(s.lib, "libjvm") == 0);
+    CHECK(strcmp(s.class_name, "G1CollectedHeap") == 0);
+    CHECK(strcmp(s.method_name, "collect") == 0);
     REQUIRE(s.arg_types != nullptr);
     CHECK(strstr(s.arg_types, "GCCause") != nullptr);
 }
@@ -856,8 +904,8 @@ TEST_CASE("HP_SLOT_IN uses custom lib") {
 
 TEST_CASE("make_vtable_sym builds correct mangled name") {
     CHECK(hp::make_vtable_sym("VM_G1CollectForAllocation") == "__ZTV25VM_G1CollectForAllocation");
-    CHECK(hp::make_vtable_sym("G1CollectedHeap")           == "__ZTV15G1CollectedHeap");
-    CHECK(hp::make_vtable_sym("Foo")                       == "__ZTV3Foo");
+    CHECK(hp::make_vtable_sym("G1CollectedHeap") == "__ZTV15G1CollectedHeap");
+    CHECK(hp::make_vtable_sym("Foo") == "__ZTV3Foo");
 }
 
 TEST_CASE("make_vtable_sym: null returns empty") {
@@ -879,24 +927,34 @@ TEST_CASE("find_vtable_slot(SlotSpec): null fields return -1") {
 }
 
 TEST_CASE("InstanceVtablePatch::prepare(obj, SlotSpec): fails with unknown lib") {
-    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    struct Tiny {
+        virtual void f() {}
+        virtual ~Tiny() {}
+    };
     Tiny obj;
     hp::InstanceVtablePatch p;
     CHECK_FALSE(p.prepare(&obj, HP_SLOT_IN("no_such_lib_xyz", Tiny, f)));
 }
 
 TEST_CASE("InstanceVtablePatch::patch_slot(SlotSpec): fails gracefully without libjvm") {
-    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    struct Tiny {
+        virtual void f() {}
+        virtual ~Tiny() {}
+    };
     static Tiny obj;
     hp::InstanceVtablePatch p;
     REQUIRE(p.prepare(&obj, 3));
-    struct H { static void hook(void*) {} };
+    struct H {
+        static void hook(void*) {}
+    };
     CHECK_FALSE(p.patch_slot(HP_SLOT(Tiny, f), (void*)H::hook));
     p.revert();
 }
 
 TEST_CASE("AgentContext::patch_vtable(SlotSpec): fails gracefully without libjvm") {
-    struct H { static void hook(void*) {} };
+    struct H {
+        static void hook(void*) {}
+    };
     typedef void (*fn_t)(void*);
     hp::AgentContext ctx("test-slotspec-ctx");
     ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit), (fn_t)H::hook);
@@ -909,16 +967,16 @@ TEST_CASE("AgentContext::patch_vtable(SlotSpec): fails gracefully without libjvm
 
 TEST_CASE("HP_FN produces correct FnSpec fields") {
     auto s = HP_FN(JfrChunkWriter, close);
-    CHECK(strcmp(s.class_name,  "JfrChunkWriter") == 0);
-    CHECK(strcmp(s.method_name, "close")          == 0);
-    CHECK(strcmp(s.lib,         "libjvm")         == 0);
+    CHECK(strcmp(s.class_name, "JfrChunkWriter") == 0);
+    CHECK(strcmp(s.method_name, "close") == 0);
+    CHECK(strcmp(s.lib, "libjvm") == 0);
 }
 
 TEST_CASE("HP_FN_IN uses custom lib") {
     auto s = HP_FN_IN("libSystem", JfrChunkWriter, close);
     CHECK(strcmp(s.lib, "libSystem") == 0);
-    CHECK(strcmp(s.class_name,  "JfrChunkWriter") == 0);
-    CHECK(strcmp(s.method_name, "close")          == 0);
+    CHECK(strcmp(s.class_name, "JfrChunkWriter") == 0);
+    CHECK(strcmp(s.method_name, "close") == 0);
 }
 
 TEST_CASE("find_fn_by_demangled: returns nullptr when libjvm not loaded") {
@@ -926,7 +984,9 @@ TEST_CASE("find_fn_by_demangled: returns nullptr when libjvm not loaded") {
 }
 
 TEST_CASE("AgentContext::patch_inline(FnSpec): fails gracefully when lib absent") {
-    struct H { static void hook(void*) {} };
+    struct H {
+        static void hook(void*) {}
+    };
     typedef void (*close_fn)(void*);
     hp::AgentContext ctx("test-fnspec-ctx");
     ctx.patch_inline(HP_FN(JfrChunkWriter, close), (close_fn)H::hook);
@@ -934,4 +994,3 @@ TEST_CASE("AgentContext::patch_inline(FnSpec): fails gracefully when lib absent"
 }
 
 #endif // !HOTPATCH_TEST_AGENT
-

@@ -42,23 +42,21 @@
 // ---------------------------------------------------------------------------
 
 static const char* k_adj[] = {
-    "sleepy", "grumpy", "sneaky", "bouncy", "fuzzy", "wobbly", "cranky",
-    "zippy", "dopey", "cheeky", "snarky", "wiggly", "plucky", "jolly",
-    "gloomy", "peppy", "drowsy", "quirky", "spunky", "zesty", "lanky",
-    "murky", "perky", "soggy", "lumpy", "floppy", "jumpy", "dingy",
-    "tipsy", "dizzy", "noisy", "rusty", "dusty", "crusty", "flaky",
+    "sleepy", "grumpy", "sneaky", "bouncy", "fuzzy", "wobbly", "cranky", "zippy",  "dopey",
+    "cheeky", "snarky", "wiggly", "plucky", "jolly", "gloomy", "peppy",  "drowsy", "quirky",
+    "spunky", "zesty",  "lanky",  "murky",  "perky", "soggy",  "lumpy",  "floppy", "jumpy",
+    "dingy",  "tipsy",  "dizzy",  "noisy",  "rusty", "dusty",  "crusty", "flaky",
 };
 
 static const char* k_noun[] = {
-    "mongoose", "platypus", "narwhal", "capybara", "axolotl", "quokka",
-    "pangolin", "wombat", "tapir", "okapi", "meerkat", "manatee",
-    "numbat", "binturong", "fossa", "kinkajou", "aye-aye", "tenrec",
-    "caiman", "dugong", "potoo", "kakapo", "cassowary", "shoebill",
-    "blobfish", "hagfish", "tardigrade", "mudskipper", "degu", "jerboa",
-    "viscacha", "coatimundi", "olm", "tuatara", "saiga",
+    "mongoose", "platypus",  "narwhal",  "capybara",   "axolotl", "quokka",     "pangolin",
+    "wombat",   "tapir",     "okapi",    "meerkat",    "manatee", "numbat",     "binturong",
+    "fossa",    "kinkajou",  "aye-aye",  "tenrec",     "caiman",  "dugong",     "potoo",
+    "kakapo",   "cassowary", "shoebill", "blobfish",   "hagfish", "tardigrade", "mudskipper",
+    "degu",     "jerboa",    "viscacha", "coatimundi", "olm",     "tuatara",    "saiga",
 };
 
-static constexpr int N_ADJ  = sizeof(k_adj)  / sizeof(k_adj[0]);
+static constexpr int N_ADJ = sizeof(k_adj) / sizeof(k_adj[0]);
 static constexpr int N_NOUN = sizeof(k_noun) / sizeof(k_noun[0]);
 
 static const char* random_name() {
@@ -89,7 +87,10 @@ static void* get_native_thread(JNIEnv* jni, jthread thread) {
     jclass cls = jni->FindClass("java/lang/Thread");
     if (!cls) return nullptr;
     jfieldID fid = jni->GetFieldID(cls, "eetop", "J");
-    if (!fid) { jni->ExceptionClear(); return nullptr; }
+    if (!fid) {
+        jni->ExceptionClear();
+        return nullptr;
+    }
     return (void*)jni->GetLongField(thread, fid);
 }
 
@@ -102,16 +103,14 @@ static void set_java_name(JNIEnv* jni, jthread thread, const char* name) {
     jni->DeleteLocalRef(jname);
 }
 
-static void patch_thread(JNIEnv* jni, jthread thread,
-                         void* native, const char* java_name) {
+static void patch_thread(JNIEnv* jni, jthread thread, void* native, const char* java_name) {
     if (!native) return;
     std::lock_guard<std::mutex> lk(g_lock);
     uintptr_t key = (uintptr_t)native;
     if (g_patched.count(key)) return;
 
     auto* p = new hp::InstanceVtablePatch();
-    if (!p->apply(native, HP_SLOT(JavaThread, name),
-                  (void*)replacement_name)) {
+    if (!p->apply(native, HP_SLOT(JavaThread, name), (void*)replacement_name)) {
         delete p;
         HP_ERR("failed to patch thread '%s'", java_name);
         return;
@@ -139,7 +138,7 @@ static void unpatch_thread(void* native) {
 // Agent options
 // ---------------------------------------------------------------------------
 
-static char* g_target = nullptr;  // nullptr = patch all threads
+static char* g_target = nullptr; // nullptr = patch all threads
 
 static bool should_patch(const char* name) {
     if (!g_target) return true;
@@ -150,24 +149,20 @@ static bool should_patch(const char* name) {
 // JVMTI callbacks
 // ---------------------------------------------------------------------------
 
-static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread thread) {
+static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread thread) {
     jvmtiThreadInfo info{};
     g_jvmti->GetThreadInfo(thread, &info);
     const char* name = info.name ? info.name : "";
-    if (should_patch(name))
-        patch_thread(jni, thread, get_native_thread(jni, thread), name);
+    if (should_patch(name)) patch_thread(jni, thread, get_native_thread(jni, thread), name);
     if (info.name) g_jvmti->Deallocate((unsigned char*)info.name);
 }
 
-static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                   jthread thread) {
+static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread thread) {
     void* native = get_native_thread(jni, thread);
     if (native) unpatch_thread(native);
 }
 
-static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                jthread /*thread*/) {
+static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /*thread*/) {
     // Cache Thread.name field ID
     jclass thread_cls = jni->FindClass("java/lang/Thread");
     if (thread_cls) {
@@ -184,8 +179,7 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
             g_jvmti->GetThreadInfo(threads[i], &info);
             const char* name = info.name ? info.name : "";
             if (should_patch(name))
-                patch_thread(jni, threads[i],
-                             get_native_thread(jni, threads[i]), name);
+                patch_thread(jni, threads[i], get_native_thread(jni, threads[i]), name);
             if (info.name) g_jvmti->Deallocate((unsigned char*)info.name);
         }
         g_jvmti->Deallocate((unsigned char*)threads);
@@ -194,7 +188,10 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
 
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
     std::lock_guard<std::mutex> lk(g_lock);
-    for (auto& [key, p] : g_patched) { p->revert(); delete p; }
+    for (auto& [key, p] : g_patched) {
+        p->revert();
+        delete p;
+    }
     g_patched.clear();
 }
 
@@ -202,8 +199,7 @@ static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
     srand((unsigned)time(nullptr));
 
@@ -213,15 +209,15 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
     vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2);
 
     jvmtiEventCallbacks cb{};
-    cb.VMInit      = on_vm_init;
-    cb.VMDeath     = on_vm_death;
+    cb.VMInit = on_vm_init;
+    cb.VMDeath = on_vm_death;
     cb.ThreadStart = on_thread_start;
-    cb.ThreadEnd   = on_thread_end;
+    cb.ThreadEnd = on_thread_end;
     g_jvmti->SetEventCallbacks(&cb, sizeof(cb));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,       nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH,      nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START,  nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END,    nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END, nullptr);
 
     HP_INFO("loaded (target=%s)", g_target ? g_target : "ALL");
     return 0;

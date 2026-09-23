@@ -37,8 +37,7 @@ static void replacement_print_on(void* self, void* stream) {
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
     HP_INFO("class_loader_spy loaded (will track InstanceKlass operations)");
     return 0;

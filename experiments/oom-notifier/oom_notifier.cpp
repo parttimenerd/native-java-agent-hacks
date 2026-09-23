@@ -58,3 +58,8 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char*, void*) {
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return JNI_OK;
 }
+// Needs a live JNIEnv (the handler releases a global ref).
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* vm) {
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv((void**)&env, JNI_VERSION_1_8) == JNI_OK) on_vm_death(nullptr, env);
+}

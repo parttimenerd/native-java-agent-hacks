@@ -33,30 +33,24 @@ static std::map<void*, uint64_t> g_method_calls;
 // This is called whenever an interpreted method is invoked.
 // We use this as a trampoline target to count calls.
 extern "C" {
-    void __attribute__((naked)) method_call_trampoline() {
-        // Save x0-x7 (argument registers) and lr
-        asm volatile(
-            "stp x0, x1, [sp, #-16]!\n"
-            "stp x2, x3, [sp, #-16]!\n"
-            "stp x4, x5, [sp, #-16]!\n"
-            "stp x6, x7, [sp, #-16]!\n"
-            "stp x8, lr, [sp, #-16]!\n"
-            ::
-        );
+void __attribute__((naked)) method_call_trampoline() {
+    // Save x0-x7 (argument registers) and lr
+    asm volatile("stp x0, x1, [sp, #-16]!\n"
+                 "stp x2, x3, [sp, #-16]!\n"
+                 "stp x4, x5, [sp, #-16]!\n"
+                 "stp x6, x7, [sp, #-16]!\n"
+                 "stp x8, lr, [sp, #-16]!\n" ::);
 
-        g_total_calls.fetch_add(1, std::memory_order_relaxed);
+    g_total_calls.fetch_add(1, std::memory_order_relaxed);
 
-        // Restore registers and return
-        asm volatile(
-            "ldp x8, lr, [sp], #16\n"
-            "ldp x6, x7, [sp], #16\n"
-            "ldp x4, x5, [sp], #16\n"
-            "ldp x2, x3, [sp], #16\n"
-            "ldp x0, x1, [sp], #16\n"
-            "ret\n"
-            ::
-        );
-    }
+    // Restore registers and return
+    asm volatile("ldp x8, lr, [sp], #16\n"
+                 "ldp x6, x7, [sp], #16\n"
+                 "ldp x4, x5, [sp], #16\n"
+                 "ldp x2, x3, [sp], #16\n"
+                 "ldp x0, x1, [sp], #16\n"
+                 "ret\n" ::);
+}
 }
 
 static void print_stats() {
@@ -68,8 +62,7 @@ static void print_stats() {
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
     HP_INFO("method_call_counter loaded");

@@ -51,7 +51,8 @@ static bool allocate_stubs() {
 static void install_patches(JNIEnv* jni) {
     if (g_install_succeeded.load(std::memory_order_acquire)) return;
     bool expected = false;
-    if (!g_install_attempted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+    if (!g_install_attempted.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        return;
 
     jclass system_cls = jni->FindClass("java/lang/System");
     if (!system_cls) {
@@ -100,8 +101,8 @@ static jlong JNICALL n_runtime_gc_calls(JNIEnv*, jclass) {
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("systemGcCalls"), const_cast<char*>("()J"), (void*)n_system_gc_calls },
-    { const_cast<char*>("runtimeGcCalls"), const_cast<char*>("()J"), (void*)n_runtime_gc_calls },
+    {const_cast<char*>("systemGcCalls"), const_cast<char*>("()J"), (void*)n_system_gc_calls},
+    {const_cast<char*>("runtimeGcCalls"), const_cast<char*>("()J"), (void*)n_runtime_gc_calls},
 };
 
 static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass klass) {
@@ -131,8 +132,7 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
         g_stub_page = nullptr;
     }
     HP_INFO("system-gc-interceptor: reverted patches on VMDeath (system=%llu runtime=%llu)",
-            (unsigned long long)g_system_calls.load(),
-            (unsigned long long)g_runtime_calls.load());
+            (unsigned long long)g_system_calls.load(), (unsigned long long)g_runtime_calls.load());
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
@@ -159,4 +159,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return 0;
+}
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

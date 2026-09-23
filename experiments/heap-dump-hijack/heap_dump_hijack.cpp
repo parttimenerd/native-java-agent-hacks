@@ -25,8 +25,8 @@
 #include <atomic>
 
 struct JavaThread;
-using DCmdSource   = int;
-using execute_fn_t = void(*)(void* self, DCmdSource source, JavaThread* thread);
+using DCmdSource = int;
+using execute_fn_t = void (*)(void* self, DCmdSource source, JavaThread* thread);
 
 static hp::AgentContext g_ctx("heap-dump-hijack");
 static std::atomic<int> g_count{0};
@@ -41,7 +41,7 @@ static void replacement_execute(void* /*self*/, DCmdSource /*source*/, JavaThrea
     if (f) {
         // HPROF magic string (null-terminated)
         const char magic[] = "JAVA PROFILE 1.0.2";
-        fwrite(magic, sizeof(magic), 1, f);  // includes null terminator
+        fwrite(magic, sizeof(magic), 1, f); // includes null terminator
         // identifier size = 4 (big-endian uint32)
         uint8_t id_size[4] = {0, 0, 0, 4};
         fwrite(id_size, 4, 1, f);
@@ -70,11 +70,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    g_ctx.patch_vtable<execute_fn_t>(
-        HEAPDUMP_DCMD_EXECUTE.lib,
-        HEAPDUMP_DCMD_EXECUTE.vtable_sym,
-        HEAPDUMP_DCMD_EXECUTE.method_sym,
-        replacement_execute);
+    g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE.lib, HEAPDUMP_DCMD_EXECUTE.vtable_sym,
+                                     HEAPDUMP_DCMD_EXECUTE.method_sym, replacement_execute);
     if (!g_ctx.ok()) {
         HP_ERR("heap-dump-hijack: vtable patch failed");
         return JNI_ERR;
@@ -88,4 +85,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     HP_INFO("heap-dump-hijack: HeapDumpDCmd::execute patched at slot 2");
     HP_INFO("heap-dump-hijack: all jcmd GC.heap_dump calls will produce fake output");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

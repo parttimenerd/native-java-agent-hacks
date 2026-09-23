@@ -7,12 +7,20 @@
 #ifndef HOTPATCH_TEST_AGENT
 #include "doctest/doctest.h"
 
-#define HP_DOCTEST_SKIP(msg) do { INFO(msg); return; } while (0)
+#define HP_DOCTEST_SKIP(msg)                                                                       \
+    do {                                                                                           \
+        INFO(msg);                                                                                 \
+        return;                                                                                    \
+    } while (0)
 
-static int hook_fn() { return 99; }
+static int hook_fn() {
+    return 99;
+}
 
-using IntFn = int(*)();
-static int inline_fixture_hook() { return 99; }
+using IntFn = int (*)();
+static int inline_fixture_hook() {
+    return 99;
+}
 
 struct InlineFixtureLibrary {
     void* handle = nullptr;
@@ -50,7 +58,8 @@ static std::string resolve_fixture_lookup_key(const InlineFixtureLibrary& fixtur
     std::vector<std::string> candidates;
     if (fixture.image_path) candidates.emplace_back(fixture.image_path);
     if (!fixture.image_name.empty()) candidates.push_back(fixture.image_name);
-    if (!fixture.image_name.empty()) candidates.push_back(std::string("@rpath/") + fixture.image_name);
+    if (!fixture.image_name.empty())
+        candidates.push_back(std::string("@rpath/") + fixture.image_name);
 
     for (const auto& candidate : candidates) {
         if (hp::find_symbol(candidate.c_str(), "hp_inline_fixture_target") != nullptr) {
@@ -103,7 +112,8 @@ TEST_CASE("patch_inline apply/revert/re-apply cycle on fixture library") {
     REQUIRE(fixture.fn() == 42);
 
     hp::AgentContext ctx("test-inline-cycle");
-    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                      inline_fixture_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.orig != nullptr);
@@ -140,7 +150,8 @@ TEST_CASE("patch_inline reapply reuses registry entry without growing count") {
     }
 
     hp::AgentContext ctx("test-inline-registry-reapply");
-    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                      inline_fixture_hook);
     REQUIRE(ctx.ok());
 
     hp::detail::PatchRegistry& r = hp::detail::g_registry();
@@ -204,7 +215,8 @@ TEST_CASE("patch_inline repeated apply while active is a no-op") {
     }
 
     hp::AgentContext ctx("test-inline-double-apply");
-    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                      inline_fixture_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.orig != nullptr);
@@ -249,7 +261,8 @@ TEST_CASE("patch_inline failed reapply clears orig and leaves patch inactive") {
     }
 
     hp::AgentContext ctx("test-inline-failed-reapply-clears-orig");
-    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                      inline_fixture_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.orig != nullptr);
@@ -264,8 +277,8 @@ TEST_CASE("patch_inline failed reapply clears orig and leaves patch inactive") {
     // Lock the function's text page to PROT_NONE so make_text_writable fails in apply().
     void* fn_page = (void*)((uintptr_t)fixture.fn & ~(uintptr_t)(4095));
 #ifdef __APPLE__
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096,
-                                  false, VM_PROT_NONE);
+    kern_return_t kr =
+        vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096, false, VM_PROT_NONE);
     REQUIRE(kr == KERN_SUCCESS);
 #else
     REQUIRE(mprotect(fn_page, 4096, PROT_NONE) == 0);
@@ -275,8 +288,8 @@ TEST_CASE("patch_inline failed reapply clears orig and leaves patch inactive") {
 
     // Restore page before assertions to avoid SIGSEGV when checking fixture.fn()
 #ifdef __APPLE__
-    vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096,
-               false, VM_PROT_READ | VM_PROT_EXECUTE);
+    vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096, false,
+               VM_PROT_READ | VM_PROT_EXECUTE);
 #else
     mprotect(fn_page, 4096, PROT_READ | PROT_EXEC);
 #endif
@@ -317,7 +330,7 @@ TEST_CASE("patch_inline revert on active patch clears is_active and orig") {
     // that failed to init — orig remains null and revert is a no-op.
     hp::InlinePatch<IntFn> p;
     CHECK_FALSE(p.is_active());
-    p.revert();  // should not crash
+    p.revert(); // should not crash
     CHECK(p.orig == nullptr);
 }
 
@@ -342,8 +355,12 @@ TEST_CASE("patch_inline two contexts patching same function: second sees trampol
     static int hook_a_called = 0;
     static int hook_b_called = 0;
 
-    (void)hook_a_called; (void)hook_b_called;
-    auto hook_a = []() -> int { hook_a_called++; return 100; };
+    (void)hook_a_called;
+    (void)hook_b_called;
+    auto hook_a = []() -> int {
+        hook_a_called++;
+        return 100;
+    };
     auto hook_b = []() -> int {
         hook_b_called++;
         // calling saved orig_b here would call hook_a, not the real original
@@ -360,7 +377,7 @@ TEST_CASE("patch_inline two contexts patching same function: second sees trampol
     // Second patch on the same function — writes over the trampoline installed by pa.
     hp::AgentContext ctx_b("test-inline-double-ctx-b");
     auto& pb = ctx_b.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
-                                          static_cast<IntFn>(hook_b));
+                                         static_cast<IntFn>(hook_b));
     // pb may or may not succeed (platform-dependent); if it does, fixture calls hook_b.
     if (pb.is_active()) {
         CHECK(fixture.fn() == 200);
@@ -390,7 +407,8 @@ TEST_CASE("patch_inline fixture returns original after revert (no bytes leak)") 
 
     {
         hp::AgentContext ctx("test-inline-no-byte-leak");
-        auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+        auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                          inline_fixture_hook);
         REQUIRE(ctx.ok());
         REQUIRE(p.is_active());
         CHECK(fixture.fn() == 99);
@@ -404,7 +422,8 @@ TEST_CASE("patch_inline fixture returns original after revert (no bytes leak)") 
     // Second patch after full revert must also work correctly.
     {
         hp::AgentContext ctx2("test-inline-no-byte-leak-2");
-        auto& p2 = ctx2.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+        auto& p2 = ctx2.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                            inline_fixture_hook);
         REQUIRE(ctx2.ok());
         REQUIRE(p2.is_active());
         CHECK(fixture.fn() == 99);
@@ -429,7 +448,8 @@ TEST_CASE("patch_inline revert_all then re-apply via p.apply()") {
     REQUIRE(fixture.fn() == 42);
 
     hp::AgentContext ctx("test-inline-revert-all-reapply");
-    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                      inline_fixture_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     CHECK(fixture.fn() == 99);
@@ -442,6 +462,7 @@ TEST_CASE("patch_inline revert_all then re-apply via p.apply()") {
     CHECK(p.is_active());
     CHECK(fixture.fn() == 99);
     REQUIRE(p.orig != nullptr);
+    // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage) - REQUIRE above guarantees non-null
     CHECK(p.orig() == 42);
 
     // ctx destructor will revert cleanly.
@@ -461,7 +482,8 @@ TEST_CASE("patch_inline orig is callable and returns real original while active"
     }
 
     hp::AgentContext ctx("test-inline-orig-callable");
-    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                      inline_fixture_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(p.orig != nullptr);
@@ -491,7 +513,8 @@ TEST_CASE("patch_inline revert stays active when make_text_writable fails") {
     REQUIRE(fixture.fn() == 42);
 
     hp::AgentContext ctx("test-inline-revert-stays-active");
-    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target", inline_fixture_hook);
+    auto& p = ctx.patch_inline<IntFn>(fixture.lookup_key.c_str(), "hp_inline_fixture_target",
+                                      inline_fixture_hook);
     REQUIRE(ctx.ok());
     REQUIRE(p.is_active());
     REQUIRE(fixture.fn() == 99);
@@ -499,8 +522,8 @@ TEST_CASE("patch_inline revert stays active when make_text_writable fails") {
     // Make the patched function's page unwritable so make_text_writable fails.
     void* fn_page = (void*)((uintptr_t)p.fn_ & ~(uintptr_t)(4095));
 #ifdef __APPLE__
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096,
-                                  false, VM_PROT_NONE);
+    kern_return_t kr =
+        vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096, false, VM_PROT_NONE);
     REQUIRE(kr == KERN_SUCCESS);
 #else
     REQUIRE(mprotect(fn_page, 4096, PROT_NONE) == 0);
@@ -514,8 +537,8 @@ TEST_CASE("patch_inline revert stays active when make_text_writable fails") {
 
     // Restore the page before any assertions that could crash.
 #ifdef __APPLE__
-    vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096,
-               false, VM_PROT_READ | VM_PROT_EXECUTE);
+    vm_protect(mach_task_self(), (vm_address_t)fn_page, 4096, false,
+               VM_PROT_READ | VM_PROT_EXECUTE);
 #else
     mprotect(fn_page, 4096, PROT_READ | PROT_EXEC);
 #endif
@@ -523,8 +546,8 @@ TEST_CASE("patch_inline revert stays active when make_text_writable fails") {
     if (still_active) {
         // Expected: revert failed safely, patch is still active, trampoline still live.
         CHECK(p.is_active());
-        CHECK(fixture.fn() == 99);  // trampoline still installed
-        p.revert();  // cleanup now that page is accessible
+        CHECK(fixture.fn() == 99); // trampoline still installed
+        p.revert();                // cleanup now that page is accessible
         CHECK_FALSE(p.is_active());
         CHECK(fixture.fn() == 42);
     } else {

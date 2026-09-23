@@ -46,8 +46,7 @@ static const char* replacement_name(const void* vmop) {
     }
 
     if (g_vmop_count.load(std::memory_order_relaxed) % 100 == 0) {
-        HP_DBG("vm_operation_logger: #%d = %s",
-               g_vmop_count.load(std::memory_order_relaxed),
+        HP_DBG("vm_operation_logger: #%d = %s", g_vmop_count.load(std::memory_order_relaxed),
                op_name);
     }
 
@@ -60,12 +59,10 @@ static hp::AgentContext g_ctx("vm-operation-logger");
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    auto& p = g_ctx.patch_vtable(HP_SLOT(VM_Operation, name),
-                                  (name_t)replacement_name);
+    auto& p = g_ctx.patch_vtable(HP_SLOT(VM_Operation, name), (name_t)replacement_name);
     if (!g_ctx.ok()) {
         HP_ERR("vm_operation_logger: failed to patch");
         return 1;

@@ -40,6 +40,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <stdint.h>
+#include <atomic>
 
 // ── Method::set_not_compilable / flag bits ────────────────────────────────────
 //
@@ -54,7 +55,8 @@
 static constexpr uint32_t NOT_COMPILABLE_BITS = 0x300u; // bits 8+9
 
 // Method::set_not_compilable(const char* reason, int comp_level, bool report)
-typedef void (*set_not_compilable_fn)(void* method, const char* reason, int comp_level, bool report);
+typedef void (*set_not_compilable_fn)(void* method, const char* reason, int comp_level,
+                                      bool report);
 static set_not_compilable_fn g_set_not_compilable = nullptr;
 
 // ── jmethodID → Method* ───────────────────────────────────────────────────────
@@ -67,7 +69,7 @@ static inline void* jmethodid_to_method(jmethodID mid) {
 
 // ── Suppression sets ──────────────────────────────────────────────────────────
 
-static std::mutex                      g_mu;
+static std::mutex g_mu;
 // Whole-class suppressions (internal name with '/')
 static std::unordered_set<std::string> g_suppressed_classes;
 // Per-method suppressions key: "ClassName/methodName"
@@ -95,10 +97,8 @@ static void apply_class_suppression(JNIEnv* jni, jclass klass) {
     if (sig) {
         // Convert "LFoo/Bar;" -> "Foo/Bar"
         klass_name = sig;
-        if (!klass_name.empty() && klass_name[0] == 'L')
-            klass_name = klass_name.substr(1);
-        if (!klass_name.empty() && klass_name.back() == ';')
-            klass_name.pop_back();
+        if (!klass_name.empty() && klass_name[0] == 'L') klass_name = klass_name.substr(1);
+        if (!klass_name.empty() && klass_name.back() == ';') klass_name.pop_back();
         g_jvmti->Deallocate((unsigned char*)sig);
     }
 
@@ -112,7 +112,8 @@ static void apply_class_suppression(JNIEnv* jni, jclass klass) {
         if (!suppress_this && !klass_name.empty()) {
             // Check per-method suppression
             char* mname = nullptr;
-            if (g_jvmti->GetMethodName(mid, &mname, nullptr, nullptr) == JVMTI_ERROR_NONE && mname) {
+            if (g_jvmti->GetMethodName(mid, &mname, nullptr, nullptr) == JVMTI_ERROR_NONE &&
+                mname) {
                 std::string key = klass_name + "/" + mname;
                 g_jvmti->Deallocate((unsigned char*)mname);
                 std::lock_guard<std::mutex> lk(g_mu);
@@ -134,7 +135,7 @@ static void apply_class_suppression(JNIEnv* jni, jclass klass) {
 
 static void apply_suppression_by_name(JNIEnv* jni, const std::string& klass_name) {
     // Find the class by name and apply suppression to currently loaded class
-    std::string jni_name = klass_name;  // '/' separators are correct for FindClass
+    std::string jni_name = klass_name; // '/' separators are correct for FindClass
     jclass klass = jni->FindClass(jni_name.c_str());
     if (!klass) {
         jni->ExceptionClear();
@@ -149,7 +150,10 @@ static void apply_suppression_by_name(JNIEnv* jni, const std::string& klass_name
 static void apply_allow_by_name(JNIEnv* jni, const std::string& klass_name) {
     std::string jni_name = klass_name;
     jclass klass = jni->FindClass(jni_name.c_str());
-    if (!klass) { jni->ExceptionClear(); return; }
+    if (!klass) {
+        jni->ExceptionClear();
+        return;
+    }
 
     jint method_count = 0;
     jmethodID* methods = nullptr;
@@ -163,13 +167,14 @@ static void apply_allow_by_name(JNIEnv* jni, const std::string& klass_name) {
         if (!method_ptr) continue;
         // Atomically clear not-compilable bits
         uint32_t* flags = reinterpret_cast<uint32_t*>((char*)method_ptr + 0x30);
+        auto* atomic_flags = reinterpret_cast<std::atomic<uint32_t>*>(flags);
         uint32_t old_val, new_val;
         do {
-            old_val = __atomic_load_n(flags, __ATOMIC_RELAXED);
+            old_val = atomic_flags->load(std::memory_order_relaxed);
             new_val = old_val & ~NOT_COMPILABLE_BITS;
-        } while (!__atomic_compare_exchange_n(flags, &old_val, new_val,
-                                               false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
-        __asm__ volatile("dmb ish" ::: "memory");
+        } while (!atomic_flags->compare_exchange_strong(old_val, new_val, std::memory_order_seq_cst,
+                                                        std::memory_order_relaxed));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     HP_INFO("jit-suppressor: re-allowed %s (%d methods)", klass_name.c_str(), method_count);
     g_jvmti->Deallocate((unsigned char*)methods);
@@ -222,7 +227,7 @@ static void JNICALL java_allow(JNIEnv* env, jclass, jstring cls) {
         g_suppressed_classes.erase(klass_name);
         // Also remove per-method entries for this class
         std::string prefix = klass_name + "/";
-        for (auto it = g_suppressed_methods.begin(); it != g_suppressed_methods.end(); ) {
+        for (auto it = g_suppressed_methods.begin(); it != g_suppressed_methods.end();) {
             if (it->substr(0, prefix.size()) == prefix)
                 it = g_suppressed_methods.erase(it);
             else
@@ -236,20 +241,22 @@ static void JNICALL java_allow(JNIEnv* env, jclass, jstring cls) {
 static jboolean JNICALL java_is_suppressed(JNIEnv* env, jclass, jstring cls) {
     const char* c = env->GetStringUTFChars(cls, nullptr);
     bool result;
-    { std::lock_guard<std::mutex> lk(g_mu); result = g_suppressed_classes.count(c) > 0; }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        result = g_suppressed_classes.count(c) > 0;
+    }
     env->ReleaseStringUTFChars(cls, c);
     return result ? JNI_TRUE : JNI_FALSE;
 }
 
 static const JNINativeMethod kMethods[] = {
-    { const_cast<char*>("suppress"),     const_cast<char*>("(Ljava/lang/String;)V"),
-      (void*)java_suppress1 },
-    { const_cast<char*>("suppress"),     const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)V"),
-      (void*)java_suppress2 },
-    { const_cast<char*>("allow"),        const_cast<char*>("(Ljava/lang/String;)V"),
-      (void*)java_allow },
-    { const_cast<char*>("isSuppressed"), const_cast<char*>("(Ljava/lang/String;)Z"),
-      (void*)java_is_suppressed },
+    {const_cast<char*>("suppress"), const_cast<char*>("(Ljava/lang/String;)V"),
+     (void*)java_suppress1},
+    {const_cast<char*>("suppress"), const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)V"),
+     (void*)java_suppress2},
+    {const_cast<char*>("allow"), const_cast<char*>("(Ljava/lang/String;)V"), (void*)java_allow},
+    {const_cast<char*>("isSuppressed"), const_cast<char*>("(Ljava/lang/String;)Z"),
+     (void*)java_is_suppressed},
 };
 
 // ── JVMTI callbacks ───────────────────────────────────────────────────────────
@@ -260,10 +267,8 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass kla
     // Convert "LFoo/Bar;" → "Foo/Bar"
     std::string klass_name(sig);
     g_jvmti->Deallocate((unsigned char*)sig);
-    if (!klass_name.empty() && klass_name[0] == 'L')
-        klass_name = klass_name.substr(1);
-    if (!klass_name.empty() && klass_name.back() == ';')
-        klass_name.pop_back();
+    if (!klass_name.empty() && klass_name[0] == 'L') klass_name = klass_name.substr(1);
+    if (!klass_name.empty() && klass_name.back() == ';') klass_name.pop_back();
 
     // Check if this is JitSuppressor itself — register natives
     if (klass_name == "JitSuppressor") {
@@ -304,12 +309,13 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass kla
 
 static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
     // Resolve Method::set_not_compilable
-    g_set_not_compilable = (set_not_compilable_fn)hp::find_symbol(
-        "libjvm", "__ZN6Method18set_not_compilableEPKcib");
+    g_set_not_compilable =
+        (set_not_compilable_fn)hp::find_symbol("libjvm", "__ZN6Method18set_not_compilableEPKcib");
     if (!g_set_not_compilable) {
         HP_ERR("jit-suppressor: Method::set_not_compilable not found — agent disabled");
     } else {
-        HP_INFO("jit-suppressor: Method::set_not_compilable resolved @ %p", (void*)g_set_not_compilable);
+        HP_INFO("jit-suppressor: Method::set_not_compilable resolved @ %p",
+                (void*)g_set_not_compilable);
     }
 }
 
@@ -326,14 +332,18 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_jvmti->AddCapabilities(&caps);
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit       = on_vm_init;
-    cbs.VMDeath      = on_vm_death;
+    cbs.VMInit = on_vm_init;
+    cbs.VMDeath = on_vm_death;
     cbs.ClassPrepare = on_class_prepare;
     g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,       nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH,      nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
 
     HP_INFO("jit-suppressor: agent loaded");
     return JNI_OK;
+}
+
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
+    on_vm_death(nullptr, nullptr);
 }

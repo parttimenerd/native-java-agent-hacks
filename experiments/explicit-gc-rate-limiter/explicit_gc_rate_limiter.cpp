@@ -16,9 +16,9 @@
 
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static hp::AgentContext      g_ctx("explicit-gc-rate-limiter");
-static execute_fn_t          g_orig = nullptr;
-static jvmtiEnv*             g_jvmti = nullptr;
+static hp::AgentContext g_ctx("explicit-gc-rate-limiter");
+static execute_fn_t g_orig = nullptr;
+static jvmtiEnv* g_jvmti = nullptr;
 static std::atomic<uint64_t> g_allowed{0};
 static std::atomic<uint64_t> g_blocked{0};
 static std::atomic<uint64_t> g_next_allowed_ms{0};
@@ -32,10 +32,14 @@ static uint64_t now_ms() {
 
 static const char* source_name(int s) {
     switch (s) {
-        case 1: return "Internal";
-        case 2: return "AttachAPI";
-        case 4: return "MBean";
-        default: return "Unknown";
+    case 1:
+        return "Internal";
+    case 2:
+        return "AttachAPI";
+    case 4:
+        return "MBean";
+    default:
+        return "Unknown";
     }
 }
 
@@ -48,20 +52,19 @@ static void replacement_execute(void* self, int source, void* thread) {
         if (now < allowed_at) {
             uint64_t seq = g_blocked.fetch_add(1, std::memory_order_relaxed) + 1;
             fprintf(stderr,
-                    "[explicit-gc-rate-limiter] blocked explicit GC seq=%llu source=%s(%d) cooldown_remaining_ms=%llu\n",
-                    (unsigned long long)seq,
-                    source_name(source), source,
+                    "[explicit-gc-rate-limiter] blocked explicit GC seq=%llu source=%s(%d) "
+                    "cooldown_remaining_ms=%llu\n",
+                    (unsigned long long)seq, source_name(source), source,
                     (unsigned long long)(allowed_at - now));
             return;
         }
-        if (g_next_allowed_ms.compare_exchange_weak(allowed_at, now + cooldown,
-                                                    std::memory_order_relaxed,
-                                                    std::memory_order_relaxed)) {
+        if (g_next_allowed_ms.compare_exchange_weak(
+                allowed_at, now + cooldown, std::memory_order_relaxed, std::memory_order_relaxed)) {
             uint64_t seq = g_allowed.fetch_add(1, std::memory_order_relaxed) + 1;
             fprintf(stderr,
-                    "[explicit-gc-rate-limiter] allowing explicit GC seq=%llu source=%s(%d) next_window_ms=%llu\n",
-                    (unsigned long long)seq,
-                    source_name(source), source,
+                    "[explicit-gc-rate-limiter] allowing explicit GC seq=%llu source=%s(%d) "
+                    "next_window_ms=%llu\n",
+                    (unsigned long long)seq, source_name(source), source,
                     (unsigned long long)(now + cooldown));
             g_orig(self, source, thread);
             return;
@@ -80,13 +83,13 @@ static jlong JNICALL n_cooldown_millis(JNIEnv*, jclass) {
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("allowedRequests"), const_cast<char*>("()J"), (void*)n_allowed_requests },
-    { const_cast<char*>("blockedRequests"), const_cast<char*>("()J"), (void*)n_blocked_requests },
-    { const_cast<char*>("cooldownMillis"), const_cast<char*>("()J"), (void*)n_cooldown_millis },
+    {const_cast<char*>("allowedRequests"), const_cast<char*>("()J"), (void*)n_allowed_requests},
+    {const_cast<char*>("blockedRequests"), const_cast<char*>("()J"), (void*)n_blocked_requests},
+    {const_cast<char*>("cooldownMillis"), const_cast<char*>("()J"), (void*)n_cooldown_millis},
 };
 
 static hp::NativeRegistrar g_natives("LDemo;", kNatives,
-                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+                                     (int)(sizeof(kNatives) / sizeof(kNatives[0])));
 
 static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
     g_natives.on_class_prepare(jvmti, jni, klass);
@@ -95,8 +98,7 @@ static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
     g_ctx.revert_all();
     HP_INFO("explicit-gc-rate-limiter: patch reverted on VMDeath (allowed=%llu blocked=%llu)",
-            (unsigned long long)g_allowed.load(),
-            (unsigned long long)g_blocked.load());
+            (unsigned long long)g_allowed.load(), (unsigned long long)g_blocked.load());
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
@@ -110,14 +112,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     }
 
     hp::g_log_level = hp::parse_log_level(options);
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
-        return JNI_ERR;
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
     auto& p = g_ctx.patch_vtable<execute_fn_t>(
-        SYSTEMGC_DCMD_EXECUTE.lib,
-        SYSTEMGC_DCMD_EXECUTE.vtable_sym,
-        SYSTEMGC_DCMD_EXECUTE.method_sym,
-        replacement_execute);
+        SYSTEMGC_DCMD_EXECUTE.lib, SYSTEMGC_DCMD_EXECUTE.vtable_sym,
+        SYSTEMGC_DCMD_EXECUTE.method_sym, replacement_execute);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig = p.orig;
 
@@ -128,4 +127,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

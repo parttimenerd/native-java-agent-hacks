@@ -20,9 +20,9 @@ namespace hp {
 /// Registers JNI native methods for one class when it is prepared.
 /// Declare at file scope. Call on_class_prepare() from your JVMTI ClassPrepare callback.
 struct NativeRegistrar {
-    const char*            class_sig;
+    const char* class_sig;
     const JNINativeMethod* methods;
-    int                    count;
+    int count;
 
     NativeRegistrar(const char* sig, const JNINativeMethod* m, int n)
         : class_sig(sig), methods(m), count(n) {}
@@ -31,8 +31,7 @@ struct NativeRegistrar {
     void on_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jclass klass) const {
         char* sig = nullptr;
         if (jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
-        if (strcmp(sig, class_sig) == 0)
-            jni->RegisterNatives(klass, methods, count);
+        if (strcmp(sig, class_sig) == 0) jni->RegisterNatives(klass, methods, count);
         jvmti->Deallocate((unsigned char*)sig);
     }
 };

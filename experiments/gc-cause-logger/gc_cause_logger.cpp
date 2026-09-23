@@ -21,10 +21,8 @@ static jstring JNICALL native_gc_summary(JNIEnv* env, jclass) {
     g_native_calls.fetch_add(1, std::memory_order_relaxed);
 
     jclass management_factory = env->FindClass("java/lang/management/ManagementFactory");
-    jmethodID get_beans = env->GetStaticMethodID(
-        management_factory,
-        "getGarbageCollectorMXBeans",
-        "()Ljava/util/List;");
+    jmethodID get_beans = env->GetStaticMethodID(management_factory, "getGarbageCollectorMXBeans",
+                                                 "()Ljava/util/List;");
     jobject beans = env->CallStaticObjectMethod(management_factory, get_beans);
 
     jclass list_class = env->FindClass("java/util/List");
@@ -79,4 +77,7 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char*, void*) {
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return JNI_OK;
+}
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

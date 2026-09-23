@@ -23,6 +23,7 @@
 
 static std::atomic<int> g_capacity_queries(0);
 static std::atomic<unsigned long> g_last_capacity(0);
+static std::atomic<bool> g_cleanup_done(false);
 
 // Original capacity() const function
 typedef unsigned long (*capacity_t)(const void* heap);
@@ -32,16 +33,21 @@ static capacity_t g_original_capacity = nullptr;
 static unsigned long replacement_capacity(const void* heap) {
     g_capacity_queries.fetch_add(1, std::memory_order_relaxed);
 
-    unsigned long cap = 0;
-    if (g_original_capacity) {
-        cap = g_original_capacity(heap);
-        g_last_capacity.store(cap, std::memory_order_relaxed);
+    capacity_t original = g_original_capacity;
+    if (!original) {
+        unsigned long fallback = g_last_capacity.load(std::memory_order_relaxed);
+        HP_ERR(
+            "capacity_monitor: original capacity() unavailable; returning last valid capacity=%lu",
+            fallback);
+        return fallback;
     }
 
-    if (g_capacity_queries.load(std::memory_order_relaxed) % 1000 == 0) {
-        HP_DBG("capacity_monitor: query #%d, capacity=%lu bytes",
-               g_capacity_queries.load(std::memory_order_relaxed),
-               cap);
+    unsigned long cap = original(heap);
+    g_last_capacity.store(cap, std::memory_order_relaxed);
+
+    int query_count = g_capacity_queries.load(std::memory_order_relaxed);
+    if (query_count % 1000 == 0) {
+        HP_DBG("capacity_monitor: query #%d, capacity=%lu bytes", query_count, cap);
     }
 
     return cap;
@@ -49,16 +55,24 @@ static unsigned long replacement_capacity(const void* heap) {
 
 static hp::AgentContext g_ctx("capacity-monitor");
 
+static void cleanup_agent() {
+    if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
+
+    g_ctx.revert_all();
+    HP_INFO("capacity_monitor: cleanup complete (%d capacity queries, last capacity=%lu)",
+            g_capacity_queries.load(std::memory_order_relaxed),
+            g_last_capacity.load(std::memory_order_relaxed));
+}
+
 // ---------------------------------------------------------------------------
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    auto& p = g_ctx.patch_vtable(HP_SLOT(G1CollectedHeap, capacity),
-                                  (capacity_t)replacement_capacity);
+    auto& p =
+        g_ctx.patch_vtable(HP_SLOT(G1CollectedHeap, capacity), (capacity_t)replacement_capacity);
     if (!g_ctx.ok()) {
         HP_ERR("capacity_monitor: failed to patch");
         return 1;
@@ -70,7 +84,5 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
 }
 
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    HP_INFO("capacity_monitor: %d capacity queries during VM lifetime",
-            g_capacity_queries.load(std::memory_order_relaxed));
-    g_ctx.revert_all();
+    cleanup_agent();
 }

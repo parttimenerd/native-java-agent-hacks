@@ -20,35 +20,34 @@ struct ciEnv;
 struct ciMethod;
 struct DirectiveSet;
 
-using compile_method_fn_t    = void(*)(void*, ciEnv*, ciMethod*, int, bool, DirectiveSet*);
+using compile_method_fn_t = void (*)(void*, ciEnv*, ciMethod*, int, bool, DirectiveSet*);
 // print_short_name(outputStream*) — we pass tty (global outputStream*)
-using print_short_name_fn_t  = void(*)(ciMethod*, void* stream);
-using get_tty_fn_t           = void**();  // tty is a global: outputStream* tty
+using print_short_name_fn_t = void (*)(ciMethod*, void* stream);
+using get_tty_fn_t = void**(); // tty is a global: outputStream* tty
 
 // ── globals ───────────────────────────────────────────────────────────────
-static hp::AgentContext         g_ctx("jit-logger");
-static compile_method_fn_t      g_orig             = nullptr;
-static print_short_name_fn_t    g_print_short_name = nullptr;
-static void*                    g_tty              = nullptr;
-static std::atomic<uint64_t>    g_count{0};
+static hp::AgentContext g_ctx("jit-logger");
+static compile_method_fn_t g_orig = nullptr;
+static print_short_name_fn_t g_print_short_name = nullptr;
+static void* g_tty = nullptr;
+static std::atomic<uint64_t> g_count{0};
 
 // ── replacement ──────────────────────────────────────────────────────────
-static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target,
-                                       int entry_bci, bool install_code,
-                                       DirectiveSet* directive) {
+static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target, int entry_bci,
+                                       bool install_code, DirectiveSet* directive) {
     uint64_t n = g_count.fetch_add(1) + 1;
 
     // Print directly to tty via ciMethod::print_short_name if available
     if (g_print_short_name && g_tty) {
         // Use fprintf to stderr so it doesn't interleave with tty
-        fprintf(stderr, "[jit-logger] #%lu  bci=%d  install=%s  method=",
-                (unsigned long)n, entry_bci, install_code ? "yes" : "no");
+        fprintf(stderr, "[jit-logger] #%lu  bci=%d  install=%s  method=", (unsigned long)n,
+                entry_bci, install_code ? "yes" : "no");
         // print_short_name writes to the outputStream we pass
         g_print_short_name(target, g_tty);
         fprintf(stderr, "\n");
     } else {
-        HP_INFO("#%lu  bci=%d  install=%s",
-                (unsigned long)n, entry_bci, install_code ? "yes" : "no");
+        HP_INFO("#%lu  bci=%d  install=%s", (unsigned long)n, entry_bci,
+                install_code ? "yes" : "no");
     }
 
     g_orig(self, env, target, entry_bci, install_code, directive);
@@ -58,8 +57,7 @@ static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target,
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
     g_ctx.revert_all();
-    HP_INFO("jit-logger: %lu compilations observed; patch reverted",
-            (unsigned long)g_count.load());
+    HP_INFO("jit-logger: %lu compilations observed; patch reverted", (unsigned long)g_count.load());
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
@@ -72,8 +70,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     // Resolve ciMethod::print_short_name(outputStream*)
-    g_print_short_name = (print_short_name_fn_t)
-        hp::find_symbol("libjvm", "__ZN8ciMethod16print_short_nameEP12outputStream");
+    g_print_short_name = (print_short_name_fn_t)hp::find_symbol(
+        "libjvm", "__ZN8ciMethod16print_short_nameEP12outputStream");
 
     // tty is a global variable in libjvm: outputStream* tty
     void** tty_ptr = (void**)hp::find_symbol("libjvm", "_ZL3tty");
@@ -86,10 +84,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     auto& p = g_ctx.patch_vtable<compile_method_fn_t>(
-        C2COMPILER_COMPILE_METHOD.lib,
-        C2COMPILER_COMPILE_METHOD.vtable_sym,
-        C2COMPILER_COMPILE_METHOD.method_sym,
-        replacement_compile_method);
+        C2COMPILER_COMPILE_METHOD.lib, C2COMPILER_COMPILE_METHOD.vtable_sym,
+        C2COMPILER_COMPILE_METHOD.method_sym, replacement_compile_method);
     if (!g_ctx.ok()) {
         HP_ERR("jit-logger: vtable patch failed");
         return JNI_ERR;
@@ -103,4 +99,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 
     HP_INFO("jit-logger: C2Compiler::compile_method patched at slot 4");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

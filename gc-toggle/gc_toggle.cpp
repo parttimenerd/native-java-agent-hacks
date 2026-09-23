@@ -38,12 +38,12 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdint.h>
-#include <stdatomic.h>
+#include <atomic>
 
 // ---------------------------------------------------------------------------
 // Global GC-disabled flag (atomic for Java-thread access, read at safepoint)
 // ---------------------------------------------------------------------------
-static _Atomic int g_gc_disabled = 0;
+static std::atomic<int> g_gc_disabled{0};
 
 // Forward declarations for symbols resolved at VMInit
 typedef void* (*attempt_at_sp_fn)(void* heap, size_t word_size, bool expect_null);
@@ -56,13 +56,11 @@ static void* g_g1_heap = nullptr;
 static hp::InstanceVtablePatch g_g1_patch;
 
 static void replacement_collect(void* /*self*/, int /*cause*/) {
-    if (atomic_load_explicit(&g_gc_disabled, memory_order_relaxed))
-        HP_INFO("collect() suppressed");
+    if (g_gc_disabled.load(std::memory_order_relaxed)) HP_INFO("collect() suppressed");
 }
 
 static void replacement_do_full_collection(void* /*self*/, bool /*clear_all*/) {
-    if (atomic_load_explicit(&g_gc_disabled, memory_order_relaxed))
-        HP_INFO("do_full_collection() suppressed");
+    if (g_gc_disabled.load(std::memory_order_relaxed)) HP_INFO("do_full_collection() suppressed");
 }
 
 // ---------------------------------------------------------------------------
@@ -87,12 +85,13 @@ static void replacement_collect_full_doit(void* /*op*/) {
 static void replacement_collect_for_alloc_doit(void* op) {
     size_t word_size;
     memcpy(&word_size, (char*)op + 0x20, sizeof(word_size));
-    HP_INFO("VM_G1CollectForAllocation::doit() intercepted (word_size=%zu) — skipping GC", word_size);
+    HP_INFO("VM_G1CollectForAllocation::doit() intercepted (word_size=%zu) — skipping GC",
+            word_size);
     void* result = nullptr;
     if (g_g1_heap && g_attempt_at_safepoint && word_size > 0)
         result = g_attempt_at_safepoint(g_g1_heap, word_size, false);
-    HP_INFO("attempt_allocation_at_safepoint(%zu) → %p%s",
-            word_size, result, result ? "" : " (null — heap full, OOM)");
+    HP_INFO("attempt_allocation_at_safepoint(%zu) → %p%s", word_size, result,
+            result ? "" : " (null — heap full, OOM)");
     memcpy((char*)op + 0x28, &result, sizeof(result));
 }
 
@@ -102,34 +101,42 @@ static void replacement_collect_for_alloc_doit(void* op) {
 static bool patch_g1_vtable(void* heap_obj) {
     HP_DBG("G1CollectedHeap @ %p  vptr @ %p", heap_obj, *(void***)heap_obj);
     if (!g_g1_patch.prepare(heap_obj, HP_SLOT(G1CollectedHeap, collect))) return false;
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect),           (void*)replacement_collect);
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection), (void*)replacement_do_full_collection);
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect), (void*)replacement_collect);
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection),
+                          (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
     HP_INFO("G1CollectedHeap vtable patched");
     return true;
 }
 
 static bool patch_vmop_vtables() {
-    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation,  doit), (doit_fn_t)replacement_collect_for_alloc_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull,           doit), (doit_fn_t)replacement_collect_full_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1TryInitiateConcMark,   doit), (doit_fn_t)replacement_conc_mark_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseConcurrent,       doit), (doit_fn_t)replacement_conc_pause_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark,           doit), (doit_fn_t)replacement_conc_pause_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup,          doit), (doit_fn_t)replacement_conc_pause_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit),
+                       (doit_fn_t)replacement_collect_for_alloc_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull, doit), (doit_fn_t)replacement_collect_full_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1TryInitiateConcMark, doit),
+                       (doit_fn_t)replacement_conc_mark_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseConcurrent, doit), (doit_fn_t)replacement_conc_pause_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark, doit), (doit_fn_t)replacement_conc_pause_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup, doit), (doit_fn_t)replacement_conc_pause_doit);
     return g_ctx.ok();
 }
 
 static bool patch_all() {
     void* heap_field = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
-    if (!heap_field) { HP_ERR("_collectedHeap not found"); return false; }
+    if (!heap_field) {
+        HP_ERR("_collectedHeap not found");
+        return false;
+    }
     void* heap_obj = *(void**)heap_field;
-    if (!heap_obj)   { HP_ERR("_collectedHeap is null");    return false; }
+    if (!heap_obj) {
+        HP_ERR("_collectedHeap is null");
+        return false;
+    }
     g_g1_heap = heap_obj;
 
     g_attempt_at_safepoint = (attempt_at_sp_fn)hp::find_symbol(
         "libjvm", "__ZN15G1CollectedHeap31attempt_allocation_at_safepointEmb");
-    if (!g_attempt_at_safepoint)
-        HP_ERR("attempt_allocation_at_safepoint not found");
+    if (!g_attempt_at_safepoint) HP_ERR("attempt_allocation_at_safepoint not found");
 
     bool ok = true;
     ok &= patch_g1_vtable(heap_obj);
@@ -141,25 +148,25 @@ static bool patch_all() {
 // Java native API implementation
 // ---------------------------------------------------------------------------
 static jboolean JNICALL java_disable(JNIEnv* /*env*/, jclass /*cls*/) {
-    int was = atomic_exchange_explicit(&g_gc_disabled, 1, memory_order_seq_cst);
+    int was = g_gc_disabled.exchange(1, std::memory_order_seq_cst);
     HP_INFO("GC disabled (was %s)", was ? "already disabled" : "enabled");
     return was ? JNI_TRUE : JNI_FALSE;
 }
 
 static jboolean JNICALL java_enable(JNIEnv* /*env*/, jclass /*cls*/) {
-    int was = atomic_exchange_explicit(&g_gc_disabled, 0, memory_order_seq_cst);
+    int was = g_gc_disabled.exchange(0, std::memory_order_seq_cst);
     HP_INFO("GC enabled (was %s)", was ? "disabled" : "already enabled");
     return was ? JNI_FALSE : JNI_TRUE;
 }
 
 static jboolean JNICALL java_isDisabled(JNIEnv* /*env*/, jclass /*cls*/) {
-    return atomic_load_explicit(&g_gc_disabled, memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
+    return g_gc_disabled.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
 static const JNINativeMethod kNativeMethods[] = {
-    { const_cast<char*>("disable"),    const_cast<char*>("()Z"), (void*)java_disable    },
-    { const_cast<char*>("enable"),     const_cast<char*>("()Z"), (void*)java_enable     },
-    { const_cast<char*>("isDisabled"), const_cast<char*>("()Z"), (void*)java_isDisabled },
+    {const_cast<char*>("disable"), const_cast<char*>("()Z"), (void*)java_disable},
+    {const_cast<char*>("enable"), const_cast<char*>("()Z"), (void*)java_enable},
+    {const_cast<char*>("isDisabled"), const_cast<char*>("()Z"), (void*)java_isDisabled},
 };
 
 // ---------------------------------------------------------------------------
@@ -167,18 +174,16 @@ static const JNINativeMethod kNativeMethods[] = {
 // ---------------------------------------------------------------------------
 static jvmtiEnv* g_jvmti = nullptr;
 
-static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread /*thread*/, jclass klass) {
+static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /*thread*/,
+                                     jclass klass) {
     char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
+    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
     bool is_gc_toggle = strcmp(sig, "LGcToggle;") == 0;
     g_jvmti->Deallocate((unsigned char*)sig);
     if (!is_gc_toggle) return;
 
     HP_INFO("GcToggle class loaded — registering native methods");
-    jni->RegisterNatives(klass, kNativeMethods,
-                         sizeof(kNativeMethods) / sizeof(kNativeMethods[0]));
+    jni->RegisterNatives(klass, kNativeMethods, sizeof(kNativeMethods) / sizeof(kNativeMethods[0]));
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +192,7 @@ static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
 static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/, jthread /*thread*/) {
     HP_INFO("VMInit — patching vtables");
     patch_all();
-    atomic_store(&g_gc_disabled, 0);
+    g_gc_disabled.store(0, std::memory_order_seq_cst);
 }
 
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
@@ -208,14 +213,18 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_jvmti->AddCapabilities(&caps);
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit        = on_vm_init;
-    cbs.VMDeath       = on_vm_death;
-    cbs.ClassPrepare  = on_class_prepare;
+    cbs.VMInit = on_vm_init;
+    cbs.VMDeath = on_vm_death;
+    cbs.ClassPrepare = on_class_prepare;
     g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,       nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH,      nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
 
     HP_INFO("agent loaded");
     return JNI_OK;
+}
+
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
+    on_vm_death(nullptr, nullptr);
 }

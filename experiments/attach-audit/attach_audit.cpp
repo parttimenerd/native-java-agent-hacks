@@ -63,49 +63,64 @@ static std::atomic<uint64_t> g_by_source[3];
 
 static const char* source_name(int s) {
     switch (s) {
-        case 1: return "Internal";
-        case 2: return "AttachAPI";
-        case 4: return "MBean";
-        default: return "Unknown";
+    case 1:
+        return "Internal";
+    case 2:
+        return "AttachAPI";
+    case 4:
+        return "MBean";
+    default:
+        return "Unknown";
     }
 }
 
 static int source_index(int s) {
     switch (s) {
-        case 1: return 0;
-        case 2: return 1;
-        case 4: return 2;
-        default: return -1;
+    case 1:
+        return 0;
+    case 2:
+        return 1;
+    case 4:
+        return 2;
+    default:
+        return -1;
     }
 }
 
 static const char* command_name(CommandIndex c) {
     switch (c) {
-        case CMD_GC_RUN: return "GC.run";
-        case CMD_GC_HEAP_DUMP: return "GC.heap_dump";
-        case CMD_THREAD_PRINT: return "Thread.print";
-        case CMD_THREAD_DUMP_TO_FILE: return "Thread.dump_to_file";
-        case CMD_JFR_START: return "JFR.start";
-        case CMD_JFR_CONFIGURE: return "JFR.configure";
-        case CMD_JFR_DUMP: return "JFR.dump";
-        case CMD_JFR_STOP: return "JFR.stop";
-        default: return "unknown";
+    case CMD_GC_RUN:
+        return "GC.run";
+    case CMD_GC_HEAP_DUMP:
+        return "GC.heap_dump";
+    case CMD_THREAD_PRINT:
+        return "Thread.print";
+    case CMD_THREAD_DUMP_TO_FILE:
+        return "Thread.dump_to_file";
+    case CMD_JFR_START:
+        return "JFR.start";
+    case CMD_JFR_CONFIGURE:
+        return "JFR.configure";
+    case CMD_JFR_DUMP:
+        return "JFR.dump";
+    case CMD_JFR_STOP:
+        return "JFR.stop";
+    default:
+        return "unknown";
     }
 }
 
-static void audit_and_forward(CommandIndex cmd, execute_fn_t orig,
-                              void* self, int source, void* thread) {
+static void audit_and_forward(CommandIndex cmd, execute_fn_t orig, void* self, int source,
+                              void* thread) {
     uint64_t seq = g_total.fetch_add(1, std::memory_order_relaxed) + 1;
     g_by_command[cmd].fetch_add(1, std::memory_order_relaxed);
     int si = source_index(source);
     if (si >= 0) g_by_source[si].fetch_add(1, std::memory_order_relaxed);
 
-    std::fprintf(stderr,
-                 "[attach-audit] seq=%llu cmd=%s source=%s(%d) phase=before\n",
+    std::fprintf(stderr, "[attach-audit] seq=%llu cmd=%s source=%s(%d) phase=before\n",
                  (unsigned long long)seq, command_name(cmd), source_name(source), source);
     orig(self, source, thread);
-    std::fprintf(stderr,
-                 "[attach-audit] seq=%llu cmd=%s source=%s(%d) phase=after\n",
+    std::fprintf(stderr, "[attach-audit] seq=%llu cmd=%s source=%s(%d) phase=after\n",
                  (unsigned long long)seq, command_name(cmd), source_name(source), source);
 }
 
@@ -136,29 +151,33 @@ static void replacement_jfr_stop(void* self, int source, void* thread) {
 
 static jstring JNICALL n_audit_summary(JNIEnv* env, jclass) {
     char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "ATTACH-AUDIT total=%llu gcRun=%llu heapDump=%llu threadPrint=%llu threadDumpToFile=%llu jfrStart=%llu jfrConfigure=%llu jfrDump=%llu jfrStop=%llu internal=%llu attach=%llu mbean=%llu",
-                  (unsigned long long)g_total.load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_GC_RUN].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_GC_HEAP_DUMP].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_THREAD_PRINT].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_THREAD_DUMP_TO_FILE].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_JFR_START].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_JFR_CONFIGURE].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_JFR_DUMP].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_command[CMD_JFR_STOP].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_source[0].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_source[1].load(std::memory_order_relaxed),
-                  (unsigned long long)g_by_source[2].load(std::memory_order_relaxed));
+    std::snprintf(
+        buf, sizeof(buf),
+        "ATTACH-AUDIT total=%llu gcRun=%llu heapDump=%llu threadPrint=%llu threadDumpToFile=%llu "
+        "jfrStart=%llu jfrConfigure=%llu jfrDump=%llu jfrStop=%llu internal=%llu attach=%llu "
+        "mbean=%llu",
+        (unsigned long long)g_total.load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_GC_RUN].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_GC_HEAP_DUMP].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_THREAD_PRINT].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_THREAD_DUMP_TO_FILE].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_JFR_START].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_JFR_CONFIGURE].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_JFR_DUMP].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_command[CMD_JFR_STOP].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_source[0].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_source[1].load(std::memory_order_relaxed),
+        (unsigned long long)g_by_source[2].load(std::memory_order_relaxed));
     return env->NewStringUTF(buf);
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("auditSummary"), const_cast<char*>("()Ljava/lang/String;"), (void*)n_audit_summary },
+    {const_cast<char*>("auditSummary"), const_cast<char*>("()Ljava/lang/String;"),
+     (void*)n_audit_summary},
 };
 
 static hp::NativeRegistrar g_natives("LDemo;", kNatives,
-                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+                                     (int)(sizeof(kNatives) / sizeof(kNatives[0])));
 
 static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
     g_natives.on_class_prepare(jvmti, jni, klass);
@@ -171,42 +190,59 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    for (int i = 0; i < CMD_COUNT; i++) g_by_command[i].store(0, std::memory_order_relaxed);
-    for (int i = 0; i < 3; i++) g_by_source[i].store(0, std::memory_order_relaxed);
+    for (int i = 0; i < CMD_COUNT; i++)
+        g_by_command[i].store(0, std::memory_order_relaxed);
+    for (int i = 0; i < 3; i++)
+        g_by_source[i].store(0, std::memory_order_relaxed);
 
     hp::g_log_level = hp::parse_log_level(options);
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
-        return JNI_ERR;
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p0 = g_ctx.patch_vtable<execute_fn_t>(SYSTEMGC_DCMD_EXECUTE.lib,          SYSTEMGC_DCMD_EXECUTE.vtable_sym,          SYSTEMGC_DCMD_EXECUTE.method_sym,          replacement_gc_run);
+    auto& p0 = g_ctx.patch_vtable<execute_fn_t>(
+        SYSTEMGC_DCMD_EXECUTE.lib, SYSTEMGC_DCMD_EXECUTE.vtable_sym,
+        SYSTEMGC_DCMD_EXECUTE.method_sym, replacement_gc_run);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_gc_run = p0.orig;
 
-    auto& p1 = g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE.lib,           HEAPDUMP_DCMD_EXECUTE.vtable_sym,           HEAPDUMP_DCMD_EXECUTE.method_sym,           replacement_gc_heap_dump);
+    auto& p1 = g_ctx.patch_vtable<execute_fn_t>(
+        HEAPDUMP_DCMD_EXECUTE.lib, HEAPDUMP_DCMD_EXECUTE.vtable_sym,
+        HEAPDUMP_DCMD_EXECUTE.method_sym, replacement_gc_heap_dump);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_gc_heap_dump = p1.orig;
 
-    auto& p2 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_DCMD_EXECUTE.lib,         THREADDUMP_DCMD_EXECUTE.vtable_sym,         THREADDUMP_DCMD_EXECUTE.method_sym,         replacement_thread_print);
+    auto& p2 = g_ctx.patch_vtable<execute_fn_t>(
+        THREADDUMP_DCMD_EXECUTE.lib, THREADDUMP_DCMD_EXECUTE.vtable_sym,
+        THREADDUMP_DCMD_EXECUTE.method_sym, replacement_thread_print);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_thread_print = p2.orig;
 
-    auto& p3 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_TO_FILE_DCMD_EXECUTE.lib, THREADDUMP_TO_FILE_DCMD_EXECUTE.vtable_sym, THREADDUMP_TO_FILE_DCMD_EXECUTE.method_sym, replacement_thread_dump_to_file);
+    auto& p3 = g_ctx.patch_vtable<execute_fn_t>(
+        THREADDUMP_TO_FILE_DCMD_EXECUTE.lib, THREADDUMP_TO_FILE_DCMD_EXECUTE.vtable_sym,
+        THREADDUMP_TO_FILE_DCMD_EXECUTE.method_sym, replacement_thread_dump_to_file);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_thread_dump_to_file = p3.orig;
 
-    auto& p4 = g_ctx.patch_vtable<execute_fn_t>(JFR_START_DCMD_EXECUTE.lib,          JFR_START_DCMD_EXECUTE.vtable_sym,          JFR_START_DCMD_EXECUTE.method_sym,          replacement_jfr_start);
+    auto& p4 = g_ctx.patch_vtable<execute_fn_t>(
+        JFR_START_DCMD_EXECUTE.lib, JFR_START_DCMD_EXECUTE.vtable_sym,
+        JFR_START_DCMD_EXECUTE.method_sym, replacement_jfr_start);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_start = p4.orig;
 
-    auto& p5 = g_ctx.patch_vtable<execute_fn_t>(JFR_CONFIGURE_DCMD_EXECUTE.lib,      JFR_CONFIGURE_DCMD_EXECUTE.vtable_sym,      JFR_CONFIGURE_DCMD_EXECUTE.method_sym,      replacement_jfr_configure);
+    auto& p5 = g_ctx.patch_vtable<execute_fn_t>(
+        JFR_CONFIGURE_DCMD_EXECUTE.lib, JFR_CONFIGURE_DCMD_EXECUTE.vtable_sym,
+        JFR_CONFIGURE_DCMD_EXECUTE.method_sym, replacement_jfr_configure);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_configure = p5.orig;
 
-    auto& p6 = g_ctx.patch_vtable<execute_fn_t>(JFR_DUMP_DCMD_EXECUTE.lib,           JFR_DUMP_DCMD_EXECUTE.vtable_sym,           JFR_DUMP_DCMD_EXECUTE.method_sym,           replacement_jfr_dump);
+    auto& p6 = g_ctx.patch_vtable<execute_fn_t>(
+        JFR_DUMP_DCMD_EXECUTE.lib, JFR_DUMP_DCMD_EXECUTE.vtable_sym,
+        JFR_DUMP_DCMD_EXECUTE.method_sym, replacement_jfr_dump);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_dump = p6.orig;
 
-    auto& p7 = g_ctx.patch_vtable<execute_fn_t>(JFR_STOP_DCMD_EXECUTE.lib,           JFR_STOP_DCMD_EXECUTE.vtable_sym,           JFR_STOP_DCMD_EXECUTE.method_sym,           replacement_jfr_stop);
+    auto& p7 = g_ctx.patch_vtable<execute_fn_t>(
+        JFR_STOP_DCMD_EXECUTE.lib, JFR_STOP_DCMD_EXECUTE.vtable_sym,
+        JFR_STOP_DCMD_EXECUTE.method_sym, replacement_jfr_stop);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_stop = p7.orig;
 
@@ -219,4 +255,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     HP_INFO("attach-audit: patched selected DCmd execute() entry points for attach/jcmd auditing");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

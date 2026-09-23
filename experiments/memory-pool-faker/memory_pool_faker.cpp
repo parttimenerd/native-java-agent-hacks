@@ -29,9 +29,9 @@ using get_memory_usage_fn_t = MemoryUsage (*)(void* self);
 
 // ── globals ───────────────────────────────────────────────────────────────────
 
-static hp::AgentContext         g_ctx("memory-pool-faker");
-static get_memory_usage_fn_t    g_orig = nullptr;
-static std::atomic<uint64_t>    g_calls{0};
+static hp::AgentContext g_ctx("memory-pool-faker");
+static get_memory_usage_fn_t g_orig = nullptr;
+static std::atomic<uint64_t> g_calls{0};
 
 // ── replacement ───────────────────────────────────────────────────────────────
 
@@ -40,11 +40,10 @@ static MemoryUsage replacement_get_memory_usage(void* self) {
 
     uint64_t n = g_calls.fetch_add(1) + 1;
     HP_INFO("memory-pool-faker: G1 Eden #%lu real: init=%zu used=%zu committed=%zu max=%zu",
-            (unsigned long)n,
-            mu.init_size, mu.used, mu.committed, mu.max_size);
+            (unsigned long)n, mu.init_size, mu.used, mu.committed, mu.max_size);
 
     // Divide used and committed by 100 — Eden looks nearly empty
-    mu.used      /= 100;
+    mu.used /= 100;
     mu.committed /= 100;
 
     HP_INFO("memory-pool-faker: G1 Eden #%lu faked: used=%zu committed=%zu (divided by 100)",
@@ -70,10 +69,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     auto& p = g_ctx.patch_vtable<get_memory_usage_fn_t>(
-        G1EDEN_POOL_GET_MEMORY_USAGE.lib,
-        G1EDEN_POOL_GET_MEMORY_USAGE.vtable_sym,
-        G1EDEN_POOL_GET_MEMORY_USAGE.method_sym,
-        replacement_get_memory_usage);
+        G1EDEN_POOL_GET_MEMORY_USAGE.lib, G1EDEN_POOL_GET_MEMORY_USAGE.vtable_sym,
+        G1EDEN_POOL_GET_MEMORY_USAGE.method_sym, replacement_get_memory_usage);
     if (!g_ctx.ok()) {
         HP_ERR("memory-pool-faker: vtable patch failed");
         return JNI_ERR;
@@ -88,4 +85,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     HP_INFO("memory-pool-faker: G1EdenPool::get_memory_usage patched at slot 4");
     HP_INFO("memory-pool-faker: Eden memory stats will be deflated by 100x");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

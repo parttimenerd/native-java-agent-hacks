@@ -7,16 +7,17 @@
 
 // Clang uses __has_feature(address_sanitizer); GCC defines __SANITIZE_ADDRESS__.
 #if defined(__has_feature)
-#  if __has_feature(address_sanitizer)
-#    define HP_ASAN_ACTIVE 1
-#  endif
+#if __has_feature(address_sanitizer)
+#define HP_ASAN_ACTIVE 1
+#endif
 #endif
 #if defined(__SANITIZE_ADDRESS__) && !defined(HP_ASAN_ACTIVE)
-#  define HP_ASAN_ACTIVE 1
+#define HP_ASAN_ACTIVE 1
 #endif
 
 static long long now_ns() {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
@@ -48,9 +49,10 @@ TEST_CASE("find_symbol cache hit is fast") {
     hp::find_symbol(kLibC, "printf");
 
     long long t0 = now_ns();
-    for (int i = 0; i < 1000; i++) hp::find_symbol(kLibC, "printf");
+    for (int i = 0; i < 1000; i++)
+        hp::find_symbol(kLibC, "printf");
     long long elapsed = now_ns() - t0;
-    CHECK(elapsed / 1000 < 1000);  // < 1 µs per cached call
+    CHECK(elapsed / 1000 < 1000); // < 1 µs per cached call
 }
 
 TEST_CASE("find_symbol null lib returns nullptr") {
@@ -86,10 +88,10 @@ TEST_CASE("clear_symbol_cache multiple times: no crash") {
 TEST_CASE("find_symbol multiple different symbols all resolve correctly") {
     void* sym_printf = hp::find_symbol(kLibC, "printf");
     void* sym_malloc = hp::find_symbol(kLibC, "malloc");
-    void* sym_free   = hp::find_symbol(kLibC, "free");
+    void* sym_free = hp::find_symbol(kLibC, "free");
     CHECK(sym_printf != nullptr);
     CHECK(sym_malloc != nullptr);
-    CHECK(sym_free   != nullptr);
+    CHECK(sym_free != nullptr);
     // All three must be distinct addresses
     CHECK(sym_printf != sym_malloc);
     CHECK(sym_printf != sym_free);
@@ -97,7 +99,7 @@ TEST_CASE("find_symbol multiple different symbols all resolve correctly") {
     // Addresses match standard libc symbols — not true under ASan (interposer wrappers)
 #ifndef HP_ASAN_ACTIVE
     CHECK(sym_malloc == (void*)&malloc);
-    CHECK(sym_free   == (void*)&free);
+    CHECK(sym_free == (void*)&free);
 #endif
 }
 
@@ -105,9 +107,9 @@ TEST_CASE("find_symbol cache stress: 500 lookups across 3 symbols return consist
     hp::clear_symbol_cache();
     void* expected_printf = hp::find_symbol(kLibC, "printf");
     void* expected_malloc = hp::find_symbol(kLibC, "malloc");
-    void* expected_free   = hp::find_symbol(kLibC, "free");
-    const char* syms[3]   = { "printf", "malloc", "free" };
-    void*       exp[3]    = { expected_printf, expected_malloc, expected_free };
+    void* expected_free = hp::find_symbol(kLibC, "free");
+    const char* syms[3] = {"printf", "malloc", "free"};
+    void* exp[3] = {expected_printf, expected_malloc, expected_free};
     for (int i = 0; i < 500; i++) {
         int idx = i % 3;
         CHECK(hp::find_symbol(kLibC, syms[idx]) == exp[idx]);
@@ -119,7 +121,7 @@ TEST_CASE("find_symbol miss is cached: second miss call does not crash") {
     void* a = hp::find_symbol(kLibC, "__hp_absent_for_cache_test");
     void* b = hp::find_symbol(kLibC, "__hp_absent_for_cache_test");
     CHECK(a == nullptr);
-    CHECK(b == nullptr);  // second call hits cached miss, not re-scan
+    CHECK(b == nullptr); // second call hits cached miss, not re-scan
 }
 
 TEST_CASE("find_resolve_jmethod_id is null-safe when libjvm is not loaded") {
@@ -138,4 +140,3 @@ TEST_CASE("resolve_jmethod_id symbol candidates include checked and unchecked va
     CHECK(std::strcmp(candidates[2], "__ZN6Method19resolve_jmethod_idEP10_jmethodID") == 0);
     CHECK(std::strcmp(candidates[3], "_ZN6Method19resolve_jmethod_idEP10_jmethodID") == 0);
 }
-

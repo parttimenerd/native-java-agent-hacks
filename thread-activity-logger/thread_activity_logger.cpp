@@ -30,21 +30,19 @@ static jvmtiEnv* g_jvmti = nullptr;
 // JVMTI callbacks
 // ---------------------------------------------------------------------------
 
-static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread thread) {
+static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread thread) {
     g_threads_started.fetch_add(1, std::memory_order_relaxed);
 
     jvmtiThreadInfo info{};
     g_jvmti->GetThreadInfo(thread, &info);
     if (info.name) {
-        HP_INFO("thread_activity_logger: thread started '%s' (#%d)",
-               info.name, g_threads_started.load(std::memory_order_relaxed));
+        HP_INFO("thread_activity_logger: thread started '%s' (#%d)", info.name,
+                g_threads_started.load(std::memory_order_relaxed));
         g_jvmti->Deallocate((unsigned char*)info.name);
     }
 }
 
-static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                   jthread thread) {
+static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread thread) {
     g_threads_ended.fetch_add(1, std::memory_order_relaxed);
     HP_DBG("thread_activity_logger: thread ended (#%d)",
            g_threads_ended.load(std::memory_order_relaxed));
@@ -54,18 +52,17 @@ static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
     vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2);
 
     jvmtiEventCallbacks cb{};
     cb.ThreadStart = on_thread_start;
-    cb.ThreadEnd   = on_thread_end;
+    cb.ThreadEnd = on_thread_end;
     g_jvmti->SetEventCallbacks(&cb, sizeof(cb));
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END,   nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END, nullptr);
 
     HP_INFO("thread_activity_logger: loaded and tracking thread lifecycle");
     return 0;
@@ -73,6 +70,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
 
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
     int started = g_threads_started.load(std::memory_order_relaxed);
-    int ended   = g_threads_ended.load(std::memory_order_relaxed);
+    int ended = g_threads_ended.load(std::memory_order_relaxed);
     HP_INFO("thread_activity_logger: %d started, %d ended", started, ended);
 }
