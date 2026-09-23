@@ -37,14 +37,9 @@
 // ── heap vtable helpers ──────────────────────────────────────────────────────
 using heap_size_fn_t = size_t (*)(const void* heap);
 
-// CollectedHeap::used()/capacity() slot indices are resolved at runtime by
-// scanning a concrete heap vtable (override slots keep the same index in all
-// subclasses) — never hardcode slot numbers.
-static const hp::VtableSlot k_slot_used = {
-    "libjvm", "__ZTV15G1CollectedHeap", "__ZNK15G1CollectedHeap4usedEv", "CollectedHeap::used()"};
-static const hp::VtableSlot k_slot_capacity = {"libjvm", "__ZTV15G1CollectedHeap",
-                                               "__ZNK15G1CollectedHeap8capacityEv",
-                                               "CollectedHeap::capacity()"};
+// CollectedHeap::used()/capacity() are pure virtual (no out-of-line symbol), so
+// resolve the slot indices by scanning the concrete G1CollectedHeap vtable —
+// override slots keep the same index in every subclass. Never hardcode them.
 static int g_slot_used = -1;
 static int g_slot_capacity = -1;
 
@@ -418,8 +413,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return 1;
     }
 
-    g_slot_used = hp::find_vtable_slot(k_slot_used);
-    g_slot_capacity = hp::find_vtable_slot(k_slot_capacity);
+    g_slot_used = hp::find_vtable_slot(HP_SLOT(G1CollectedHeap, used));
+    g_slot_capacity = hp::find_vtable_slot(HP_SLOT(G1CollectedHeap, capacity));
     if (g_slot_used < 0 || g_slot_capacity < 0) {
         HP_ERR("heap-watermark-hooks: could not resolve used()/capacity() vtable slots — "
                "watermark checks disabled");
