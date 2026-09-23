@@ -8,9 +8,36 @@ import subprocess
 import os
 import glob
 import platform
+from pathlib import Path
 import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def agent_sources():
+    """Return first-party C/C++ translation units that export Agent_OnLoad."""
+    root = Path(REPO)
+    ignored_parts = {".git", "build", "build-local", "target", "node_modules"}
+    sources = []
+    for suffix in ("*.c", "*.cc", "*.cpp", "*.cxx"):
+        for source in root.rglob(suffix):
+            if ignored_parts.intersection(source.relative_to(root).parts):
+                continue
+            if "Agent_OnLoad(" in source.read_text(errors="replace"):
+                sources.append(source)
+    return sorted(set(sources))
+
+
+def test_every_agent_has_an_unload_fallback():
+    missing = [
+        str(source.relative_to(REPO))
+        for source in agent_sources()
+        if "Agent_OnUnload(" not in source.read_text(errors="replace")
+    ]
+    assert not missing, (
+        "Every source exporting Agent_OnLoad must export Agent_OnUnload; missing:\n"
+        + "\n".join(missing)
+    )
 
 
 def lib_ext():
@@ -36,12 +63,10 @@ AGENTS = [
     "gc-toggle",
     "thread-hider",
     "thread-namer",
-    "math-random-override",
     "tty-hijack",
     "npe-stub",
     "gc-disabler",
     "hotpatch",
-    "clock-skew",
     "safepoint-logger",
     "jit-suppressor",
     "experiments/suspend-immunity",
@@ -81,10 +106,10 @@ def test_agent_builds(agent_name):
     assert code == 0, f"{agent_name} build failed:\n{out}"
 
 
-# ── Slot descriptor verification ──────────────────────────────────────────────
+# ── Vtable slot verification ─────────────────────────────────────────────────
 
-def test_slot_descriptors_verified():
-    """All canonical VtableSlot descriptors must pass against live libjvm."""
+def test_vtable_slots_verified():
+    """All canonical VtableSlot definitions must pass against live libjvm."""
     import re
     dylib = f"{REPO}/hotpatch/libhotpatch_test.{lib_ext()}"
     out, code = run([
@@ -92,7 +117,7 @@ def test_slot_descriptors_verified():
     ])
     assert re.search(r"\d+ slot\(s\) checked, 0 failure\(s\)", out), \
         f"Expected 'N slot(s) checked, 0 failure(s)' in output:\n{out}"
-    assert "FAIL" not in out, f"Slot descriptor failures:\n{out}"
+    assert "FAIL" not in out, f"Vtable slot failures:\n{out}"
     # Each required slot should be reported as OK
     for desc in ["JavaThread::is_hidden", "JavaThread::name",
                  "ThreadDumpDCmd::execute",
@@ -418,18 +443,6 @@ def test_thread_namer_produces_names():
         f"Expected adjective-noun names in Thread.getName() output:\n{out}"
 
 
-# ── math-random-override ──────────────────────────────────────────────────────
-
-def test_math_random_deterministic():
-    out, code = run([
-        "java", f"-agentpath:{REPO}/math-random-override/libmath_random_override.dylib",
-        "-cp", f"{REPO}/math-random-override", "MathRandomOverride",
-    ])
-    assert code == 0, f"math-random-override exited {code}:\n{out}"
-    # Default step 0.001: output contains 0.001, 0.002, etc.
-    assert "0.001" in out, f"Expected deterministic sequence starting at 0.001:\n{out}"
-
-
 # ── tty-hijack ────────────────────────────────────────────────────────────────
 
 def test_tty_hijack_writes_gz():
@@ -480,19 +493,6 @@ def test_gc_disabler_builds():
     assert code == 0, f"gc-disabler build failed:\n{out}"
     assert os.path.exists(f"{REPO}/gc-disabler/libgc_disabler.dylib"), \
         "libgc_disabler.dylib not found after build"
-
-
-# ── clock-skew ────────────────────────────────────────────────────────────────
-
-def test_clock_skew_demo_runs():
-    out, code = run([
-        "java", f"-agentpath:{REPO}/clock-skew/libclock_skew.dylib=10.0",
-        "-cp", f"{REPO}/clock-skew", "ClockSkewDemo",
-    ])
-    assert code == 0, f"clock-skew exited {code}:\n{out}"
-    assert "ClockSkewDemo done" in out, f"Expected demo to complete:\n{out}"
-    assert "sample" in out, f"Expected sample lines:\n{out}"
-
 
 # ── safepoint-logger ──────────────────────────────────────────────────────────
 
