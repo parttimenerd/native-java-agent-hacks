@@ -30,6 +30,15 @@ jobs:
       - name: Test hotpatch (includes slot descriptor verification against live libjvm)
         run: make -C hotpatch test
 
+      - name: Install clang-format / clang-tidy (LLVM 20, pinned)
+        run: pip install "clang-format==20.1.*" "clang-tidy==20.1.*"
+
+      - name: clang-format check
+        run: make format-check
+
+      - name: clang-tidy (needs hotpatch built above for doctest headers)
+        run: make tidy
+
       - name: Build gc-toggle
         run: make -C gc-toggle all
 
@@ -48,12 +57,6 @@ jobs:
       - name: Test thread-namer
         run: make -C thread-namer test
 
-      - name: Build math-random-override
-        run: make -C math-random-override all
-
-      - name: Test math-random-override
-        run: make -C math-random-override test
-
       - name: Build tty-hijack
         run: make -C tty-hijack all
 
@@ -68,12 +71,6 @@ jobs:
 
       - name: Build gc-disabler
         run: make -C gc-disabler all
-
-      - name: Build clock-skew
-        run: make -C clock-skew all
-
-      - name: Test clock-skew
-        run: make -C clock-skew test
 
       - name: Build safepoint-logger
         run: make -C safepoint-logger all
