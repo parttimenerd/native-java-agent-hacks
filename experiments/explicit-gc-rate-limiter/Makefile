@@ -13,7 +13,10 @@ Demo.class: Demo.java
 
 test: libexplicit_gc_rate_limiter.$(LIB_EXT) Demo.class
 	@echo "=== explicit-gc-rate-limiter: SystemGCDCmd::execute token bucket ==="
-	java -agentpath:$(CURDIR)/libexplicit_gc_rate_limiter.$(LIB_EXT)=cooldown_ms=4000 -cp . Demo 2>&1
+	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/libexplicit_gc_rate_limiter.$(LIB_EXT)=cooldown_ms=4000 -cp . Demo 2>&1); \
+	printf '%s\n' "$$output" | head -50; \
+	printf '%s\n' "$$output" | grep -Eq 'RATE-LIMITER allowed=[0-9]*[1-9][0-9]* blocked=[0-9]*[1-9][0-9]*'; \
+	printf '%s\n' "$$output" | grep -Eq 'patch reverted on VMDeath \(allowed=[0-9]+ blocked=[0-9]+\)'
 
 check: libexplicit_gc_rate_limiter.$(LIB_EXT) Demo.class
 	@java -agentpath:$(CURDIR)/libexplicit_gc_rate_limiter.$(LIB_EXT)=cooldown_ms=4000 -cp . Demo > /tmp/egcrl_out.txt 2>&1 \

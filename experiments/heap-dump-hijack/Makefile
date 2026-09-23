@@ -13,8 +13,13 @@ Demo.class: Demo.java
 
 test: libheap_dump_hijack.$(LIB_EXT) Demo.class
 	@echo "=== heap-dump-hijack: HeapDumpDCmd::execute vtable patch ==="
-	@echo "Starting JVM with agent, then triggering heap dump via jcmd..."
-	java -agentpath:$(CURDIR)/libheap_dump_hijack.$(LIB_EXT) -cp . Demo 2>&1
+	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/libheap_dump_hijack.$(LIB_EXT) -cp . Demo 2>&1); \
+	printf '%s\n' "$$output" | head -60; \
+	printf '%s\n' "$$output" | grep -q 'HeapDumpDCmd::execute patched'; \
+	printf '%s\n' "$$output" | grep -Eq 'intercepted GC.heap_dump request #[0-9]+'; \
+	printf '%s\n' "$$output" | grep -q 'wrote fake HPROF header'; \
+	printf '%s\n' "$$output" | grep -Eq '[0-9]+ dump\(s\) intercepted; patch reverted'; \
+	printf '%s\n' "$$output" | grep -q 'Demo done.'
 
 check: test
 	@echo "PASS: heap-dump-hijack"
