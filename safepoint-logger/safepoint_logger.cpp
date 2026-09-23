@@ -34,16 +34,19 @@
 static constexpr int SLOT_VM_OP_NAME = 8;
 
 typedef const char* (*name_fn_t)(void*);
-typedef bool        (*prologue_fn_t)(void*);
-typedef void        (*epilogue_fn_t)(void*, bool);
+typedef bool (*prologue_fn_t)(void*);
+typedef void (*epilogue_fn_t)(void*, bool);
 
 static hp::AgentContext g_ctx("safepoint-logger");
-static prologue_fn_t      g_orig_prologue = nullptr;
-static epilogue_fn_t      g_orig_epilogue = nullptr;
-static std::atomic<bool>  g_patched{false};
+static prologue_fn_t g_orig_prologue = nullptr;
+static epilogue_fn_t g_orig_epilogue = nullptr;
+static std::atomic<bool> g_patched{false};
 
 // Per-thread start time and op name for matching prologue→epilogue.
-struct OpCtx { uint64_t start_ns; const char* name; };
+struct OpCtx {
+    uint64_t start_ns;
+    const char* name;
+};
 static pthread_key_t g_ctx_key;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -66,8 +69,8 @@ static void log_safepoint(const char* name, double ms) {
     char tname[64] = "unknown";
     pthread_getname_np(pthread_self(), tname, sizeof(tname));
     char buf[256];
-    int n = snprintf(buf, sizeof(buf), "[safepoint] %s %.3fms thread=%s\n",
-                     name ? name : "?", ms, tname);
+    int n = snprintf(buf, sizeof(buf), "[safepoint] %s %.3fms thread=%s\n", name ? name : "?", ms,
+                     tname);
     if (n > 0) write(STDOUT_FILENO, buf, (size_t)n);
 }
 
@@ -77,7 +80,7 @@ static bool JNICALL replacement_prologue(void* op) {
         ctx = (OpCtx*)malloc(sizeof(OpCtx));
         pthread_setspecific(g_ctx_key, ctx);
     }
-    ctx->name     = op_name(op);
+    ctx->name = op_name(op);
     ctx->start_ns = now_ns();
     return g_orig_prologue ? g_orig_prologue(op) : true;
 }
@@ -90,7 +93,9 @@ static void JNICALL replacement_epilogue(void* op, bool op_succeeded) {
     log_safepoint(ctx->name, (double)(end_ns - ctx->start_ns) / 1e6);
 }
 
-static void ctx_destructor(void* p) { free(p); }
+static void ctx_destructor(void* p) {
+    free(p);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // JVMTI GC event fallback (used when vtable patch cannot cover GC operations)
@@ -111,7 +116,7 @@ static void JNICALL on_gc_finish(jvmtiEnv*) {
 
 static bool patch_all() {
     auto& p1 = g_ctx.patch_vtable(HP_SLOT(VM_Operation, doit_prologue),
-                                   (prologue_fn_t)replacement_prologue);
+                                  (prologue_fn_t)replacement_prologue);
     if (!g_ctx.ok()) {
         HP_ERR("safepoint-logger: doit_prologue patch failed — falling back to JVMTI GC events");
         return false;
@@ -119,7 +124,7 @@ static bool patch_all() {
     g_orig_prologue = p1.orig;
 
     auto& p2 = g_ctx.patch_vtable(HP_SLOT(VM_Operation, doit_epilogue),
-                                   (epilogue_fn_t)replacement_epilogue);
+                                  (epilogue_fn_t)replacement_epilogue);
     if (!g_ctx.ok()) {
         HP_ERR("safepoint-logger: doit_epilogue patch failed — falling back to JVMTI GC events");
         g_ctx.revert_all();
@@ -143,8 +148,12 @@ static void revert_all() {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) { patch_all(); }
-static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) { revert_all(); }
+static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
+    patch_all();
+}
+static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+    revert_all();
+}
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     hp::g_log_level = hp::parse_log_level(options);
@@ -164,14 +173,18 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
         HP_ERR("safepoint-logger: AddCapabilities(GC events) failed");
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit                    = on_vm_init;
-    cbs.VMDeath                   = on_vm_death;
-    cbs.GarbageCollectionStart    = on_gc_start;
-    cbs.GarbageCollectionFinish   = on_gc_finish;
+    cbs.VMInit = on_vm_init;
+    cbs.VMDeath = on_vm_death;
+    cbs.GarbageCollectionStart = on_gc_start;
+    cbs.GarbageCollectionFinish = on_gc_finish;
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,   nullptr);
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH,  nullptr);
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_START,  nullptr);
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_START, nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_FINISH, nullptr);
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    revert_all(); // same cleanup path as VMDeath
 }

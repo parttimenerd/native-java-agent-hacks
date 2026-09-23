@@ -27,13 +27,15 @@ static std::atomic<uint64_t> g_total_allocated(0);
 static std::atomic<int> g_total_allocations(0);
 
 // Original mem_allocate function signature
-typedef void* (*mem_allocate_t)(void* heap, unsigned long size, bool* gc_overhead_limit_was_exceeded);
+typedef void* (*mem_allocate_t)(void* heap, unsigned long size,
+                                bool* gc_overhead_limit_was_exceeded);
 
 // Save the original function pointer
 static mem_allocate_t g_original_mem_allocate = nullptr;
 
 // Replacement for G1CollectedHeap::mem_allocate()
-static void* replacement_mem_allocate(void* heap, unsigned long size, bool* gc_overhead_limit_was_exceeded) {
+static void* replacement_mem_allocate(void* heap, unsigned long size,
+                                      bool* gc_overhead_limit_was_exceeded) {
     g_total_allocated.fetch_add(size, std::memory_order_relaxed);
     g_total_allocations.fetch_add(1, std::memory_order_relaxed);
 
@@ -55,12 +57,11 @@ static hp::AgentContext g_ctx("allocation-tracker");
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
     auto& p = g_ctx.patch_vtable(HP_SLOT(G1CollectedHeap, mem_allocate),
-                                  (mem_allocate_t)replacement_mem_allocate);
+                                 (mem_allocate_t)replacement_mem_allocate);
     if (!g_ctx.ok()) {
         HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate()");
         return 1;
@@ -80,7 +81,7 @@ JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
     HP_INFO("  total bytes allocated: %llu", (unsigned long long)total_bytes);
     if (total_allocs > 0) {
         HP_INFO("  average allocation size: %llu bytes",
-               (unsigned long long)(total_bytes / total_allocs));
+                (unsigned long long)(total_bytes / total_allocs));
     }
 
     g_ctx.revert_all();

@@ -51,37 +51,37 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Method indices
 // ─────────────────────────────────────────────────────────────────────────────
-static constexpr int IDX_MIN    = 0;
-static constexpr int IDX_MAX    = 1;
+static constexpr int IDX_MIN = 0;
+static constexpr int IDX_MAX = 1;
 static constexpr int IDX_RANDOM = 2;
-static constexpr int IDX_ABS    = 3;
-static constexpr int IDX_FLOOR  = 4;
-static constexpr int N_METHODS  = 5;
+static constexpr int IDX_ABS = 3;
+static constexpr int IDX_FLOOR = 4;
+static constexpr int N_METHODS = 5;
 
-static const char* k_names[N_METHODS] = { "min",   "max",   "random", "abs",  "floor" };
-static const char* k_sigs [N_METHODS] = { "(II)I", "(II)I", "()D",    "(I)I", "(D)D"  };
+static const char* k_names[N_METHODS] = {"min", "max", "random", "abs", "floor"};
+static const char* k_sigs[N_METHODS] = {"(II)I", "(II)I", "()D", "(I)I", "(D)D"};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Mode constants
 // ─────────────────────────────────────────────────────────────────────────────
-static constexpr int MODE_NORMAL      = 0;
+static constexpr int MODE_NORMAL = 0;
 static constexpr int MODE_RETURN_ZERO = 1;
-static constexpr int MODE_SWAPPED     = 2;
+static constexpr int MODE_SWAPPED = 2;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global state
 // ─────────────────────────────────────────────────────────────────────────────
 static jvmtiEnv* g_jvmti = nullptr;
 
-static std::atomic<int>     g_mode [N_METHODS] = {};   // one per method
-static std::atomic<int64_t> g_calls[N_METHODS] = {};   // call counters
+static std::atomic<int> g_mode[N_METHODS] = {};      // one per method
+static std::atomic<int64_t> g_calls[N_METHODS] = {}; // call counters
 
-static std::atomic<bool>   g_random_override{false};
+static std::atomic<bool> g_random_override{false};
 static std::atomic<double> g_random_value{0.42};
 
 // HTTP server
-static int               g_http_port = 7654;
-static pthread_t         g_http_thread;
+static int g_http_port = 7654;
+static pthread_t g_http_thread;
 static std::atomic<bool> g_http_running{false};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -93,13 +93,13 @@ struct VMStructEntry {
     const char* type_name;
     const char* field_name;
     const char* type_string;
-    int         is_static;
-    uint64_t    offset;
-    void*       address;
+    int is_static;
+    uint64_t offset;
+    void* address;
 };
 
 // Byte offsets inside Method* (resolved at init from gHotSpotVMStructs)
-static int g_off_i2i_entry             = -1;
+static int g_off_i2i_entry = -1;
 static int g_off_from_interpreted_entry = -1;
 
 // Type: Method* → void (resolved jmethodID)
@@ -108,14 +108,14 @@ static resolve_fn_t g_resolve_jmethod_id = nullptr;
 
 // Per-method patch state
 struct MethodPatch {
-    void*  method_ptr = nullptr;   // Method* in Metaspace
-    void*  orig_i2i   = nullptr;   // saved original _i2i_entry
-    void*  orig_interp= nullptr;   // saved original _from_interpreted_entry
-    void*  stub_page  = nullptr;   // mmap'd RWX page holding our stubs
+    void* method_ptr = nullptr;  // Method* in Metaspace
+    void* orig_i2i = nullptr;    // saved original _i2i_entry
+    void* orig_interp = nullptr; // saved original _from_interpreted_entry
+    void* stub_page = nullptr;   // mmap'd RWX page holding our stubs
     // Pointers into stub_page for each mode
-    void*  stub_normal  = nullptr;
-    void*  stub_zero    = nullptr;
-    void*  stub_swapped = nullptr;  // only valid for min/max
+    void* stub_normal = nullptr;
+    void* stub_zero = nullptr;
+    void* stub_swapped = nullptr; // only valid for min/max
 };
 static MethodPatch g_patches[N_METHODS];
 
@@ -125,24 +125,24 @@ static MethodPatch g_patches[N_METHODS];
 static bool read_vm_structs() {
     // Entry layout metadata
     void* structs_ptr = hp::find_symbol("libjvm", "_gHotSpotVMStructs");
-    void* stride_ptr  = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryArrayStride");
-    void* type_off_p  = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryTypeNameOffset");
-    void* fld_off_p   = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryFieldNameOffset");
-    void* off_off_p   = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryOffsetOffset");
+    void* stride_ptr = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryArrayStride");
+    void* type_off_p = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryTypeNameOffset");
+    void* fld_off_p = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryFieldNameOffset");
+    void* off_off_p = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryOffsetOffset");
 
     if (!structs_ptr || !stride_ptr || !type_off_p || !fld_off_p || !off_off_p) {
         fprintf(stderr, "math_live: failed to locate gHotSpotVMStructs metadata\n");
         return false;
     }
 
-    uintptr_t entry  = *(uintptr_t*)structs_ptr;
-    uint64_t  stride = *(uint64_t*)stride_ptr;
-    uint64_t  t_off  = *(uint64_t*)type_off_p;
-    uint64_t  f_off  = *(uint64_t*)fld_off_p;
-    uint64_t  o_off  = *(uint64_t*)off_off_p;
+    uintptr_t entry = *(uintptr_t*)structs_ptr;
+    uint64_t stride = *(uint64_t*)stride_ptr;
+    uint64_t t_off = *(uint64_t*)type_off_p;
+    uint64_t f_off = *(uint64_t*)fld_off_p;
+    uint64_t o_off = *(uint64_t*)off_off_p;
 
     for (int found = 0; found < 2; entry += stride) {
-        const char* type  = *(const char**)(entry + t_off);
+        const char* type = *(const char**)(entry + t_off);
         const char* field = *(const char**)(entry + f_off);
         if (!type || !field) break;
 
@@ -159,8 +159,9 @@ static bool read_vm_structs() {
     }
 
     if (g_off_i2i_entry < 0 || g_off_from_interpreted_entry < 0) {
-        fprintf(stderr, "math_live: could not find Method entry offsets in vmStructs "
-                        "(_i2i=%d _from_interp=%d)\n",
+        fprintf(stderr,
+                "math_live: could not find Method entry offsets in vmStructs "
+                "(_i2i=%d _from_interp=%d)\n",
                 g_off_i2i_entry, g_off_from_interpreted_entry);
         return false;
     }
@@ -187,18 +188,22 @@ static void emit(uint32_t** buf, uint32_t insn) {
 }
 
 // aarch64 encoding helpers
-static uint32_t ldr_w(int rd, int rn, int imm12) {   // LDR Wd, [Xn, #imm]
-    return 0xB9400000u | ((uint32_t)(imm12/4) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
+static uint32_t ldr_w(int rd, int rn, int imm12) { // LDR Wd, [Xn, #imm]
+    return 0xB9400000u | ((uint32_t)(imm12 / 4) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
 }
-static uint32_t ldr_d(int vd, int rn, int imm12) {   // LDR Dd, [Xn, #imm]
-    return 0xFD400000u | ((uint32_t)(imm12/8) << 10) | ((uint32_t)rn << 5) | (uint32_t)vd;
+static uint32_t ldr_d(int vd, int rn, int imm12) { // LDR Dd, [Xn, #imm]
+    return 0xFD400000u | ((uint32_t)(imm12 / 8) << 10) | ((uint32_t)rn << 5) | (uint32_t)vd;
 }
-static uint32_t mov_sp(int /*rd_sp*/, int rn) {       // MOV SP, Xn  (ADD SP, Xn, #0)
+static uint32_t mov_sp(int /*rd_sp*/, int rn) { // MOV SP, Xn  (ADD SP, Xn, #0)
     // ORR X31/XZR,XZR,Xn won't write SP; must use ADD SP,Xn,#0 = 0x9100_0000|Rn<<5|31
     return 0x91000000u | ((uint32_t)rn << 5) | 31u;
 }
-static uint32_t br_lr()  { return 0xD65F03C0u; }      // RET
-static uint32_t nop()    { return 0xD503201Fu; }
+static uint32_t br_lr() {
+    return 0xD65F03C0u;
+} // RET
+static uint32_t nop() {
+    return 0xD503201Fu;
+}
 
 // MOV Xd, #imm16 (MOVZ, shift=0)
 static uint32_t movz(int rd, uint16_t imm) {
@@ -210,7 +215,8 @@ static uint32_t fmov_gp_to_fp(int vd, int rn) {
 }
 // CSEL Wd, Wn, Wm, cond  (conditional select, int)
 static uint32_t csel_w(int rd, int rn, int rm, int cond) {
-    return 0x1A800000u | ((uint32_t)rm << 16) | ((uint32_t)cond << 12) | ((uint32_t)rn << 5) | (uint32_t)rd;
+    return 0x1A800000u | ((uint32_t)rm << 16) | ((uint32_t)cond << 12) | ((uint32_t)rn << 5) |
+           (uint32_t)rd;
 }
 // CMP Wn, Wm  (SUBS XZR, Wn, Wm)
 static uint32_t cmp_w(int rn, int rm) {
@@ -219,7 +225,7 @@ static uint32_t cmp_w(int rn, int rm) {
 // FMOV Dd, #0.0  (FMOV double zero)
 static uint32_t fmov_zero_d() {
     // FMOV D0, #0.0 — encode via MOVI V0.2D, #0
-    return 0x6F00E400u;  // MOVI V0.2D, #0 (all bytes zero)
+    return 0x6F00E400u; // MOVI V0.2D, #0 (all bytes zero)
 }
 // LDR X0, =ptr_value  — load 64-bit literal from pc+2*4 (after MOV+RET)
 static uint32_t ldr_x0_pcrel(int offset_words) {
@@ -245,10 +251,10 @@ static uint32_t mov_r(int rd, int rn) {
  * counters— pointer to g_calls[idx] atomic, embedded in stubs
  * mode_ptr— pointer to g_mode[idx] atomic, for dynamic dispatch
  */
-static void build_stubs(int idx, uint8_t* page,
-                        void** out_normal, void** out_zero, void** out_swapped) {
-    *out_normal  = nullptr;
-    *out_zero    = nullptr;
+static void build_stubs(int idx, uint8_t* page, void** out_normal, void** out_zero,
+                        void** out_swapped) {
+    *out_normal = nullptr;
+    *out_zero = nullptr;
     *out_swapped = nullptr;
 
     uint32_t* p = (uint32_t*)page;
@@ -270,10 +276,10 @@ static void build_stubs(int idx, uint8_t* page,
 
     // Data area at offset 0x200
     uint64_t* data = (uint64_t*)(page + 0x200);
-    data[0] = (uint64_t)&g_calls[idx];          // [0x200]: calls counter ptr
-    data[1] = (uint64_t)&g_mode[idx];           // [0x208]: mode ptr
-    data[2] = (uint64_t)&g_random_override;     // [0x210]: random_override atomic
-    data[3] = (uint64_t)&g_random_value;        // [0x218]: random_value atomic (double)
+    data[0] = (uint64_t)&g_calls[idx];      // [0x200]: calls counter ptr
+    data[1] = (uint64_t)&g_mode[idx];       // [0x208]: mode ptr
+    data[2] = (uint64_t)&g_random_override; // [0x210]: random_override atomic
+    data[3] = (uint64_t)&g_random_value;    // [0x218]: random_value atomic (double)
 
     // Helper: increment g_calls[idx].  Uses x9, x10.
     // Assumes x9 is free.
@@ -289,15 +295,15 @@ static void build_stubs(int idx, uint8_t* page,
         int imm19 = (int)(pc_offset / 4);
         // LDR X10, label
         emit(q, 0x58000000u | ((uint32_t)(imm19 & 0x7ffff) << 5) | 10u);
-        emit(q, 0xF9400140u);  // LDR X9, [X10, #0]
-        emit(q, 0x91000529u);  // ADD X9, X9, #1
-        emit(q, 0xF9000149u);  // STR X9, [X10, #0]
+        emit(q, 0xF9400140u); // LDR X9, [X10, #0]
+        emit(q, 0x91000529u); // ADD X9, X9, #1
+        emit(q, 0xF9000149u); // STR X9, [X10, #0]
     };
 
     // Helper: restore SP from r19 and return
     auto emit_ret = [&](uint32_t** q) {
-        emit(q, mov_sp(31 /*sp*/, 19 /*r19*/));  // MOV SP, r19
-        emit(q, br_lr());                         // RET
+        emit(q, mov_sp(31 /*sp*/, 19 /*r19*/)); // MOV SP, r19
+        emit(q, br_lr());                       // RET
     };
 
     if (idx == IDX_MIN || idx == IDX_MAX) {
@@ -315,14 +321,16 @@ static void build_stubs(int idx, uint8_t* page,
         int cond = (idx == IDX_MIN) ? 0xB : 0xC;
         emit(&p, csel_w(0, 0, 1, cond));
         emit_ret(&p);
-        while ((uintptr_t)p & 0x7f) emit(&p, nop());  // pad to 0x80
+        while ((uintptr_t)p & 0x7f)
+            emit(&p, nop()); // pad to 0x80
 
         // --- stub_zero: always return 0 ---
         *out_zero = p;
         emit_inc_calls(&p);
-        emit(&p, movz(0, 0));  // MOV W0, #0
+        emit(&p, movz(0, 0)); // MOV W0, #0
         emit_ret(&p);
-        while ((uintptr_t)p & 0xff) emit(&p, nop());  // pad to 0x100
+        while ((uintptr_t)p & 0xff)
+            emit(&p, nop()); // pad to 0x100
 
         // --- stub_swapped: min returns max(a,b), max returns min(a,b) ---
         *out_swapped = p;
@@ -330,7 +338,7 @@ static void build_stubs(int idx, uint8_t* page,
         emit(&p, ldr_w(0, 20, 0));
         emit(&p, ldr_w(1, 20, 8));
         emit(&p, cmp_w(0, 1));
-        int swap_cond = (idx == IDX_MIN) ? 0xC : 0xB;  // reversed
+        int swap_cond = (idx == IDX_MIN) ? 0xC : 0xB; // reversed
         emit(&p, csel_w(0, 0, 1, swap_cond));
         emit_ret(&p);
 
@@ -338,15 +346,16 @@ static void build_stubs(int idx, uint8_t* page,
         // --- stub_normal: return |a| ---
         *out_normal = p;
         emit_inc_calls(&p);
-        emit(&p, ldr_w(0, 20, 0));    // LDR W0, [r20]  (arg)
+        emit(&p, ldr_w(0, 20, 0)); // LDR W0, [r20]  (arg)
         // NEG W1, W0
-        emit(&p, 0x4B0003E1u);        // NEG W1, W0
+        emit(&p, 0x4B0003E1u); // NEG W1, W0
         // CMP W0, #0
-        emit(&p, 0x7100001Fu | (0u << 5));  // SUBS WZR, W0, #0
+        emit(&p, 0x7100001Fu | (0u << 5)); // SUBS WZR, W0, #0
         // CSEL W0, W0, W1, GE  cond=GE=0xA
         emit(&p, csel_w(0, 0, 1, 0xA));
         emit_ret(&p);
-        while ((uintptr_t)p & 0x7f) emit(&p, nop());
+        while ((uintptr_t)p & 0x7f)
+            emit(&p, nop());
 
         // --- stub_zero: always return 0 ---
         *out_zero = p;
@@ -358,16 +367,17 @@ static void build_stubs(int idx, uint8_t* page,
         // --- stub_normal: return floor(a) ---
         *out_normal = p;
         emit_inc_calls(&p);
-        emit(&p, ldr_d(0, 20, 0));    // LDR D0, [r20]
+        emit(&p, ldr_d(0, 20, 0)); // LDR D0, [r20]
         // FRINTM D0, D0  (round toward -inf = floor; ftype=01 for double)
         emit(&p, 0x1E654000u);
         emit_ret(&p);
-        while ((uintptr_t)p & 0x7f) emit(&p, nop());
+        while ((uintptr_t)p & 0x7f)
+            emit(&p, nop());
 
         // --- stub_zero: return 0.0 ---
         *out_zero = p;
         emit_inc_calls(&p);
-        emit(&p, fmov_zero_d());   // MOVI V0.2D, #0
+        emit(&p, fmov_zero_d()); // MOVI V0.2D, #0
         emit_ret(&p);
 
     } else if (idx == IDX_RANDOM) {
@@ -378,20 +388,20 @@ static void build_stubs(int idx, uint8_t* page,
 
         // --- stub_normal: check override, branch, return ---
         *out_normal = p;
-        emit_inc_calls(&p);  // x9/x10 scratch; data[0]=calls ptr
+        emit_inc_calls(&p); // x9/x10 scratch; data[0]=calls ptr
 
         // Load &g_random_override from data[2], then load the bool directly
         //   LDR X10, [pc + offset_to_data[2]]  → X10 = &g_random_override
-        ptrdiff_t off2 = ((uint8_t*)(data+2) - (uint8_t*)p);
-        emit(&p, 0x58000000u | ((uint32_t)((off2/4) & 0x7ffff) << 5) | 10u);
-        emit(&p, 0x39400149u);  // LDRB W9, [X10]   — load bool (1-byte load, safe)
+        ptrdiff_t off2 = ((uint8_t*)(data + 2) - (uint8_t*)p);
+        emit(&p, 0x58000000u | ((uint32_t)((off2 / 4) & 0x7ffff) << 5) | 10u);
+        emit(&p, 0x39400149u); // LDRB W9, [X10]   — load bool (1-byte load, safe)
 
         // CBNZ W9, override_path
         uint32_t* cbnz_insn = p;
-        emit(&p, 0u);  // placeholder
+        emit(&p, 0u); // placeholder
 
         // Fallback path (no override): FMOV D0, #0.5 then return
-        emit(&p, 0x1E6C1000u);  // FMOV D0, #0.5
+        emit(&p, 0x1E6C1000u); // FMOV D0, #0.5
         emit_ret(&p);
 
         // Override path: load &g_random_value from data[3], load double directly
@@ -401,11 +411,12 @@ static void build_stubs(int idx, uint8_t* page,
             int delta = (int)(override_start - cbnz_insn);
             *cbnz_insn = 0x35000000u | ((uint32_t)(delta & 0x7ffff) << 5) | 9u;
         }
-        ptrdiff_t off3 = ((uint8_t*)(data+3) - (uint8_t*)p);
-        emit(&p, 0x58000000u | ((uint32_t)((off3/4) & 0x7ffff) << 5) | 10u);
-        emit(&p, 0xFD400140u);  // LDR D0, [X10]    — load double from atomic<double>
+        ptrdiff_t off3 = ((uint8_t*)(data + 3) - (uint8_t*)p);
+        emit(&p, 0x58000000u | ((uint32_t)((off3 / 4) & 0x7ffff) << 5) | 10u);
+        emit(&p, 0xFD400140u); // LDR D0, [X10]    — load double from atomic<double>
         emit_ret(&p);
-        while ((uintptr_t)p & 0x7f) emit(&p, nop());
+        while ((uintptr_t)p & 0x7f)
+            emit(&p, nop());
 
         // --- stub_zero: return 0.0 ---
         *out_zero = p;
@@ -425,15 +436,15 @@ static void set_active_stub(int idx) {
     int mode = g_mode[idx].load(std::memory_order_relaxed);
     // For random: treat RETURN_ZERO as "always 0.0" and NORMAL as dynamic
     void* target = mp.stub_normal;
-    if (mode == MODE_RETURN_ZERO && mp.stub_zero)    target = mp.stub_zero;
-    if (mode == MODE_SWAPPED     && mp.stub_swapped) target = mp.stub_swapped;
+    if (mode == MODE_RETURN_ZERO && mp.stub_zero) target = mp.stub_zero;
+    if (mode == MODE_SWAPPED && mp.stub_swapped) target = mp.stub_swapped;
 
-    void** i2i_ptr    = (void**)((uint8_t*)mp.method_ptr + g_off_i2i_entry);
+    void** i2i_ptr = (void**)((uint8_t*)mp.method_ptr + g_off_i2i_entry);
     void** interp_ptr = (void**)((uint8_t*)mp.method_ptr + g_off_from_interpreted_entry);
 
     // _i2i_entry and _from_interpreted_entry live in Metaspace (normal writable heap)
     // — no vm_protect needed.
-    hp::write_ptr_atomic(i2i_ptr,    target);
+    hp::write_ptr_atomic(i2i_ptr, target);
     hp::write_ptr_atomic(interp_ptr, target);
     fprintf(stderr, "math_live: %s mode=%d → stub %p\n", k_names[idx], mode, target);
 }
@@ -443,7 +454,7 @@ static void patch_method(int idx) {
     if (!mp.method_ptr) return;
 
     // Save originals
-    mp.orig_i2i    = *(void**)((uint8_t*)mp.method_ptr + g_off_i2i_entry);
+    mp.orig_i2i = *(void**)((uint8_t*)mp.method_ptr + g_off_i2i_entry);
     mp.orig_interp = *(void**)((uint8_t*)mp.method_ptr + g_off_from_interpreted_entry);
 
     set_active_stub(idx);
@@ -453,9 +464,9 @@ static void unpatch_method(int idx) {
     MethodPatch& mp = g_patches[idx];
     if (!mp.method_ptr || !mp.orig_i2i) return;
 
-    void** i2i_ptr    = (void**)((uint8_t*)mp.method_ptr + g_off_i2i_entry);
+    void** i2i_ptr = (void**)((uint8_t*)mp.method_ptr + g_off_i2i_entry);
     void** interp_ptr = (void**)((uint8_t*)mp.method_ptr + g_off_from_interpreted_entry);
-    hp::write_ptr_atomic(i2i_ptr,    mp.orig_i2i);
+    hp::write_ptr_atomic(i2i_ptr, mp.orig_i2i);
     hp::write_ptr_atomic(interp_ptr, mp.orig_interp);
 }
 
@@ -466,13 +477,19 @@ static void install_patches(JNIEnv* env) {
     if (!g_resolve_jmethod_id) return;
 
     jclass math = env->FindClass("java/lang/Math");
-    if (!math) { env->ExceptionClear(); return; }
+    if (!math) {
+        env->ExceptionClear();
+        return;
+    }
 
     for (int i = 0; i < N_METHODS; i++) {
-        if (g_patches[i].method_ptr) continue;  // already done
+        if (g_patches[i].method_ptr) continue; // already done
 
         jmethodID mid = env->GetStaticMethodID(math, k_names[i], k_sigs[i]);
-        if (!mid) { env->ExceptionClear(); continue; }
+        if (!mid) {
+            env->ExceptionClear();
+            continue;
+        }
 
         void* method_ptr = g_resolve_jmethod_id(mid);
         if (!method_ptr) {
@@ -489,18 +506,16 @@ static void install_patches(JNIEnv* env) {
         hp::jit_write_begin(page, 4096);
 
         g_patches[i].method_ptr = method_ptr;
-        g_patches[i].stub_page  = page;
+        g_patches[i].stub_page = page;
 
-        build_stubs(i, (uint8_t*)page,
-                    &g_patches[i].stub_normal,
-                    &g_patches[i].stub_zero,
+        build_stubs(i, (uint8_t*)page, &g_patches[i].stub_normal, &g_patches[i].stub_zero,
                     &g_patches[i].stub_swapped);
 
         hp::jit_write_end(page, 4096);
 
         patch_method(i);
-        fprintf(stderr, "math_live: patched Math.%s%s — Method* %p\n",
-                k_names[i], k_sigs[i], method_ptr);
+        fprintf(stderr, "math_live: patched Math.%s%s — Method* %p\n", k_names[i], k_sigs[i],
+                method_ptr);
     }
     env->DeleteLocalRef(math);
 }
@@ -508,139 +523,199 @@ static void install_patches(JNIEnv* env) {
 // ─────────────────────────────────────────────────────────────────────────────
 // HTTP server (BSD sockets, embedded HTML)
 // ─────────────────────────────────────────────────────────────────────────────
-static const char* get_index_html();  // defined below
+static const char* get_index_html(); // defined below
 
-static void http_write(int fd, const char* s) { ::write(fd, s, strlen(s)); }
-static void http_respond(int fd, int code, const char* ct,
-                         const char* body, size_t blen) {
+static void http_write(int fd, const char* s) {
+    ::write(fd, s, strlen(s));
+}
+static void http_respond(int fd, int code, const char* ct, const char* body, size_t blen) {
     char hdr[512];
     const char* reason = code == 200 ? "OK" : code == 204 ? "No Content" : "Error";
     snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
-        code, reason, ct, blen);
+             "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+             "Access-Control-Allow-Origin: *\r\n"
+             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+             "Access-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+             code, reason, ct, blen);
     http_write(fd, hdr);
     if (body && blen) ::write(fd, body, blen);
 }
 
 static void build_status_json(char* buf, size_t cap) {
     snprintf(buf, cap,
-        "{\"agent_loaded\":true,"
-        "\"min_mode\":%d,\"max_mode\":%d,\"abs_mode\":%d,\"floor_mode\":%d,"
-        "\"random_override\":%s,\"random_value\":%.6f,"
-        "\"calls\":{\"min\":%lld,\"max\":%lld,\"random\":%lld,\"abs\":%lld,\"floor\":%lld}}",
-        g_mode[IDX_MIN].load(), g_mode[IDX_MAX].load(),
-        g_mode[IDX_ABS].load(), g_mode[IDX_FLOOR].load(),
-        g_random_override.load() ? "true" : "false",
-        g_random_value.load(),
-        (long long)g_calls[IDX_MIN].load(), (long long)g_calls[IDX_MAX].load(),
-        (long long)g_calls[IDX_RANDOM].load(), (long long)g_calls[IDX_ABS].load(),
-        (long long)g_calls[IDX_FLOOR].load());
+             "{\"agent_loaded\":true,"
+             "\"min_mode\":%d,\"max_mode\":%d,\"abs_mode\":%d,\"floor_mode\":%d,"
+             "\"random_override\":%s,\"random_value\":%.6f,"
+             "\"calls\":{\"min\":%lld,\"max\":%lld,\"random\":%lld,\"abs\":%lld,\"floor\":%lld}}",
+             g_mode[IDX_MIN].load(), g_mode[IDX_MAX].load(), g_mode[IDX_ABS].load(),
+             g_mode[IDX_FLOOR].load(), g_random_override.load() ? "true" : "false",
+             g_random_value.load(), (long long)g_calls[IDX_MIN].load(),
+             (long long)g_calls[IDX_MAX].load(), (long long)g_calls[IDX_RANDOM].load(),
+             (long long)g_calls[IDX_ABS].load(), (long long)g_calls[IDX_FLOOR].load());
 }
 
 // Minimal JSON readers
-static int    json_int   (const char* b, const char* k) {
-    char key[64]; snprintf(key,sizeof(key),"\"%s\"",k);
-    const char* p=strstr(b,key); if(!p) return 0;
-    p+=strlen(key); while(*p&&(*p==':'||*p==' '))p++; return atoi(p);
+static int json_int(const char* b, const char* k) {
+    char key[64];
+    snprintf(key, sizeof(key), "\"%s\"", k);
+    const char* p = strstr(b, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p && (*p == ':' || *p == ' '))
+        p++;
+    return atoi(p);
 }
 static double json_double(const char* b, const char* k) {
-    char key[64]; snprintf(key,sizeof(key),"\"%s\"",k);
-    const char* p=strstr(b,key); if(!p) return 0.0;
-    p+=strlen(key); while(*p&&(*p==':'||*p==' '))p++; return atof(p);
+    char key[64];
+    snprintf(key, sizeof(key), "\"%s\"", k);
+    const char* p = strstr(b, key);
+    if (!p) return 0.0;
+    p += strlen(key);
+    while (*p && (*p == ':' || *p == ' '))
+        p++;
+    return atof(p);
 }
-static bool   json_bool  (const char* b, const char* k) {
-    char key[64]; snprintf(key,sizeof(key),"\"%s\"",k);
-    const char* p=strstr(b,key); if(!p) return false;
-    p+=strlen(key); while(*p&&(*p==':'||*p==' '))p++; return strncmp(p,"true",4)==0;
+static bool json_bool(const char* b, const char* k) {
+    char key[64];
+    snprintf(key, sizeof(key), "\"%s\"", k);
+    const char* p = strstr(b, key);
+    if (!p) return false;
+    p += strlen(key);
+    while (*p && (*p == ':' || *p == ' '))
+        p++;
+    return strncmp(p, "true", 4) == 0;
 }
-static void   json_str   (const char* b, const char* k, char* out, size_t cap) {
-    char key[64]; snprintf(key,sizeof(key),"\"%s\"",k);
-    const char* p=strstr(b,key); if(!p){out[0]=0;return;}
-    p+=strlen(key); while(*p&&(*p==':'||*p==' '))p++;
-    if(*p=='"')p++; size_t i=0;
-    while(*p&&*p!='"'&&i+1<cap) out[i++]=*p++;
-    out[i]=0;
+static void json_str(const char* b, const char* k, char* out, size_t cap) {
+    char key[64];
+    snprintf(key, sizeof(key), "\"%s\"", k);
+    const char* p = strstr(b, key);
+    if (!p) {
+        out[0] = 0;
+        return;
+    }
+    p += strlen(key);
+    while (*p && (*p == ':' || *p == ' '))
+        p++;
+    if (*p == '"') p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < cap)
+        out[i++] = *p++;
+    out[i] = 0;
 }
 
 static void handle_control(const char* body, char* reply, size_t rcap) {
-    char method[64]; json_str(body,"method",method,sizeof(method));
-    int  set_mode_idx = -1;
+    char method[64];
+    json_str(body, "method", method, sizeof(method));
+    int set_mode_idx = -1;
 
-    if      (!strcmp(method,"setMinMode"))   { g_mode[IDX_MIN].store(json_int(body,"arg")); set_mode_idx=IDX_MIN; }
-    else if (!strcmp(method,"setMaxMode"))   { g_mode[IDX_MAX].store(json_int(body,"arg")); set_mode_idx=IDX_MAX; }
-    else if (!strcmp(method,"setAbsMode"))   { g_mode[IDX_ABS].store(json_int(body,"arg")); set_mode_idx=IDX_ABS; }
-    else if (!strcmp(method,"setFloorMode")) { g_mode[IDX_FLOOR].store(json_int(body,"arg")); set_mode_idx=IDX_FLOOR; }
-    else if (!strcmp(method,"setRandomOverride")) {
-        g_random_override.store(json_bool(body,"enabled"),std::memory_order_release);
-        g_random_value.store(json_double(body,"value"),std::memory_order_release);
+    if (!strcmp(method, "setMinMode")) {
+        g_mode[IDX_MIN].store(json_int(body, "arg"));
+        set_mode_idx = IDX_MIN;
+    } else if (!strcmp(method, "setMaxMode")) {
+        g_mode[IDX_MAX].store(json_int(body, "arg"));
+        set_mode_idx = IDX_MAX;
+    } else if (!strcmp(method, "setAbsMode")) {
+        g_mode[IDX_ABS].store(json_int(body, "arg"));
+        set_mode_idx = IDX_ABS;
+    } else if (!strcmp(method, "setFloorMode")) {
+        g_mode[IDX_FLOOR].store(json_int(body, "arg"));
+        set_mode_idx = IDX_FLOOR;
+    } else if (!strcmp(method, "setRandomOverride")) {
+        g_random_override.store(json_bool(body, "enabled"), std::memory_order_release);
+        g_random_value.store(json_double(body, "value"), std::memory_order_release);
         set_mode_idx = IDX_RANDOM;
+    } else if (!strcmp(method, "resetCounters")) {
+        for (int i = 0; i < N_METHODS; i++)
+            g_calls[i].store(0, std::memory_order_release);
+    } else {
+        snprintf(reply, rcap, "{\"error\":\"unknown\"}");
+        return;
     }
-    else if (!strcmp(method,"resetCounters")) {
-        for (int i=0;i<N_METHODS;i++) g_calls[i].store(0,std::memory_order_release);
-    }
-    else { snprintf(reply,rcap,"{\"error\":\"unknown\"}"); return; }
 
     if (set_mode_idx >= 0) set_active_stub(set_mode_idx);
-    snprintf(reply,rcap,"{\"ok\":true}");
+    snprintf(reply, rcap, "{\"ok\":true}");
 }
 
 static void handle_request(int fd) {
-    char buf[8192]={};
-    ssize_t n = recv(fd,buf,sizeof(buf)-1,0);
-    if(n<=0) return; buf[n]=0;
-    char method[16]={}, path[256]={};
-    sscanf(buf,"%15s %255s",method,path);
+    char buf[8192] = {};
+    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) return;
+    buf[n] = 0;
+    char method[16] = {}, path[256] = {};
+    sscanf(buf, "%15s %255s", method, path);
 
-    if(!strcmp(method,"OPTIONS")){ http_respond(fd,204,"text/plain",nullptr,0); return; }
-    if(!strcmp(path,"/status")){
-        char json[512]; build_status_json(json,sizeof(json));
-        http_respond(fd,200,"application/json",json,strlen(json)); return;
+    if (!strcmp(method, "OPTIONS")) {
+        http_respond(fd, 204, "text/plain", nullptr, 0);
+        return;
     }
-    if(!strcmp(path,"/control")&&!strcmp(method,"POST")){
-        const char* body=strstr(buf,"\r\n\r\n"); body=body?body+4:"";
-        char reply[256]; handle_control(body,reply,sizeof(reply));
-        http_respond(fd,200,"application/json",reply,strlen(reply)); return;
+    if (!strcmp(path, "/status")) {
+        char json[512];
+        build_status_json(json, sizeof(json));
+        http_respond(fd, 200, "application/json", json, strlen(json));
+        return;
     }
-    if(!strcmp(path,"/")||!strcmp(path,"/index.html")){
-        const char* html=get_index_html();
-        http_respond(fd,200,"text/html; charset=utf-8",html,strlen(html)); return;
+    if (!strcmp(path, "/control") && !strcmp(method, "POST")) {
+        const char* body = strstr(buf, "\r\n\r\n");
+        body = body ? body + 4 : "";
+        char reply[256];
+        handle_control(body, reply, sizeof(reply));
+        http_respond(fd, 200, "application/json", reply, strlen(reply));
+        return;
     }
-    const char* e="Not found";
-    http_respond(fd,404,"text/plain",e,strlen(e));
+    if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
+        const char* html = get_index_html();
+        http_respond(fd, 200, "text/html; charset=utf-8", html, strlen(html));
+        return;
+    }
+    const char* e = "Not found";
+    http_respond(fd, 404, "text/plain", e, strlen(e));
 }
 
 static void* http_server_thread(void*) {
-    int sock=socket(AF_INET,SOCK_STREAM,0);
-    if(sock<0){perror("socket");return nullptr;}
-    int yes=1; setsockopt(sock,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
-    sockaddr_in addr{}; addr.sin_family=AF_INET;
-    addr.sin_port=htons((uint16_t)g_http_port); addr.sin_addr.s_addr=INADDR_ANY;
-    if(bind(sock,(sockaddr*)&addr,sizeof(addr))<0){perror("bind");close(sock);return nullptr;}
-    listen(sock,16);
-    fprintf(stderr,"math_live: HTTP server on http://localhost:%d\n",g_http_port);
-    while(g_http_running.load()){
-        fd_set fds; FD_ZERO(&fds); FD_SET(sock,&fds);
-        timeval tv{1,0};
-        if(select(sock+1,&fds,nullptr,nullptr,&tv)<=0) continue;
-        int cli=accept(sock,nullptr,nullptr); if(cli<0) continue;
-        handle_request(cli); close(cli);
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        perror("socket");
+        return nullptr;
     }
-    close(sock); return nullptr;
+    int yes = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)g_http_port);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(sock, (sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        close(sock);
+        return nullptr;
+    }
+    listen(sock, 16);
+    fprintf(stderr, "math_live: HTTP server on http://localhost:%d\n", g_http_port);
+    while (g_http_running.load()) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        timeval tv{1, 0};
+        if (select(sock + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
+        int cli = accept(sock, nullptr, nullptr);
+        if (cli < 0) continue;
+        handle_request(cli);
+        close(cli);
+    }
+    close(sock);
+    return nullptr;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // JVMTI callbacks
 // ─────────────────────────────────────────────────────────────────────────────
 static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* env, jthread, jclass klass) {
-    char* sig=nullptr; g_jvmti->GetClassSignature(klass,&sig,nullptr);
-    if(!sig) return;
-    bool is_math = strcmp(sig,"Ljava/lang/Math;")==0;
+    char* sig = nullptr;
+    g_jvmti->GetClassSignature(klass, &sig, nullptr);
+    if (!sig) return;
+    bool is_math = strcmp(sig, "Ljava/lang/Math;") == 0;
     g_jvmti->Deallocate((unsigned char*)sig);
-    if(is_math){
-        fprintf(stderr,"math_live: java.lang.Math prepared — installing patches\n");
+    if (is_math) {
+        fprintf(stderr, "math_live: java.lang.Math prepared — installing patches\n");
         install_patches(env);
     }
 }
@@ -649,52 +724,55 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv* env, jthread) {
 }
 static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
     g_http_running.store(false);
-    for(int i=0;i<N_METHODS;i++) unpatch_method(i);
-    long long total=0;
-    for(int i=0;i<N_METHODS;i++) total+=g_calls[i].load();
-    fprintf(stderr,"math_live: VMDeath — %lld total calls intercepted\n",total);
+    for (int i = 0; i < N_METHODS; i++)
+        unpatch_method(i);
+    long long total = 0;
+    for (int i = 0; i < N_METHODS; i++)
+        total += g_calls[i].load();
+    fprintf(stderr, "math_live: VMDeath — %lld total calls intercepted\n", total);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Agent entry
 // ─────────────────────────────────────────────────────────────────────────────
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    fprintf(stderr,"math_live: agent loaded (pid=%d)\n",(int)getpid());
+    fprintf(stderr, "math_live: agent loaded (pid=%d)\n", (int)getpid());
 
-    if(options && strncmp(options,"port=",5)==0) g_http_port=atoi(options+5);
+    if (options && strncmp(options, "port=", 5) == 0) g_http_port = atoi(options + 5);
 
     // Step 1: Read Method field offsets from gHotSpotVMStructs
-    if(!read_vm_structs()) return JNI_ERR;
+    if (!read_vm_structs()) return JNI_ERR;
 
     // Step 2: Locate Method::checked_resolve_jmethod_id private symbol
     g_resolve_jmethod_id = (resolve_fn_t)hp::find_symbol(
         "libjvm", "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID");
-    if(!g_resolve_jmethod_id){
-        fprintf(stderr,"math_live: cannot find checked_resolve_jmethod_id\n");
+    if (!g_resolve_jmethod_id) {
+        fprintf(stderr, "math_live: cannot find checked_resolve_jmethod_id\n");
         return JNI_ERR;
     }
 
     // Step 3: JVMTI setup (only ClassPrepare + VMInit + VMDeath — no debugger caps)
-    if(vm->GetEnv((void**)&g_jvmti,JVMTI_VERSION_1_2)!=JNI_OK) return JNI_ERR;
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) return JNI_ERR;
 
     jvmtiCapabilities caps{};
-    caps.can_generate_all_class_hook_events=1;
-    if(g_jvmti->AddCapabilities(&caps)!=JVMTI_ERROR_NONE){
-        fprintf(stderr,"math_live: AddCapabilities failed\n"); return JNI_ERR;
+    caps.can_generate_all_class_hook_events = 1;
+    if (g_jvmti->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
+        fprintf(stderr, "math_live: AddCapabilities failed\n");
+        return JNI_ERR;
     }
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit       = on_vm_init;
-    cbs.VMDeath      = on_vm_death;
+    cbs.VMInit = on_vm_init;
+    cbs.VMDeath = on_vm_death;
     cbs.ClassPrepare = on_class_prepare;
-    g_jvmti->SetEventCallbacks(&cbs,sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE,JVMTI_EVENT_VM_INIT,      nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE,JVMTI_EVENT_VM_DEATH,     nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE,JVMTI_EVENT_CLASS_PREPARE,nullptr);
+    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
 
     // Step 4: Start HTTP server
     g_http_running.store(true);
-    pthread_create(&g_http_thread,nullptr,http_server_thread,nullptr);
+    pthread_create(&g_http_thread, nullptr, http_server_thread, nullptr);
 
     return JNI_OK;
 }
@@ -921,4 +999,8 @@ function ts(){const n=new Date();return`${String(n.getHours()).padStart(2,'0')}:
 </body>
 </html>)HTML";
     return html;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

@@ -22,19 +22,23 @@
 
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static hp::AgentContext      g_ctx("heap-dump-redactor");
-static execute_fn_t          g_orig = nullptr;
+static hp::AgentContext g_ctx("heap-dump-redactor");
+static execute_fn_t g_orig = nullptr;
 static std::atomic<uint64_t> g_redacted{0};
-static jvmtiEnv*             g_jvmti = nullptr;
+static jvmtiEnv* g_jvmti = nullptr;
 
 static constexpr const char* kRedactedPath = "/tmp/redacted_heap.hprof";
 
 static const char* source_name(int s) {
     switch (s) {
-        case 1: return "Internal";
-        case 2: return "AttachAPI";
-        case 4: return "MBean";
-        default: return "Unknown";
+    case 1:
+        return "Internal";
+    case 2:
+        return "AttachAPI";
+    case 4:
+        return "MBean";
+    default:
+        return "Unknown";
     }
 }
 
@@ -46,7 +50,7 @@ static void write_redacted_placeholder(uint64_t seq) {
     }
 
     const char magic[] = "JAVA PROFILE 1.0.2";
-    std::fwrite(magic, sizeof(magic), 1, f);  // includes null terminator
+    std::fwrite(magic, sizeof(magic), 1, f); // includes null terminator
 
     const unsigned char id_size[4] = {0, 0, 0, 8};
     std::fwrite(id_size, sizeof(id_size), 1, f);
@@ -55,8 +59,7 @@ static void write_redacted_placeholder(uint64_t seq) {
     std::fwrite(ts, sizeof(ts), 1, f);
 
     char note[160];
-    int n = std::snprintf(note, sizeof(note),
-                          "REDACTED HEAP DUMP PLACEHOLDER seq=%llu path=%s\n",
+    int n = std::snprintf(note, sizeof(note), "REDACTED HEAP DUMP PLACEHOLDER seq=%llu path=%s\n",
                           (unsigned long long)seq, kRedactedPath);
     if (n > 0) std::fwrite(note, (size_t)n, 1, f);
 
@@ -77,11 +80,11 @@ static jlong JNICALL n_redacted_requests(JNIEnv*, jclass) {
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("redactedRequests"), const_cast<char*>("()J"), (void*)n_redacted_requests },
+    {const_cast<char*>("redactedRequests"), const_cast<char*>("()J"), (void*)n_redacted_requests},
 };
 
 static hp::NativeRegistrar g_natives("LDemo;", kNatives,
-                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+                                     (int)(sizeof(kNatives) / sizeof(kNatives[0])));
 
 static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
     g_natives.on_class_prepare(jvmti, jni, klass);
@@ -95,14 +98,11 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     hp::g_log_level = hp::parse_log_level(options);
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
-        return JNI_ERR;
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
     auto& p = g_ctx.patch_vtable<execute_fn_t>(
-        HEAPDUMP_DCMD_EXECUTE.lib,
-        HEAPDUMP_DCMD_EXECUTE.vtable_sym,
-        HEAPDUMP_DCMD_EXECUTE.method_sym,
-        replacement_execute);
+        HEAPDUMP_DCMD_EXECUTE.lib, HEAPDUMP_DCMD_EXECUTE.vtable_sym,
+        HEAPDUMP_DCMD_EXECUTE.method_sym, replacement_execute);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig = p.orig;
     (void)g_orig;
@@ -114,4 +114,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

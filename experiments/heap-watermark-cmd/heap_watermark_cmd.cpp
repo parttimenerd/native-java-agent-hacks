@@ -21,7 +21,8 @@
  *   verbose           log every post-GC check
  *
  * Example:
- *   -agentpath:libheap_watermark_cmd.dylib=watermark=70,cmd=jcmd %p GC.heap_dump /tmp/oom.hprof,fullgc=1,cooldown=120
+ *   -agentpath:libheap_watermark_cmd.dylib=watermark=70,cmd=jcmd %p GC.heap_dump
+ * /tmp/oom.hprof,fullgc=1,cooldown=120
  *
  * The %p in cmd is replaced with the process PID at fire time.
  *
@@ -43,7 +44,7 @@
 // used() and capacity() are virtual on all GC implementations.
 // We call through the vtable pointer in the heap object itself, so this works
 // regardless of which GC is active (G1, Serial, Parallel, ZGC, Shenandoah).
-using heap_size_fn_t = size_t (*)(const void* heap);  // used()/capacity()/max_capacity()
+using heap_size_fn_t = size_t (*)(const void* heap); // used()/capacity()/max_capacity()
 
 // VM_GC_Operation object layout (from gcVMOperations.hpp):
 //   offset  0: vtable ptr        (8 bytes)
@@ -56,27 +57,27 @@ using heap_size_fn_t = size_t (*)(const void* heap);  // used()/capacity()/max_c
 //   offset 27: pad               (1)
 //   offset 28: _gc_cause         (int, 4)   ← GCCause::Cause enum
 struct VMGCOpView {
-    void*    vtable;
-    void*    calling_thread;
+    void* vtable;
+    void* calling_thread;
     uint32_t gc_count_before;
     uint32_t full_gc_count_before;
-    bool     full;
-    bool     prologue_succeeded;
-    bool     is_shutting_down;
-    uint8_t  _pad;
-    int32_t  gc_cause;
+    bool full;
+    bool prologue_succeeded;
+    bool is_shutting_down;
+    uint8_t _pad;
+    int32_t gc_cause;
 };
 
 // CollectedHeap vtable slot indices (SapMachine 25 aarch64)
-static const int SLOT_USED         = 12;
-static const int SLOT_CAPACITY     = 11;
+static const int SLOT_USED = 12;
+static const int SLOT_CAPACITY = 11;
 
 struct Config {
-    double   watermark_pct  = 80.0;
-    char     cmd[1024]      = "echo '[heap-watermark-cmd] heap watermark exceeded: %u%% used'";
-    bool     do_full_gc     = false;
-    int      cooldown_sec   = 60;
-    bool     verbose        = false;
+    double watermark_pct = 80.0;
+    char cmd[1024] = "echo '[heap-watermark-cmd] heap watermark exceeded: %u%% used'";
+    bool do_full_gc = false;
+    int cooldown_sec = 60;
+    bool verbose = false;
 };
 
 static Config g_cfg;
@@ -95,42 +96,35 @@ struct VtableTarget {
 };
 
 static constexpr VtableTarget TARGETS[] = {
-    { "VM_GC_Operation",
-      "__ZN15VM_GC_Operation13doit_epilogueEv",
-      "VM_GC_Operation::doit_epilogue()" },
-    { "VM_G1CollectForAllocation",
-      "__ZN15VM_GC_Operation13doit_epilogueEv",
-      "VM_G1CollectForAllocation::doit_epilogue()" },
-    { "VM_G1CollectFull",
-      "__ZN15VM_GC_Operation13doit_epilogueEv",
-      "VM_G1CollectFull::doit_epilogue()" },
-    { "VM_G1TryInitiateConcMark",
-      "__ZN15VM_GC_Operation13doit_epilogueEv",
-      "VM_G1TryInitiateConcMark::doit_epilogue()" },
-    { "VM_GC_HeapInspection",
-      "__ZN15VM_GC_Operation13doit_epilogueEv",
-      "VM_GC_HeapInspection::doit_epilogue()" },
-    { "VM_GC_Sync_Operation",
-      "__ZN20VM_GC_Sync_Operation13doit_epilogueEv",
-      "VM_GC_Sync_Operation::doit_epilogue()" },
-    { "VM_G1PauseConcurrent",
-      "__ZN20VM_G1PauseConcurrent13doit_epilogueEv",
-      "VM_G1PauseConcurrent::doit_epilogue()" },
+    {"VM_GC_Operation", "__ZN15VM_GC_Operation13doit_epilogueEv",
+     "VM_GC_Operation::doit_epilogue()"},
+    {"VM_G1CollectForAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv",
+     "VM_G1CollectForAllocation::doit_epilogue()"},
+    {"VM_G1CollectFull", "__ZN15VM_GC_Operation13doit_epilogueEv",
+     "VM_G1CollectFull::doit_epilogue()"},
+    {"VM_G1TryInitiateConcMark", "__ZN15VM_GC_Operation13doit_epilogueEv",
+     "VM_G1TryInitiateConcMark::doit_epilogue()"},
+    {"VM_GC_HeapInspection", "__ZN15VM_GC_Operation13doit_epilogueEv",
+     "VM_GC_HeapInspection::doit_epilogue()"},
+    {"VM_GC_Sync_Operation", "__ZN20VM_GC_Sync_Operation13doit_epilogueEv",
+     "VM_GC_Sync_Operation::doit_epilogue()"},
+    {"VM_G1PauseConcurrent", "__ZN20VM_G1PauseConcurrent13doit_epilogueEv",
+     "VM_G1PauseConcurrent::doit_epilogue()"},
 };
-static constexpr int N_TARGETS = (int)(sizeof(TARGETS)/sizeof(TARGETS[0]));
+static constexpr int N_TARGETS = (int)(sizeof(TARGETS) / sizeof(TARGETS[0]));
 
 static hp::VtablePatch<doit_epilogue_fn_t> g_patches[N_TARGETS];
 static doit_epilogue_fn_t g_orig = nullptr;
 
 // Universe::_collectedHeap — global CollectedHeap* pointer in libjvm
-static void** g_heap_ptr        = nullptr;
+static void** g_heap_ptr = nullptr;
 
-static std::atomic<int64_t>     g_last_fire_sec{0};
-static std::atomic<uint64_t>    g_fire_count{0};
-static std::atomic<uint64_t>    g_check_count{0};
+static std::atomic<int64_t> g_last_fire_sec{0};
+static std::atomic<uint64_t> g_fire_count{0};
+static std::atomic<uint64_t> g_check_count{0};
 
 // exported so the full-GC trigger can call it without triggering us recursively
-static std::atomic<bool>        g_in_full_gc_trigger{false};
+static std::atomic<bool> g_in_full_gc_trigger{false};
 
 // ── heap reading ─────────────────────────────────────────────────────────────
 
@@ -144,12 +138,12 @@ static bool read_heap_usage(double* pct_out, size_t* used_out, size_t* capacity_
     if (!g_heap_ptr) return false;
     void* heap = *g_heap_ptr;
     if (!heap) return false;
-    size_t used     = call_heap_slot(heap, SLOT_USED);
+    size_t used = call_heap_slot(heap, SLOT_USED);
     size_t capacity = call_heap_slot(heap, SLOT_CAPACITY);
     if (capacity == 0) return false;
-    *used_out     = used;
+    *used_out = used;
     *capacity_out = capacity;
-    *pct_out      = 100.0 * used / capacity;
+    *pct_out = 100.0 * used / capacity;
     return true;
 }
 
@@ -157,8 +151,8 @@ static bool read_heap_usage(double* pct_out, size_t* used_out, size_t* capacity_
 
 static void fire_command(double pct, size_t used_mb, size_t cap_mb) {
     uint64_t n = g_fire_count.fetch_add(1) + 1;
-    HP_INFO("heap-watermark-cmd: FIRING #%lu at %.1f%% used (%zu/%zu MB)",
-            (unsigned long)n, pct, used_mb, cap_mb);
+    HP_INFO("heap-watermark-cmd: FIRING #%lu at %.1f%% used (%zu/%zu MB)", (unsigned long)n, pct,
+            used_mb, cap_mb);
 
     // Build the command — replace %p with PID, %u with integer percent
     char cmd[2048];
@@ -181,8 +175,7 @@ static void fire_command(double pct, size_t used_mb, size_t cap_mb) {
 
     HP_INFO("heap-watermark-cmd: running: %s", cmd);
     int rc = system(cmd);
-    if (rc != 0)
-        HP_INFO("heap-watermark-cmd: command exited with code %d", rc);
+    if (rc != 0) HP_INFO("heap-watermark-cmd: command exited with code %d", rc);
 }
 
 // ── full-GC trigger (non-recursive) ──────────────────────────────────────────
@@ -201,31 +194,32 @@ static void replacement_doit_epilogue(void* self) {
 
     g_check_count.fetch_add(1, std::memory_order_relaxed);
 
-    double pct; size_t used, cap;
+    double pct;
+    size_t used, cap;
     if (!read_heap_usage(&pct, &used, &cap)) return;
 
     const VMGCOpView* op = (const VMGCOpView*)self;
     bool was_full = op->full;
 
     if (g_cfg.verbose) {
-        HP_INFO("heap-watermark-cmd: post-GC check: %.1f%% used (%zu/%zu MB)%s",
-                pct, used >> 20, cap >> 20, was_full ? " [full GC]" : "");
+        HP_INFO("heap-watermark-cmd: post-GC check: %.1f%% used (%zu/%zu MB)%s", pct, used >> 20,
+                cap >> 20, was_full ? " [full GC]" : "");
     }
 
     if (pct < g_cfg.watermark_pct) return;
 
     // Watermark exceeded. If fullgc=1 and this wasn't already a full GC, trigger one first.
     if (g_cfg.do_full_gc && !was_full && g_system_gc) {
-        HP_INFO("heap-watermark-cmd: %.1f%% >= %.1f%% — triggering full GC before deciding",
-                pct, g_cfg.watermark_pct);
+        HP_INFO("heap-watermark-cmd: %.1f%% >= %.1f%% — triggering full GC before deciding", pct,
+                g_cfg.watermark_pct);
         g_in_full_gc_trigger.store(true, std::memory_order_seq_cst);
         g_system_gc();
         g_in_full_gc_trigger.store(false, std::memory_order_seq_cst);
 
         // Re-read after full GC
         if (!read_heap_usage(&pct, &used, &cap)) return;
-        HP_INFO("heap-watermark-cmd: after full GC: %.1f%% used (%zu/%zu MB)",
-                pct, used >> 20, cap >> 20);
+        HP_INFO("heap-watermark-cmd: after full GC: %.1f%% used (%zu/%zu MB)", pct, used >> 20,
+                cap >> 20);
 
         if (pct < g_cfg.watermark_pct) {
             HP_INFO("heap-watermark-cmd: back below watermark after full GC — not firing");
@@ -243,7 +237,7 @@ static void replacement_doit_epilogue(void* self) {
         return;
     }
     if (!g_last_fire_sec.compare_exchange_strong(last, now, std::memory_order_seq_cst))
-        return;  // another thread won the race
+        return; // another thread won the race
 
     fire_command(pct, used >> 20, cap >> 20);
 }
@@ -261,7 +255,8 @@ static void parse_options(const char* options) {
     // We do a simple linear scan instead of strtok to handle cmd= specially.
     while (*tok) {
         // skip leading commas/spaces
-        while (*tok == ',' || *tok == ' ') tok++;
+        while (*tok == ',' || *tok == ' ')
+            tok++;
         if (!*tok) break;
 
         if (strncmp(tok, "watermark=", 10) == 0) {
@@ -269,23 +264,28 @@ static void parse_options(const char* options) {
             double v = atof(vstr);
             // Accept fraction (0.8) or percent (80) — a decimal point means fraction
             g_cfg.watermark_pct = (strchr(vstr, '.') && v > 0.0 && v <= 1.0) ? v * 100.0 : v;
-            while (*tok && *tok != ',') tok++;
+            while (*tok && *tok != ',')
+                tok++;
         } else if (strncmp(tok, "cmd=", 4) == 0) {
             // cmd= takes the rest of the string (may contain commas)
             strncpy(g_cfg.cmd, tok + 4, sizeof(g_cfg.cmd) - 1);
-            break;  // cmd= is always last
+            break; // cmd= is always last
         } else if (strncmp(tok, "fullgc=", 7) == 0) {
             g_cfg.do_full_gc = (tok[7] == '1');
-            while (*tok && *tok != ',') tok++;
+            while (*tok && *tok != ',')
+                tok++;
         } else if (strncmp(tok, "cooldown=", 9) == 0) {
             g_cfg.cooldown_sec = atoi(tok + 9);
-            while (*tok && *tok != ',') tok++;
+            while (*tok && *tok != ',')
+                tok++;
         } else if (strncmp(tok, "verbose", 7) == 0) {
             g_cfg.verbose = true;
-            while (*tok && *tok != ',') tok++;
+            while (*tok && *tok != ',')
+                tok++;
         } else {
             // skip unknown token
-            while (*tok && *tok != ',') tok++;
+            while (*tok && *tok != ',')
+                tok++;
         }
     }
 }
@@ -293,11 +293,11 @@ static void parse_options(const char* options) {
 // ── agent ─────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reserved*/) {
-    hp::g_log_level = 1;  // INFO
+    hp::g_log_level = 1; // INFO
     parse_options(options);
 
-    HP_INFO("heap-watermark-cmd: watermark=%.0f%%  fullgc=%s  cooldown=%ds",
-            g_cfg.watermark_pct, g_cfg.do_full_gc ? "yes" : "no", g_cfg.cooldown_sec);
+    HP_INFO("heap-watermark-cmd: watermark=%.0f%%  fullgc=%s  cooldown=%ds", g_cfg.watermark_pct,
+            g_cfg.do_full_gc ? "yes" : "no", g_cfg.cooldown_sec);
     HP_INFO("heap-watermark-cmd: cmd=%s", g_cfg.cmd);
 
     // Locate Universe::_collectedHeap (static data — survives ASLR via find_symbol)
@@ -309,18 +309,15 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
 
     // Locate System.gc() equivalent — JVM_GC is the native behind Runtime.gc()
     g_system_gc = (system_gc_fn_t)hp::find_symbol("libjvm", "_JVM_GC");
-    if (!g_system_gc)
-        g_system_gc = (system_gc_fn_t)hp::find_symbol("libjvm", "JVM_GC");
+    if (!g_system_gc) g_system_gc = (system_gc_fn_t)hp::find_symbol("libjvm", "JVM_GC");
     if (!g_system_gc && g_cfg.do_full_gc) {
         HP_INFO("heap-watermark-cmd: JVM_GC not found — fullgc option disabled");
         g_cfg.do_full_gc = false;
     }
 
     // Patch the base class vtable first to get g_orig.
-    if (!g_patches[0]._init("libjvm",
-                             hp::make_vtable_sym(TARGETS[0].class_name).c_str(),
-                             TARGETS[0].method_sym,
-                             replacement_doit_epilogue)) {
+    if (!g_patches[0]._init("libjvm", hp::make_vtable_sym(TARGETS[0].class_name).c_str(),
+                            TARGETS[0].method_sym, replacement_doit_epilogue)) {
         HP_ERR("heap-watermark-cmd: vtable patch failed for %s", TARGETS[0].description);
         return 1;
     }
@@ -328,10 +325,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
 
     int applied = 1;
     for (int i = 1; i < N_TARGETS; i++) {
-        if (g_patches[i]._init("libjvm",
-                               hp::make_vtable_sym(TARGETS[i].class_name).c_str(),
-                               TARGETS[i].method_sym,
-                               replacement_doit_epilogue))
+        if (g_patches[i]._init("libjvm", hp::make_vtable_sym(TARGETS[i].class_name).c_str(),
+                               TARGETS[i].method_sym, replacement_doit_epilogue))
             applied++;
         // Non-fatal: some subclass vtables may not exist in all JVM versions
     }
@@ -340,8 +335,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
 }
 
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    for (int i = 0; i < N_TARGETS; i++) g_patches[i].revert();
+    for (int i = 0; i < N_TARGETS; i++)
+        g_patches[i].revert();
     HP_INFO("heap-watermark-cmd: %lu GC checks, %lu command firings; patches reverted",
-            (unsigned long)g_check_count.load(),
-            (unsigned long)g_fire_count.load());
+            (unsigned long)g_check_count.load(), (unsigned long)g_fire_count.load());
 }

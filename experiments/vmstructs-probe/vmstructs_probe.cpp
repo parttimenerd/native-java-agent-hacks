@@ -31,13 +31,14 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
     std::snprintf(filter_copy, sizeof(filter_copy), "%s", filter);
     char* tokens[16]{};
     int token_count = 0;
-    for (char* tok = std::strtok(filter_copy, ","); tok && token_count < 16; tok = std::strtok(nullptr, ",")) {
+    for (char* tok = std::strtok(filter_copy, ","); tok && token_count < 16;
+         tok = std::strtok(nullptr, ",")) {
         tokens[token_count++] = tok;
     }
 
     int matches = 0;
-    for (uintptr_t entry = layout.entries; ; entry += layout.stride) {
-        const char* type  = *(const char**)(entry + layout.type_name_off);
+    for (uintptr_t entry = layout.entries;; entry += layout.stride) {
+        const char* type = *(const char**)(entry + layout.type_name_off);
         const char* field = *(const char**)(entry + layout.field_name_off);
         if (!type || !field) break;
 
@@ -52,9 +53,8 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
 
         uint64_t off = *(uint64_t*)(entry + layout.offset_off);
         char buf[512];
-        int len = std::snprintf(buf, sizeof(buf),
-                                "VMSTRUCT %s::%s offset=%llu\n",
-                                type, field, (unsigned long long)off);
+        int len = std::snprintf(buf, sizeof(buf), "VMSTRUCT %s::%s offset=%llu\n", type, field,
+                                (unsigned long long)off);
         if (len > 0) write(STDERR_FILENO, buf, (size_t)len);
         ++matches;
     }
@@ -62,3 +62,5 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
     HP_INFO("vmstructs-probe: matches=%d", matches);
     return JNI_OK;
 }
+// Nothing to revert: this agent only reads VMStruct metadata and prints.
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {}

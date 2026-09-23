@@ -35,16 +35,20 @@
 // void SystemGCDCmd::execute(DCmdSource, JavaThread*)
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
-static hp::AgentContext      g_ctx("system-gc-guard");
+static hp::AgentContext g_ctx("system-gc-guard");
 static std::atomic<uint64_t> g_blocked{0};
-static jvmtiEnv*             g_jvmti = nullptr;
+static jvmtiEnv* g_jvmti = nullptr;
 
 static const char* source_name(int s) {
     switch (s) {
-        case 1: return "Internal";
-        case 2: return "AttachAPI";
-        case 4: return "MBean";
-        default: return "Unknown";
+    case 1:
+        return "Internal";
+    case 2:
+        return "AttachAPI";
+    case 4:
+        return "MBean";
+    default:
+        return "Unknown";
     }
 }
 
@@ -65,11 +69,11 @@ static jlong JNICALL n_blocked_requests(JNIEnv* /*env*/, jclass /*cls*/) {
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("blockedRequests"), const_cast<char*>("()J"), (void*)n_blocked_requests },
+    {const_cast<char*>("blockedRequests"), const_cast<char*>("()J"), (void*)n_blocked_requests},
 };
 
 static hp::NativeRegistrar g_natives("LDemo;", kNatives,
-                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+                                     (int)(sizeof(kNatives) / sizeof(kNatives[0])));
 
 static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
     g_natives.on_class_prepare(jvmti, jni, klass);
@@ -83,14 +87,10 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
-        return JNI_ERR;
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    g_ctx.patch_vtable<execute_fn_t>(
-        SYSTEMGC_DCMD_EXECUTE.lib,
-        SYSTEMGC_DCMD_EXECUTE.vtable_sym,
-        SYSTEMGC_DCMD_EXECUTE.method_sym,
-        replacement_execute);
+    g_ctx.patch_vtable<execute_fn_t>(SYSTEMGC_DCMD_EXECUTE.lib, SYSTEMGC_DCMD_EXECUTE.vtable_sym,
+                                     SYSTEMGC_DCMD_EXECUTE.method_sym, replacement_execute);
     if (!g_ctx.ok()) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
@@ -100,4 +100,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

@@ -12,20 +12,31 @@ struct RegistrySnapshot {
     RegistrySnapshot() : r(hp::detail::g_registry()), count(0) {
         std::lock_guard<std::mutex> guard(r.lock);
         count = r.count;
-        for (int i = 0; i < count; i++) entries[i] = r.entries[i];
+        for (int i = 0; i < count; i++)
+            entries[i] = r.entries[i];
     }
 
     ~RegistrySnapshot() {
         std::lock_guard<std::mutex> guard(r.lock);
         r.count = count;
-        for (int i = 0; i < count; i++) r.entries[i] = entries[i];
+        for (int i = 0; i < count; i++)
+            r.entries[i] = entries[i];
     }
 };
 
-struct Greet { virtual int hello() { return 1; } virtual ~Greet() {} };
-struct GreetChild : Greet { int hello() override { return 2; } };
-static int hook_hello(void* /*self*/) { return 99; }
-static int inline_fail_hook() { return -1; }
+struct Greet {
+    virtual int hello() { return 1; }
+    virtual ~Greet() {}
+};
+struct GreetChild : Greet {
+    int hello() override { return 2; }
+};
+static int hook_hello(void* /*self*/) {
+    return 99;
+}
+static int inline_fail_hook() {
+    return -1;
+}
 
 TEST_CASE("AgentContext default-constructed: ok() true, error empty") {
     hp::AgentContext ctx("test-ctx-empty");
@@ -35,7 +46,7 @@ TEST_CASE("AgentContext default-constructed: ok() true, error empty") {
 
 TEST_CASE("AgentContext failing patch: ok() false, error_message non-empty") {
     hp::AgentContext ctx("test-ctx-fail");
-    using IntFn = int(*)();
+    using IntFn = int (*)();
     auto& p = ctx.patch_inline<IntFn>("libc", "__hp_no_such_symbol_xyz", inline_fail_hook);
     CHECK_FALSE(ctx.ok());
     CHECK_FALSE(ctx.error_message().empty());
@@ -44,7 +55,7 @@ TEST_CASE("AgentContext failing patch: ok() false, error_message non-empty") {
 
 TEST_CASE("AgentContext error_message contains the failing symbol name") {
     hp::AgentContext ctx("test-ctx-sym-in-errmsg");
-    using IntFn = int(*)();
+    using IntFn = int (*)();
     ctx.patch_inline<IntFn>("libc", "__hp_sym_in_errmsg_xyz", inline_fail_hook);
     CHECK_FALSE(ctx.ok());
     std::string_view msg = ctx.error_message();
@@ -52,9 +63,9 @@ TEST_CASE("AgentContext error_message contains the failing symbol name") {
 }
 
 TEST_CASE("AgentContext first failure remains sticky after later successful patch reapply") {
-    GreetChild obj;  // must outlive ctx so revert() can write back the vtable ptr
+    GreetChild obj; // must outlive ctx so revert() can write back the vtable ptr
     hp::AgentContext ctx("test-ctx-sticky-reapply");
-    using IntFn = int(*)();
+    using IntFn = int (*)();
 
     ctx.patch_inline<IntFn>("libc", "__hp_sticky_first_failure_xyz", inline_fail_hook);
     REQUIRE_FALSE(ctx.ok());
@@ -73,7 +84,7 @@ TEST_CASE("AgentContext first failure remains sticky after later successful patc
 }
 
 TEST_CASE("AgentContext success-only context keeps empty error_message across revert and reapply") {
-    GreetChild obj;  // must outlive ctx so revert() can write back the vtable ptr
+    GreetChild obj; // must outlive ctx so revert() can write back the vtable ptr
     hp::AgentContext ctx("test-ctx-success-empty-error");
 
     auto& good = ctx.patch_instance_vtable(&obj, 0, (void*)hook_hello, 4);
@@ -94,7 +105,7 @@ TEST_CASE("AgentContext success-only context keeps empty error_message across re
 
 TEST_CASE("AgentContext all patches attempted even after failure") {
     hp::AgentContext ctx("test-ctx-all");
-    using IntFn = int(*)();
+    using IntFn = int (*)();
     auto& p1 = ctx.patch_inline<IntFn>("libc", "__hp_bad1", inline_fail_hook);
     auto& p2 = ctx.patch_inline<IntFn>("libc", "__hp_bad2", inline_fail_hook);
     CHECK_FALSE(ctx.ok());
@@ -104,11 +115,11 @@ TEST_CASE("AgentContext all patches attempted even after failure") {
 }
 
 TEST_CASE("AgentContext mix of passing and failing patches") {
-    GreetChild obj;  // must outlive ctx
+    GreetChild obj; // must outlive ctx
     hp::AgentContext ctx("test-ctx-mix");
-    using IntFn = int(*)();
+    using IntFn = int (*)();
     auto& good = ctx.patch_instance_vtable(&obj, 0, (void*)hook_hello, 4);
-    auto& bad  = ctx.patch_inline<IntFn>("libc", "__hp_nonexistent", inline_fail_hook);
+    auto& bad = ctx.patch_inline<IntFn>("libc", "__hp_nonexistent", inline_fail_hook);
     CHECK_FALSE(ctx.ok());
     CHECK(good.is_active());
     CHECK_FALSE(bad.is_active());
@@ -116,6 +127,7 @@ TEST_CASE("AgentContext mix of passing and failing patches") {
 
 TEST_CASE("AgentContext destructor reverts active patches") {
     GreetChild obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_fn = (*(void***)((char*)&obj))[0];
     {
         hp::AgentContext ctx("test-ctx-dtor");
@@ -128,6 +140,7 @@ TEST_CASE("AgentContext destructor reverts active patches") {
 
 TEST_CASE("Two sequential AgentContext objects do not interfere") {
     GreetChild obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_fn = (*(void***)((char*)&obj))[0];
     {
         hp::AgentContext ctx1("test-ctx-seq1");
@@ -144,18 +157,19 @@ TEST_CASE("Two sequential AgentContext objects do not interfere") {
 
 TEST_CASE("AgentContext revert_all is idempotent (callable multiple times)") {
     GreetChild obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_fn = (*(void***)((char*)&obj))[0];
     hp::AgentContext ctx("test-ctx-revertall");
     ctx.patch_instance_vtable(&obj, 0, (void*)hook_hello, 4);
     ctx.revert_all();
-    ctx.revert_all();  // second call must not crash
+    ctx.revert_all(); // second call must not crash
     CHECK((*(void***)((char*)&obj))[0] == orig_fn);
 }
 
 TEST_CASE("AgentContext error_message on second (ignored) failure stays at first symbol") {
     hp::AgentContext ctx("test-ctx-first-err");
-    using IntFn = int(*)();
-    ctx.patch_inline<IntFn>("libc", "__hp_first_bad_sym",  inline_fail_hook);
+    using IntFn = int (*)();
+    ctx.patch_inline<IntFn>("libc", "__hp_first_bad_sym", inline_fail_hook);
     ctx.patch_inline<IntFn>("libc", "__hp_second_bad_sym", inline_fail_hook);
     // error_message should name the *first* failing symbol
     CHECK(ctx.error_message().find("__hp_first_bad_sym") != std::string_view::npos);
@@ -164,7 +178,7 @@ TEST_CASE("AgentContext error_message on second (ignored) failure stays at first
 TEST_CASE("AgentContext with successful patch then failed patch: ok() false") {
     GreetChild obj;
     hp::AgentContext ctx("test-ctx-ok-then-fail");
-    using IntFn = int(*)();
+    using IntFn = int (*)();
     auto& good = ctx.patch_instance_vtable(&obj, 0, (void*)hook_hello, 4);
     ctx.patch_inline<IntFn>("libc", "__hp_bad_after_good", inline_fail_hook);
     CHECK_FALSE(ctx.ok());
@@ -174,14 +188,15 @@ TEST_CASE("AgentContext with successful patch then failed patch: ok() false") {
 TEST_CASE("AgentContext mixed patch types across repeated teardown reuse keep inventory stable") {
     RegistrySnapshot snapshot;
     GreetChild obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_fn = (*(void***)((char*)&obj))[0];
     hp::detail::PatchRegistry& r = hp::detail::g_registry();
 
     {
         hp::AgentContext ctx1("test-ctx-mixed-reuse-1");
-        using IntFn = int(*)();
+        using IntFn = int (*)();
         auto& good = ctx1.patch_instance_vtable(&obj, 0, (void*)hook_hello, 4);
-        auto& bad  = ctx1.patch_inline<IntFn>("libc", "__hp_ctx_mixed_reuse_bad1", inline_fail_hook);
+        auto& bad = ctx1.patch_inline<IntFn>("libc", "__hp_ctx_mixed_reuse_bad1", inline_fail_hook);
         CHECK(good.is_active());
         CHECK_FALSE(bad.is_active());
         CHECK_FALSE(ctx1.ok());
@@ -204,9 +219,9 @@ TEST_CASE("AgentContext mixed patch types across repeated teardown reuse keep in
 
     {
         hp::AgentContext ctx2("test-ctx-mixed-reuse-2");
-        using IntFn = int(*)();
+        using IntFn = int (*)();
         auto& good = ctx2.patch_instance_vtable(&obj, 0, (void*)hook_hello, 4);
-        auto& bad  = ctx2.patch_inline<IntFn>("libc", "__hp_ctx_mixed_reuse_bad2", inline_fail_hook);
+        auto& bad = ctx2.patch_inline<IntFn>("libc", "__hp_ctx_mixed_reuse_bad2", inline_fail_hook);
         CHECK(good.is_active());
         CHECK_FALSE(bad.is_active());
         CHECK_FALSE(ctx2.ok());
@@ -230,6 +245,7 @@ TEST_CASE("AgentContext mixed patch types across repeated teardown reuse keep in
 TEST_CASE("AgentContext revert_all then destructor does not drift mixed inventory") {
     RegistrySnapshot snapshot;
     GreetChild obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig_fn = (*(void***)((char*)&obj))[0];
     hp::detail::PatchRegistry& r = hp::detail::g_registry();
     int count_before = 0;
@@ -240,9 +256,9 @@ TEST_CASE("AgentContext revert_all then destructor does not drift mixed inventor
 
     {
         hp::AgentContext ctx("test-ctx-revertall-mixed");
-        using IntFn = int(*)();
+        using IntFn = int (*)();
         auto& good = ctx.patch_instance_vtable(&obj, 0, (void*)hook_hello, 4);
-        auto& bad  = ctx.patch_inline<IntFn>("libc", "__hp_ctx_revertall_bad", inline_fail_hook);
+        auto& bad = ctx.patch_inline<IntFn>("libc", "__hp_ctx_revertall_bad", inline_fail_hook);
         CHECK(good.is_active());
         CHECK_FALSE(bad.is_active());
         ctx.revert_all();
@@ -266,9 +282,14 @@ TEST_CASE("AgentContext revert_all then destructor does not drift mixed inventor
 }
 
 TEST_CASE("AgentContext over patch limit still reverts overflow patch on destruction") {
-    struct Tiny { virtual int f() { return 1; } virtual ~Tiny() {} };
+    struct Tiny {
+        virtual int f() { return 1; }
+        virtual ~Tiny() {}
+    };
     static Tiny arr[65];
-    struct H { static int fn(void*) { return 77; } };
+    struct H {
+        static int fn(void*) { return 77; }
+    };
 
     void* orig_last = (*(void***)((char*)&arr[64]))[0];
     hp::InstanceVtablePatch* overflow = nullptr;
@@ -292,9 +313,14 @@ TEST_CASE("AgentContext over patch limit still reverts overflow patch on destruc
 }
 
 TEST_CASE("AgentContext overflow patch is still tracked in global registry") {
-    struct Tiny { virtual int f() { return 1; } virtual ~Tiny() {} };
+    struct Tiny {
+        virtual int f() { return 1; }
+        virtual ~Tiny() {}
+    };
     static Tiny arr[65];
-    struct H { static int fn(void*) { return 77; } };
+    struct H {
+        static int fn(void*) { return 77; }
+    };
 
     hp::detail::PatchRegistry& r = hp::detail::g_registry();
     {

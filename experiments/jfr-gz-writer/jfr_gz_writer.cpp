@@ -63,46 +63,44 @@
 #include <string>
 #include <vector>
 #ifdef __APPLE__
-#  include <sys/param.h>
+#include <sys/param.h>
 #endif
 
 #ifndef MAXPATHLEN
-#  define MAXPATHLEN 1024
+#define MAXPATHLEN 1024
 #endif
 
 // ── Verified struct offsets (SapMachine 25 aarch64, disassembly-confirmed) ───
 
-static constexpr int CW_OFFSET_FD           = 72;  // JfrChunkWriter: int fd
-static constexpr int CW_OFFSET_CHUNK_PTR    = 80;  // JfrChunkWriter: JfrChunk*
-static constexpr int SERVICE_OFFSET_STORAGE = 32;  // JfrRecorderService: JfrStorage*
-static constexpr int STORAGE_OFFSET_CW      = 32;  // JfrStorage: JfrChunkWriter*
-static constexpr int THIS_OFFSET_SERVICE    = 16;  // JfrSafepointWriteVMOperation: service ptr
+static constexpr int CW_OFFSET_FD = 72;           // JfrChunkWriter: int fd
+static constexpr int CW_OFFSET_CHUNK_PTR = 80;    // JfrChunkWriter: JfrChunk*
+static constexpr int SERVICE_OFFSET_STORAGE = 32; // JfrRecorderService: JfrStorage*
+static constexpr int STORAGE_OFFSET_CW = 32;      // JfrStorage: JfrChunkWriter*
+static constexpr int THIS_OFFSET_SERVICE = 16;    // JfrSafepointWriteVMOperation: service ptr
 
 // ── JfrChunk::path() function pointer ────────────────────────────────────────
 
-using chunk_path_fn    = const char* (*)(void* chunk);
-using chunkwriter_fn   = void* (*)();          // JfrRepository::chunkwriter()
-using repository_fn    = void* (*)();          // JfrRepository::instance()
-static chunk_path_fn   g_chunk_path     = nullptr;
-static chunkwriter_fn  g_chunkwriter_fn = nullptr;
-static repository_fn   g_repository_fn  = nullptr;
+using chunk_path_fn = const char* (*)(void* chunk);
+using chunkwriter_fn = void* (*)(); // JfrRepository::chunkwriter()
+using repository_fn = void* (*)();  // JfrRepository::instance()
+static chunk_path_fn g_chunk_path = nullptr;
+static chunkwriter_fn g_chunkwriter_fn = nullptr;
+static repository_fn g_repository_fn = nullptr;
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
-static char g_output_path[MAXPATHLEN] = {};  // fixed output path (optional)
+static char g_output_path[MAXPATHLEN] = {}; // fixed output path (optional)
 
 enum class Compress { GZ, GZ9, ZSTD, ZSTDMAX };
-static Compress g_compress   = Compress::GZ9;  // default: gzip level 9
-static int      g_zstd_level = 0;              // 0 = use algorithm default
-
-
+static Compress g_compress = Compress::GZ9; // default: gzip level 9
+static int g_zstd_level = 0;                // 0 = use algorithm default
 
 // ── Navigate from doit 'this' → JfrChunkWriter* ──────────────────────────────
 
 static void* get_chunk_writer(void* op_this) {
-    void* service      = *(void**)((uint8_t*)op_this + THIS_OFFSET_SERVICE);
+    void* service = *(void**)((uint8_t*)op_this + THIS_OFFSET_SERVICE);
     if (!service) return nullptr;
-    void* storage      = *(void**)((uint8_t*)service + SERVICE_OFFSET_STORAGE);
+    void* storage = *(void**)((uint8_t*)service + SERVICE_OFFSET_STORAGE);
     if (!storage) return nullptr;
     void* chunk_writer = *(void**)((uint8_t*)storage + STORAGE_OFFSET_CW);
     return chunk_writer;
@@ -118,7 +116,10 @@ static bool fd_to_path(int fd, char* buf, size_t buflen) {
     char link[64];
     snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
     ssize_t n = readlink(link, buf, buflen - 1);
-    if (n > 0) { buf[n] = '\0'; return true; }
+    if (n > 0) {
+        buf[n] = '\0';
+        return true;
+    }
     return false;
     (void)buflen;
 #endif
@@ -146,25 +147,25 @@ static bool parse_option(const char* options, const char* key, char* out, size_t
 static constexpr int TASK_POOL_SIZE = 16;
 
 struct CompressTask {
-    int*  cw_fd_ptr;              // pointer into live CW struct — -1 when chunk closed
-    int   dup_fd;                 // our read-only dup of the chunk fd
-    char  jfr_path[MAXPATHLEN];
-    char  out_path[MAXPATHLEN];
+    int* cw_fd_ptr; // pointer into live CW struct — -1 when chunk closed
+    int dup_fd;     // our read-only dup of the chunk fd
+    char jfr_path[MAXPATHLEN];
+    char out_path[MAXPATHLEN];
 };
 
-static CompressTask  g_pool[TASK_POOL_SIZE];
-static std::deque<CompressTask*> g_free_list;   // protected by g_queue_mu
-static std::deque<CompressTask*> g_work_queue;  // protected by g_queue_mu
-static pthread_mutex_t g_queue_mu  = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_queue_cv  = PTHREAD_COND_INITIALIZER;
-static bool            g_queue_sig = false;
+static CompressTask g_pool[TASK_POOL_SIZE];
+static std::deque<CompressTask*> g_free_list;  // protected by g_queue_mu
+static std::deque<CompressTask*> g_work_queue; // protected by g_queue_mu
+static pthread_mutex_t g_queue_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_queue_cv = PTHREAD_COND_INITIALIZER;
+static bool g_queue_sig = false;
 static std::atomic<bool> g_stop{false};
-static pthread_t         g_compress_tid = 0;
+static pthread_t g_compress_tid = 0;
 
 // Session totals (updated by compressor thread only).
-static long long g_total_raw_bytes  = 0;
-static long long g_total_cmp_bytes  = 0;
-static int       g_total_chunks     = 0;
+static long long g_total_raw_bytes = 0;
+static long long g_total_cmp_bytes = 0;
+static int g_total_chunks = 0;
 
 // ── Read entire fd into a vector ──────────────────────────────────────────────
 
@@ -220,7 +221,7 @@ static void compress_chunk(CompressTask* t) {
 
     if (g_compress == Compress::GZ || g_compress == Compress::GZ9) {
         // Use Z_FILTERED strategy — better for structured binary (varint-heavy JFR data).
-        int level    = (g_compress == Compress::GZ9) ? 9 : Z_DEFAULT_COMPRESSION;
+        int level = (g_compress == Compress::GZ9) ? 9 : Z_DEFAULT_COMPRESSION;
         int strategy = Z_FILTERED;
 
         gzFile gz = gzopen(t->out_path, "wb");
@@ -238,7 +239,7 @@ static void compress_chunk(CompressTask* t) {
                 HP_ERR("jfr-gz-writer: gzwrite failed on %s", t->out_path);
                 break;
             }
-            csize += (size_t)n;  // track input consumed; output size read below
+            csize += (size_t)n; // track input consumed; output size read below
         }
         gzclose(gz);
         close(t->dup_fd);
@@ -258,9 +259,9 @@ static void compress_chunk(CompressTask* t) {
         size_t dst_cap = ZSTD_compressBound(src.size());
         std::vector<char> dst(dst_cap);
 
-        int level = g_zstd_level != 0 ? g_zstd_level
-                  : (g_compress == Compress::ZSTDMAX) ? ZSTD_maxCLevel()
-                  : ZSTD_defaultCLevel();
+        int level = g_zstd_level != 0                   ? g_zstd_level
+                    : (g_compress == Compress::ZSTDMAX) ? ZSTD_maxCLevel()
+                                                        : ZSTD_defaultCLevel();
         csize = ZSTD_compress(dst.data(), dst_cap, src.data(), src.size(), level);
 
         if (ZSTD_isError(csize)) {
@@ -273,14 +274,12 @@ static void compress_chunk(CompressTask* t) {
     if (ok) {
         long long elapsed = now_ms() - t0;
         double ratio = (extent > 0) ? (double)csize / (double)extent * 100.0 : 0.0;
-        double mbps  = (elapsed > 0) ? (double)extent / 1024.0 / 1024.0 / (elapsed / 1000.0) : 0.0;
-        HP_INFO("jfr-gz-writer: %s → %s  [%lld→%zu B, %.1f%%, %lld ms, %.0f MB/s]",
-                t->jfr_path, t->out_path,
-                (long long)extent, csize, ratio, elapsed, mbps);
+        double mbps = (elapsed > 0) ? (double)extent / 1024.0 / 1024.0 / (elapsed / 1000.0) : 0.0;
+        HP_INFO("jfr-gz-writer: %s → %s  [%lld→%zu B, %.1f%%, %lld ms, %.0f MB/s]", t->jfr_path,
+                t->out_path, (long long)extent, csize, ratio, elapsed, mbps);
         g_total_raw_bytes += (long long)extent;
         g_total_cmp_bytes += (long long)csize;
         g_total_chunks++;
-
     }
 }
 
@@ -293,11 +292,13 @@ static void* compress_thread(void* /*arg*/) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 50 * 1000000;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
 
         pthread_mutex_lock(&g_queue_mu);
-        if (!g_queue_sig)
-            pthread_cond_timedwait(&g_queue_cv, &g_queue_mu, &ts);
+        if (!g_queue_sig) pthread_cond_timedwait(&g_queue_cv, &g_queue_mu, &ts);
         g_queue_sig = false;
         pthread_mutex_unlock(&g_queue_mu);
 
@@ -314,7 +315,7 @@ static void* compress_thread(void* /*arg*/) {
                 }
                 pthread_mutex_unlock(&g_queue_mu);
                 if (!t) break;
-                t->cw_fd_ptr = nullptr;  // mark as not tracking fd
+                t->cw_fd_ptr = nullptr; // mark as not tracking fd
                 compress_chunk(t);
                 pthread_mutex_lock(&g_queue_mu);
                 g_free_list.push_back(t);
@@ -364,30 +365,32 @@ static void* compress_thread(void* /*arg*/) {
 //    Used as an additional early-enqueue path for long-running recordings,
 //    but close() already covers this case too.  We keep it as belt-and-suspenders.
 
-using doit_fn  = void (*)(void* self);
+using doit_fn = void (*)(void* self);
 using close_fn = void (*)(void* self);
 
-static doit_fn  g_orig_write_doit = nullptr;
-static doit_fn  g_orig_clear_doit = nullptr;
-static close_fn g_orig_cw_close   = nullptr;
+static doit_fn g_orig_write_doit = nullptr;
+static doit_fn g_orig_clear_doit = nullptr;
+static close_fn g_orig_cw_close = nullptr;
 
-static hp::VtablePatch<doit_fn>    g_patch_write;
-static hp::VtablePatch<doit_fn>    g_patch_clear;
-static hp::InlinePatch<close_fn>   g_patch_cw_close;
+static hp::VtablePatch<doit_fn> g_patch_write;
+static hp::VtablePatch<doit_fn> g_patch_clear;
+static hp::InlinePatch<close_fn> g_patch_cw_close;
 
 // Enqueue a chunk for compression.  fd must be open when called.
 // Returns true on success; false if pool exhausted or dup failed.
-static bool enqueue_chunk(int* fd_ptr, int cur_fd,
-                          const char* jfr_path, const char* out_path) {
+static bool enqueue_chunk(int* fd_ptr, int cur_fd, const char* jfr_path, const char* out_path) {
     pthread_mutex_lock(&g_queue_mu);
     for (auto* t : g_work_queue) {
         if (t->cw_fd_ptr == fd_ptr) {
             pthread_mutex_unlock(&g_queue_mu);
-            return true;  // already queued
+            return true; // already queued
         }
     }
     CompressTask* task = nullptr;
-    if (!g_free_list.empty()) { task = g_free_list.front(); g_free_list.pop_front(); }
+    if (!g_free_list.empty()) {
+        task = g_free_list.front();
+        g_free_list.pop_front();
+    }
     pthread_mutex_unlock(&g_queue_mu);
 
     if (!task) {
@@ -405,9 +408,9 @@ static bool enqueue_chunk(int* fd_ptr, int cur_fd,
     }
 
     task->cw_fd_ptr = fd_ptr;
-    task->dup_fd    = dup_fd;
+    task->dup_fd = dup_fd;
     snprintf(task->jfr_path, sizeof(task->jfr_path), "%s", jfr_path);
-    snprintf(task->out_path,  sizeof(task->out_path),  "%s", out_path);
+    snprintf(task->out_path, sizeof(task->out_path), "%s", out_path);
 
     pthread_mutex_lock(&g_queue_mu);
     g_work_queue.push_back(task);
@@ -432,8 +435,8 @@ static void make_out_path(const char* jfr_path, char* out_path, size_t outlen) {
     if (g_output_path[0]) {
         snprintf(out_path, outlen, "%s", g_output_path);
     } else {
-        const char* ext = (g_compress == Compress::ZSTD || g_compress == Compress::ZSTDMAX)
-                          ? ".zst" : ".gz";
+        const char* ext =
+            (g_compress == Compress::ZSTD || g_compress == Compress::ZSTDMAX) ? ".zst" : ".gz";
         snprintf(out_path, outlen, "%s%s", jfr_path, ext);
     }
 }
@@ -442,7 +445,7 @@ static void make_out_path(const char* jfr_path, char* out_path, size_t outlen) {
 // Called with self = JfrChunkWriter*.  fd is still open at entry.
 static void hooked_cw_close(void* self) {
     int* fd_ptr = (int*)((uint8_t*)self + CW_OFFSET_FD);
-    int  cur_fd = *fd_ptr;
+    int cur_fd = *fd_ptr;
 
     char jfr_path[MAXPATHLEN] = {};
     if (cur_fd >= 0) {
@@ -477,7 +480,7 @@ static void hooked_write_doit(void* self) {
     void* cw = get_chunk_writer(self);
     if (cw) {
         int* fd_ptr = (int*)((uint8_t*)cw + CW_OFFSET_FD);
-        int  cur_fd = *fd_ptr;
+        int cur_fd = *fd_ptr;
         if (cur_fd >= 0) {
             char jfr_path[MAXPATHLEN] = {};
             if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
@@ -497,7 +500,7 @@ static void hooked_write_doit(void* self) {
         }
     }
 
-    if (g_orig_write_doit) g_orig_write_doit(self);  // closes fd → -1
+    if (g_orig_write_doit) g_orig_write_doit(self); // closes fd → -1
     signal_compressor();
 }
 
@@ -523,7 +526,8 @@ static bool compress_file(const char* jfr_path) {
 
     char out_path[MAXPATHLEN];
     make_out_path(jfr_path, out_path, sizeof(out_path));
-    HP_INFO("jfr-gz-writer: fallback: %s -> %s (%lld B)", jfr_path, out_path, (long long)st.st_size);
+    HP_INFO("jfr-gz-writer: fallback: %s -> %s (%lld B)", jfr_path, out_path,
+            (long long)st.st_size);
 
     int fd = open(jfr_path, O_RDONLY);
     if (fd < 0) {
@@ -532,9 +536,9 @@ static bool compress_file(const char* jfr_path) {
     }
     CompressTask task;
     task.cw_fd_ptr = nullptr;
-    task.dup_fd    = fd;
+    task.dup_fd = fd;
     snprintf(task.jfr_path, sizeof(task.jfr_path), "%s", jfr_path);
-    snprintf(task.out_path,  sizeof(task.out_path),  "%s", out_path);
+    snprintf(task.out_path, sizeof(task.out_path), "%s", out_path);
     compress_chunk(&task);
     return (g_total_chunks > 0);
 }
@@ -576,7 +580,7 @@ static bool scan_tmpdir_for_jfr() {
     snprintf(pid_sfx, sizeof(pid_sfx), "_%d", (int)getpid());
     HP_INFO("jfr-gz-writer: fallback: scanning for PID suffix '%s'", pid_sfx);
 
-    const char* bases[] = { getenv("TMPDIR"), "/tmp", "/private/tmp", nullptr };
+    const char* bases[] = {getenv("TMPDIR"), "/tmp", "/private/tmp", nullptr};
     for (int i = 0; bases[i]; ++i) {
         const char* base = bases[i];
         if (!base || !base[0]) continue;
@@ -601,7 +605,10 @@ static bool scan_tmpdir_for_jfr() {
             if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
 
             HP_INFO("jfr-gz-writer: fallback: JFR tmp dir: %s", sub);
-            if (scan_jfr_dir(sub)) { closedir(d); return true; }
+            if (scan_jfr_dir(sub)) {
+                closedir(d);
+                return true;
+            }
         }
         closedir(d);
     }
@@ -625,7 +632,7 @@ static void fallback_compress() {
     if (g_repository_fn) {
         void* repo = g_repository_fn();
         if (repo) {
-            const char* repo_path = *(const char**)repo;  // path at offset 0
+            const char* repo_path = *(const char**)repo; // path at offset 0
             HP_INFO("jfr-gz-writer: fallback: repository path: %s",
                     repo_path ? repo_path : "(null)");
             if (repo_path && repo_path[0] && scan_jfr_dir(repo_path)) return;
@@ -642,7 +649,7 @@ static void fallback_compress() {
         if (n > 3 && strcmp(g_output_path + n - 3, ".gz") == 0) {
             char raw[MAXPATHLEN];
             snprintf(raw, sizeof(raw), "%s", g_output_path);
-            raw[n - 3] = '\0';  // strip ".gz"
+            raw[n - 3] = '\0'; // strip ".gz"
             struct stat st;
             if (stat(raw, &st) == 0 && st.st_size >= 4) {
                 HP_INFO("jfr-gz-writer: fallback: compressing JFR output file: %s", raw);
@@ -650,12 +657,12 @@ static void fallback_compress() {
                 if (fd >= 0) {
                     CompressTask task;
                     task.cw_fd_ptr = nullptr;
-                    task.dup_fd    = fd;
+                    task.dup_fd = fd;
                     snprintf(task.jfr_path, sizeof(task.jfr_path), "%s", raw);
-                    snprintf(task.out_path,  sizeof(task.out_path),  "%s", g_output_path);
+                    snprintf(task.out_path, sizeof(task.out_path), "%s", g_output_path);
                     compress_chunk(&task);
                     if (g_total_chunks > 0) {
-                        unlink(raw);  // delete raw .jfr after compressing
+                        unlink(raw); // delete raw .jfr after compressing
                         return;
                     }
                 }
@@ -677,7 +684,8 @@ static void install() {
         g_orig_cw_close = g_patch_cw_close.orig;
         HP_INFO("jfr-gz-writer: JfrChunkWriter::close hooked");
     } else {
-        HP_ERR("jfr-gz-writer: failed to hook JfrChunkWriter::close — compression may miss final chunk");
+        HP_ERR("jfr-gz-writer: failed to hook JfrChunkWriter::close — compression may miss final "
+               "chunk");
     }
 
     if (g_patch_write._init(HP_SLOT(JfrSafepointWriteVMOperation, doit), hooked_write_doit)) {
@@ -710,7 +718,7 @@ static void uninstall() {
     g_patch_cw_close.revert();
     g_patch_write.revert();
     g_patch_clear.revert();
-    g_orig_cw_close   = nullptr;
+    g_orig_cw_close = nullptr;
     g_orig_write_doit = nullptr;
     g_orig_clear_doit = nullptr;
 
@@ -722,8 +730,9 @@ static void uninstall() {
     }
 
     if (g_total_chunks > 0) {
-        double ratio  = (g_total_raw_bytes > 0)
-                        ? (double)g_total_cmp_bytes / (double)g_total_raw_bytes * 100.0 : 0.0;
+        double ratio = (g_total_raw_bytes > 0)
+                           ? (double)g_total_cmp_bytes / (double)g_total_raw_bytes * 100.0
+                           : 0.0;
         double saving = 100.0 - ratio;
         HP_INFO("jfr-gz-writer: session total — %d chunks, %lld → %lld B, %.1f%% (%.1f%% saved)",
                 g_total_chunks, g_total_raw_bytes, g_total_cmp_bytes, ratio, saving);
@@ -732,13 +741,19 @@ static void uninstall() {
         // exist alongside our compressed file.  Delete it so only the compressed
         // output remains on disk.
         if (g_output_path[0]) {
-            const char* sfx_gz  = ".gz";
+            const char* sfx_gz = ".gz";
             const char* sfx_zst = ".zst";
             size_t n = strlen(g_output_path);
             const char* sfx = nullptr;
             size_t slen = 0;
-            if (n > 3 && strcmp(g_output_path + n - 3, sfx_gz) == 0)  { sfx = sfx_gz;  slen = 3; }
-            if (n > 4 && strcmp(g_output_path + n - 4, sfx_zst) == 0) { sfx = sfx_zst; slen = 4; }
+            if (n > 3 && strcmp(g_output_path + n - 3, sfx_gz) == 0) {
+                sfx = sfx_gz;
+                slen = 3;
+            }
+            if (n > 4 && strcmp(g_output_path + n - 4, sfx_zst) == 0) {
+                sfx = sfx_zst;
+                slen = 4;
+            }
             (void)sfx;
             if (slen > 0) {
                 char raw[MAXPATHLEN];
@@ -755,7 +770,6 @@ static void uninstall() {
 
     HP_INFO("jfr-gz-writer: uninstalled");
 }
-
 
 // ── JVMTI callbacks ───────────────────────────────────────────────────────────
 
@@ -790,10 +804,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
             HP_INFO("jfr-gz-writer: output = %s", g_output_path);
         }
 
-        if      (strstr(options, "compress=zstdmax")) g_compress = Compress::ZSTDMAX;
-        else if (strstr(options, "compress=zstd"))    g_compress = Compress::ZSTD;
-        else if (strstr(options, "compress=gz9"))     g_compress = Compress::GZ9;
-        else if (strstr(options, "compress=gz"))      g_compress = Compress::GZ;
+        if (strstr(options, "compress=zstdmax"))
+            g_compress = Compress::ZSTDMAX;
+        else if (strstr(options, "compress=zstd"))
+            g_compress = Compress::ZSTD;
+        else if (strstr(options, "compress=gz9"))
+            g_compress = Compress::GZ9;
+        else if (strstr(options, "compress=gz"))
+            g_compress = Compress::GZ;
 
         if (parse_option(options, "level=", val, sizeof(val))) {
             g_zstd_level = atoi(val);
@@ -802,22 +820,31 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
         const char* cname;
         switch (g_compress) {
-            case Compress::ZSTD:    cname = "zstd";    break;
-            case Compress::ZSTDMAX: cname = "zstdmax"; break;
-            case Compress::GZ9:     cname = "gz9";     break;
-            default:                cname = "gz";      break;
+        case Compress::ZSTD:
+            cname = "zstd";
+            break;
+        case Compress::ZSTDMAX:
+            cname = "zstdmax";
+            break;
+        case Compress::GZ9:
+            cname = "gz9";
+            break;
+        default:
+            cname = "gz";
+            break;
         }
         HP_INFO("jfr-gz-writer: compress = %s", cname);
     }
 
     g_chunk_path = (chunk_path_fn)hp::find_symbol("libjvm", "__ZNK8JfrChunk4pathEv");
-    if (!g_chunk_path)
-        HP_INFO("jfr-gz-writer: JfrChunk::path not found — will use F_GETPATH");
+    if (!g_chunk_path) HP_INFO("jfr-gz-writer: JfrChunk::path not found — will use F_GETPATH");
 
     // JfrRepository::chunkwriter() — used in shutdown fallback.
-    g_chunkwriter_fn = (chunkwriter_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository11chunkwriterEv");
+    g_chunkwriter_fn =
+        (chunkwriter_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository11chunkwriterEv");
     if (!g_chunkwriter_fn)
-        HP_INFO("jfr-gz-writer: JfrRepository::chunkwriter not found — fallback strategy 1 disabled");
+        HP_INFO(
+            "jfr-gz-writer: JfrRepository::chunkwriter not found — fallback strategy 1 disabled");
 
     // JfrRepository::instance() — used to find recording directory in fallback.
     g_repository_fn = (repository_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository8instanceEv");
@@ -830,14 +857,16 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
         return JNI_ERR;
     }
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit  = cb_vm_init;
+    cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,  nullptr);
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("jfr-gz-writer: loaded");
     return JNI_OK;
 }
 
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) { uninstall(); }
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    uninstall();
+}

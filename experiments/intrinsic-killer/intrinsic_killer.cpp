@@ -37,10 +37,10 @@
 
 using is_intrinsic_fn_t = bool (*)(void* self, const void* methodHandle);
 
-static hp::AgentContext       g_ctx("intrinsic-killer");
-static is_intrinsic_fn_t      g_orig  = nullptr;
-static std::atomic<uint64_t>  g_denied{0};
-static jvmtiEnv*              g_jvmti = nullptr;
+static hp::AgentContext g_ctx("intrinsic-killer");
+static is_intrinsic_fn_t g_orig = nullptr;
+static std::atomic<uint64_t> g_denied{0};
+static jvmtiEnv* g_jvmti = nullptr;
 
 // ── replacement ──────────────────────────────────────────────────────────────
 
@@ -52,9 +52,10 @@ static bool replacement_is_intrinsic_supported(void* self, const void* method) {
         HP_INFO("intrinsic-killer: denied intrinsic #%lu — C2 will compile the plain Java body",
                 (unsigned long)n);
     }
-    (void)g_orig;  // never consulted — we veto unconditionally
-    (void)self; (void)method;
-    return false;  // "no intrinsic available"
+    (void)g_orig; // never consulted — we veto unconditionally
+    (void)self;
+    (void)method;
+    return false; // "no intrinsic available"
 }
 
 // ── JNI bridge ───────────────────────────────────────────────────────────────
@@ -64,11 +65,11 @@ static jlong JNICALL n_denied_count(JNIEnv* /*env*/, jclass /*cls*/) {
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("deniedIntrinsics"), const_cast<char*>("()J"), (void*)n_denied_count },
+    {const_cast<char*>("deniedIntrinsics"), const_cast<char*>("()J"), (void*)n_denied_count},
 };
 
 static hp::NativeRegistrar g_natives("LDemo;", kNatives,
-                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+                                     (int)(sizeof(kNatives) / sizeof(kNatives[0])));
 
 static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
     g_natives.on_class_prepare(jvmti, jni, klass);
@@ -84,14 +85,11 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
-        return JNI_ERR;
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
     auto& p = g_ctx.patch_vtable<is_intrinsic_fn_t>(
-        C2COMPILER_IS_INTRINSIC_SUPPORTED.lib,
-        C2COMPILER_IS_INTRINSIC_SUPPORTED.vtable_sym,
-        C2COMPILER_IS_INTRINSIC_SUPPORTED.method_sym,
-        replacement_is_intrinsic_supported);
+        C2COMPILER_IS_INTRINSIC_SUPPORTED.lib, C2COMPILER_IS_INTRINSIC_SUPPORTED.vtable_sym,
+        C2COMPILER_IS_INTRINSIC_SUPPORTED.method_sym, replacement_is_intrinsic_supported);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig = p.orig;
 
@@ -102,4 +100,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

@@ -56,3 +56,6 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char*, void*) {
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return JNI_OK;
 }
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
+}

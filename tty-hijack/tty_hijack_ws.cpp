@@ -42,7 +42,7 @@
 #include <fcntl.h>
 #include <poll.h>
 
-#include <CommonCrypto/CommonDigest.h>   // SHA-1, ships with macOS
+#include <CommonCrypto/CommonDigest.h> // SHA-1, ships with macOS
 
 #include <string>
 #include <vector>
@@ -53,23 +53,40 @@
 // Configuration / globals
 // ─────────────────────────────────────────────────────────────────────────────
 
-static int   g_port    = 7655;
-static char  g_logdir[1024] = ".";
-static bool  g_quiet   = false;
+static int g_port = 7655;
+static char g_logdir[1024] = ".";
+static bool g_quiet = false;
 
 typedef void (*write_fn_t)(void*, const char*, size_t);
-static write_fn_t              g_orig_write = nullptr;
+static write_fn_t g_orig_write = nullptr;
 static hp::InstanceVtablePatch g_patch;
 
 // gz log buffer
 struct LogBuffer {
-    char*  data = nullptr; size_t size = 0, capacity = 0;
-    bool init(size_t n) { data=(char*)malloc(n); if(!data)return false; capacity=n; return true; }
-    void append(const char* s, size_t n) {
-        if (size+n>capacity) { size_t c=capacity*2+n; char*p=(char*)realloc(data,c); if(!p)return; data=p; capacity=c; }
-        memcpy(data+size,s,n); size+=n;
+    char* data = nullptr;
+    size_t size = 0, capacity = 0;
+    bool init(size_t n) {
+        data = (char*)malloc(n);
+        if (!data) return false;
+        capacity = n;
+        return true;
     }
-    void destroy(){ free(data); data=nullptr; size=capacity=0; }
+    void append(const char* s, size_t n) {
+        if (size + n > capacity) {
+            size_t c = capacity * 2 + n;
+            char* p = (char*)realloc(data, c);
+            if (!p) return;
+            data = p;
+            capacity = c;
+        }
+        memcpy(data + size, s, n);
+        size += n;
+    }
+    void destroy() {
+        free(data);
+        data = nullptr;
+        size = capacity = 0;
+    }
 };
 static LogBuffer g_log;
 
@@ -77,16 +94,16 @@ static LogBuffer g_log;
 // WebSocket server state
 // ─────────────────────────────────────────────────────────────────────────────
 
-static std::mutex          g_ws_mutex;
-static std::vector<int>    g_ws_clients;   // connected websocket fds
-static int                 g_server_fd = -1;
-static pthread_t           g_server_thread;
-static volatile bool       g_server_running = false;
+static std::mutex g_ws_mutex;
+static std::vector<int> g_ws_clients; // connected websocket fds
+static int g_server_fd = -1;
+static pthread_t g_server_thread;
+static volatile bool g_server_running = false;
 
 // Line buffer: the JVM writes each token of a PrintCompilation line as a
 // separate write() call. We accumulate until \n then broadcast one frame.
-static std::string         g_line_buf;
-static std::mutex          g_line_mutex;
+static std::string g_line_buf;
+static std::mutex g_line_mutex;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Base64 encoder (RFC 4648, no line breaks)
@@ -96,15 +113,15 @@ static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 
 static std::string base64_encode(const uint8_t* data, size_t len) {
     std::string out;
-    out.reserve(((len+2)/3)*4);
+    out.reserve(((len + 2) / 3) * 4);
     for (size_t i = 0; i < len; i += 3) {
         uint32_t v = (uint32_t)data[i] << 16;
-        if (i+1 < len) v |= (uint32_t)data[i+1] << 8;
-        if (i+2 < len) v |= data[i+2];
-        out += B64[(v>>18)&63];
-        out += B64[(v>>12)&63];
-        out += (i+1<len) ? B64[(v>>6)&63] : '=';
-        out += (i+2<len) ? B64[v&63]      : '=';
+        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
+        if (i + 2 < len) v |= data[i + 2];
+        out += B64[(v >> 18) & 63];
+        out += B64[(v >> 12) & 63];
+        out += (i + 1 < len) ? B64[(v >> 6) & 63] : '=';
+        out += (i + 2 < len) ? B64[v & 63] : '=';
     }
     return out;
 }
@@ -126,7 +143,7 @@ static std::string ws_accept_key(const std::string& key) {
 static void ws_send_text(int fd, const char* data, size_t len) {
     uint8_t header[10];
     size_t hlen;
-    header[0] = 0x81;  // FIN + opcode text
+    header[0] = 0x81; // FIN + opcode text
     if (len < 126) {
         header[1] = (uint8_t)len;
         hlen = 2;
@@ -137,7 +154,8 @@ static void ws_send_text(int fd, const char* data, size_t len) {
         hlen = 4;
     } else {
         header[1] = 127;
-        for (int i = 0; i < 8; i++) header[2+i] = (len >> (56-8*i)) & 0xff;
+        for (int i = 0; i < 8; i++)
+            header[2 + i] = (len >> (56 - 8 * i)) & 0xff;
         hlen = 10;
     }
     // best-effort: ignore EPIPE
@@ -152,9 +170,14 @@ static void ws_broadcast(const char* data, size_t len) {
     for (int fd : g_ws_clients) {
         ws_send_text(fd, data, len);
         // Check if fd is still alive with a zero-byte peek
-        char tmp; int r = (int)recv(fd, &tmp, 1, MSG_PEEK|MSG_DONTWAIT);
-        if (r == 0) { close(fd); }   // clean close
-        else alive.push_back(fd);
+        char tmp;
+        // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection) - MSG_DONTWAIT never blocks
+        int r = (int)recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0) {
+            close(fd);
+        } // clean close
+        else
+            alive.push_back(fd);
     }
     g_ws_clients = std::move(alive);
 }
@@ -352,14 +375,14 @@ struct HttpRequest {
         size_t sp2 = line.rfind(' ');
         if (sp1 == std::string::npos || sp2 == sp1) return r;
         r.method = line.substr(0, sp1);
-        r.path   = line.substr(sp1+1, sp2-sp1-1);
+        r.path = line.substr(sp1 + 1, sp2 - sp1 - 1);
 
         // scan headers
         size_t pos = eol + 2;
         while (pos < s.size()) {
             size_t end = s.find("\r\n", pos);
             if (end == std::string::npos) break;
-            std::string h = s.substr(pos, end-pos);
+            std::string h = s.substr(pos, end - pos);
             pos = end + 2;
             if (h.empty()) break;
             // lowercase key
@@ -367,11 +390,11 @@ struct HttpRequest {
             if (colon == std::string::npos) continue;
             std::string key = h.substr(0, colon);
             std::transform(key.begin(), key.end(), key.begin(), ::tolower);
-            std::string val = h.substr(colon+2);
+            std::string val = h.substr(colon + 2);
             if (key == "sec-websocket-key") r.ws_key = val;
             if (key == "upgrade") {
                 std::string v = val;
-                std::transform(v.begin(),v.end(),v.begin(),::tolower);
+                std::transform(v.begin(), v.end(), v.begin(), ::tolower);
                 if (v.find("websocket") != std::string::npos) r.is_ws_upgrade = true;
             }
         }
@@ -385,8 +408,11 @@ struct HttpRequest {
 
 static void handle_client(int fd) {
     char buf[4096];
-    ssize_t n = recv(fd, buf, sizeof(buf)-1, 0);
-    if (n <= 0) { close(fd); return; }
+    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) {
+        close(fd);
+        return;
+    }
     buf[n] = '\0';
 
     auto req = HttpRequest::parse(buf, (size_t)n);
@@ -394,11 +420,11 @@ static void handle_client(int fd) {
     if (req.is_ws_upgrade && req.path == "/ws") {
         // WebSocket handshake
         std::string accept = ws_accept_key(req.ws_key);
-        std::string resp =
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        std::string resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                           "Upgrade: websocket\r\n"
+                           "Connection: Upgrade\r\n"
+                           "Sec-WebSocket-Accept: " +
+                           accept + "\r\n\r\n";
         ::write(fd, resp.data(), resp.size());
 
         // Register as live client
@@ -415,13 +441,13 @@ static void handle_client(int fd) {
     if (req.method == "GET") {
         char header[256];
         snprintf(header, sizeof(header),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/html; charset=utf-8\r\n"
-            "Content-Length: %zu\r\n"
-            "Connection: close\r\n\r\n",
-            sizeof(INDEX_HTML)-1);
+                 "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: text/html; charset=utf-8\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n",
+                 sizeof(INDEX_HTML) - 1);
         ::write(fd, header, strlen(header));
-        ::write(fd, INDEX_HTML, sizeof(INDEX_HTML)-1);
+        ::write(fd, INDEX_HTML, sizeof(INDEX_HTML) - 1);
     } else {
         const char* r404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         ::write(fd, r404, strlen(r404));
@@ -435,18 +461,23 @@ static void handle_client(int fd) {
 
 static void* server_thread(void*) {
     g_server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_server_fd < 0) { perror("tty_hijack_ws: socket"); return nullptr; }
+    if (g_server_fd < 0) {
+        perror("tty_hijack_ws: socket");
+        return nullptr;
+    }
 
     int yes = 1;
     setsockopt(g_server_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
     sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
+    addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port        = htons((uint16_t)g_port);
+    addr.sin_port = htons((uint16_t)g_port);
 
     if (bind(g_server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("tty_hijack_ws: bind"); close(g_server_fd); return nullptr;
+        perror("tty_hijack_ws: bind");
+        close(g_server_fd);
+        return nullptr;
     }
     listen(g_server_fd, 8);
     HP_INFO("HTTP+WS server on http://localhost:%d", g_port);
@@ -459,11 +490,15 @@ static void* server_thread(void*) {
         // handle in a detached thread (connections are short-lived except WS)
         pthread_t t;
         int* fdp = new int(client);
-        pthread_create(&t, nullptr, [](void* arg) -> void* {
-            int fd = *(int*)arg; delete (int*)arg;
-            handle_client(fd);
-            return nullptr;
-        }, fdp);
+        pthread_create(
+            &t, nullptr,
+            [](void* arg) -> void* {
+                int fd = *(int*)arg;
+                delete (int*)arg;
+                handle_client(fd);
+                return nullptr;
+            },
+            fdp);
         pthread_detach(t);
     }
     close(g_server_fd);
@@ -483,7 +518,7 @@ static void hooked_write(void* self, const char* str, size_t len) {
 
     if (!g_quiet) {
         static const char prefix[] = "\033[33m[TTY-HIJACK-WS]\033[0m ";
-        ::write(STDERR_FILENO, prefix, sizeof(prefix)-1);
+        ::write(STDERR_FILENO, prefix, sizeof(prefix) - 1);
     }
     if (g_orig_write) g_orig_write(self, str, len);
 
@@ -513,9 +548,15 @@ static void hooked_write(void* self, const char* str, size_t len) {
 
 static bool install() {
     void* tty_sym = hp::find_symbol("libjvm", "_tty");
-    if (!tty_sym) { HP_ERR("_tty not found"); return false; }
+    if (!tty_sym) {
+        HP_ERR("_tty not found");
+        return false;
+    }
     void* stream = *(void**)tty_sym;
-    if (!stream)  { HP_ERR("_tty is null"); return false; }
+    if (!stream) {
+        HP_ERR("_tty is null");
+        return false;
+    }
 
     void** orig_vptr = *(void***)stream;
     int write_slot = hp::find_vtable_slot(HP_SLOT(defaultStream, write));
@@ -523,16 +564,14 @@ static bool install() {
         HP_ERR("tty-hijack-ws: could not find defaultStream::write slot");
         return false;
     }
-    HP_DBG("stream=%p  vptr=%p  slot[%d]=%p",
-           stream, orig_vptr, write_slot, orig_vptr[write_slot]);
+    HP_DBG("stream=%p  vptr=%p  slot[%d]=%p", stream, orig_vptr, write_slot, orig_vptr[write_slot]);
 
     if (!g_patch.prepare(stream, HP_SLOT(defaultStream, write))) return false;
     g_orig_write = (write_fn_t)orig_vptr[write_slot];
     g_patch.patch_slot(write_slot, (void*)hooked_write);
     g_patch.commit(stream);
 
-    HP_INFO("installed (slot %d → hooked_write)",
-            write_slot);
+    HP_INFO("installed (slot %d → hooked_write)", write_slot);
     return true;
 }
 
@@ -541,7 +580,10 @@ static void flush_gz() {
     char path[1200];
     snprintf(path, sizeof(path), "%s/tty_hijack_ws_%d.log.gz", g_logdir, (int)getpid());
     gzFile gz = gzopen(path, "wb9");
-    if (!gz) { HP_ERR("gzopen failed"); return; }
+    if (!gz) {
+        HP_ERR("gzopen failed");
+        return;
+    }
     gzwrite(gz, g_log.data, (unsigned)g_log.size);
     gzclose(gz);
     HP_INFO("wrote %zu bytes to %s", g_log.size, path);
@@ -568,7 +610,8 @@ static void uninstall() {
     }
     {
         std::lock_guard<std::mutex> lk(g_ws_mutex);
-        for (int fd : g_ws_clients) close(fd);
+        for (int fd : g_ws_clients)
+            close(fd);
         g_ws_clients.clear();
     }
 
@@ -597,25 +640,30 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     HP_INFO("loading (pid=%d)", (int)getpid());
 
     if (options && options[0]) {
-        char buf[2048]; strncpy(buf, options, sizeof(buf)-1); buf[sizeof(buf)-1]='\0';
+        char buf[2048];
+        strncpy(buf, options, sizeof(buf) - 1);
+        buf[sizeof(buf) - 1] = '\0';
         for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ",")) {
-            if      (strncmp(tok,"port=",5)==0)   g_port = atoi(tok+5);
-            else if (strncmp(tok,"logdir=",7)==0) strncpy(g_logdir, tok+7, sizeof(g_logdir)-1);
-            else if (strcmp(tok,"quiet")==0)      g_quiet = true;
+            if (strncmp(tok, "port=", 5) == 0)
+                g_port = atoi(tok + 5);
+            else if (strncmp(tok, "logdir=", 7) == 0)
+                strncpy(g_logdir, tok + 7, sizeof(g_logdir) - 1);
+            else if (strcmp(tok, "quiet") == 0)
+                g_quiet = true;
         }
     }
-    HP_INFO("port=%d  logdir='%s'  quiet=%s", g_port, g_logdir, g_quiet?"yes":"no");
+    HP_INFO("port=%d  logdir='%s'  quiet=%s", g_port, g_logdir, g_quiet ? "yes" : "no");
 
-    if (!g_log.init(256*1024)) return JNI_ERR;
+    if (!g_log.init(256 * 1024)) return JNI_ERR;
 
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit  = cb_vm_init;
+    cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,  nullptr);
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     // Start HTTP/WS server immediately (before VMInit) so the browser can

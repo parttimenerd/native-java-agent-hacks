@@ -17,14 +17,14 @@ TEST_CASE("scan_vtable_base null base: -1, no crash") {
     CHECK(hp::scan_vtable_base(nullptr, (void*)1, 16, "rob") == -1);
 }
 TEST_CASE("scan_vtable_base null target: -1, no crash") {
-    void* arr[4] = {(void*)1,(void*)2,(void*)3,(void*)4};
+    void* arr[4] = {(void*)1, (void*)2, (void*)3, (void*)4};
     CHECK(hp::scan_vtable_base(arr, nullptr, 4, "rob") == -1);
 }
 TEST_CASE("scan_vtable_base both null: -1, no crash") {
     CHECK(hp::scan_vtable_base(nullptr, nullptr, 16, "rob") == -1);
 }
 TEST_CASE("scan_vtable_base max_scan negative: -1, no crash") {
-    void* arr[4] = {(void*)1,(void*)2,(void*)3,(void*)4};
+    void* arr[4] = {(void*)1, (void*)2, (void*)3, (void*)4};
     CHECK(hp::scan_vtable_base(arr, (void*)1, -1, "rob") == -1);
 }
 TEST_CASE("make_writable null: returns false, no crash") {
@@ -42,24 +42,34 @@ TEST_CASE("restore_protection null: returns false, no crash") {
 }
 
 TEST_CASE("make_writable + restore round-trip 10000x") {
-    void* p = mmap(nullptr, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    void* p = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     REQUIRE(p != MAP_FAILED);
     for (int i = 0; i < 10000; i++) {
         REQUIRE(hp::make_writable(p, 64));
 #ifdef __APPLE__
-        hp::restore_protection(p, 64, VM_PROT_READ|VM_PROT_WRITE);
+        hp::restore_protection(p, 64, VM_PROT_READ | VM_PROT_WRITE);
 #else
-        hp::restore_protection(p, 64, PROT_READ|PROT_WRITE);
+        hp::restore_protection(p, 64, PROT_READ | PROT_WRITE);
 #endif
     }
     munmap(p, 4096);
 }
 
-static int rob_hook_42(void*) { return 42; }
-static int rob_hook_99(void*) { return 99; }
-static int rob_vtable_orig(void*) { return 7; }
-static int rob_vtable_repl(void*) { return 41; }
-static int rob_vtable_repl_alt(void*) { return 123; }
+static int rob_hook_42(void*) {
+    return 42;
+}
+static int rob_hook_99(void*) {
+    return 99;
+}
+static int rob_vtable_orig(void*) {
+    return 7;
+}
+static int rob_vtable_repl(void*) {
+    return 41;
+}
+static int rob_vtable_repl_alt(void*) {
+    return 123;
+}
 
 struct RegistrySnapshot {
     hp::detail::PatchRegistry& r;
@@ -69,29 +79,40 @@ struct RegistrySnapshot {
     RegistrySnapshot() : r(hp::detail::g_registry()), count(0) {
         std::lock_guard<std::mutex> guard(r.lock);
         count = r.count;
-        for (int i = 0; i < count; i++) entries[i] = r.entries[i];
+        for (int i = 0; i < count; i++)
+            entries[i] = r.entries[i];
     }
 
     ~RegistrySnapshot() {
         std::lock_guard<std::mutex> guard(r.lock);
         r.count = count;
-        for (int i = 0; i < count; i++) r.entries[i] = entries[i];
+        for (int i = 0; i < count; i++)
+            r.entries[i] = entries[i];
     }
 };
 
 TEST_CASE("AgentContext 64 patches apply and revert cleanly") {
-    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    struct Tiny {
+        virtual void f() {}
+        virtual ~Tiny() {}
+    };
     static Tiny arr[64];
-    struct H { static void fn(void*) {} };
+    struct H {
+        static void fn(void*) {}
+    };
     hp::AgentContext ctx("test-rob-64");
     for (int i = 0; i < 64; i++)
         ctx.patch_instance_vtable(&arr[i], 0, (void*)H::fn, 3);
-    CHECK(true);  // ~AgentContext reverts all — no crash = pass
+    CHECK(true); // ~AgentContext reverts all — no crash = pass
 }
 
 TEST_CASE("InstanceVtablePatch: 1000 apply/revert cycles same object, no corruption") {
-    struct Tiny { virtual int v() { return 1; } virtual ~Tiny(){} };
+    struct Tiny {
+        virtual int v() { return 1; }
+        virtual ~Tiny() {}
+    };
     Tiny obj;
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference) - vptr of a live object is never null
     void* orig = (*(void***)((char*)&obj))[0];
     for (int i = 0; i < 1000; i++) {
         hp::InstanceVtablePatch p;
@@ -107,29 +128,32 @@ TEST_CASE("InstanceVtablePatch: 1000 apply/revert cycles same object, no corrupt
 }
 
 TEST_CASE("InstanceVtablePatch double-revert same patch is safe") {
-    struct Tiny { virtual int v() { return 7; } virtual ~Tiny(){} };
+    struct Tiny {
+        virtual int v() { return 7; }
+        virtual ~Tiny() {}
+    };
     Tiny obj;
     hp::InstanceVtablePatch p;
     REQUIRE(p.prepare(&obj, 3));
     REQUIRE(p.patch_slot(0, (void*)rob_hook_99));
     p.commit(&obj);
     p.revert();
-    p.revert();  // second revert on already-reverted patch — must not crash
+    p.revert(); // second revert on already-reverted patch — must not crash
     CHECK_FALSE(p.is_active());
 }
 
 TEST_CASE("InlinePatch default-constructed: not active, no crash on revert") {
-    hp::InlinePatch<void(*)()> p;
+    hp::InlinePatch<void (*)()> p;
     CHECK_FALSE(p.is_active());
     p.revert();
     CHECK_FALSE(p.is_active());
 }
 
 TEST_CASE("VtablePatch default-constructed: not active, no crash on revert/apply") {
-    hp::VtablePatch<void(*)()> p;
+    hp::VtablePatch<void (*)()> p;
     CHECK_FALSE(p.is_active());
     p.revert();
-    CHECK_FALSE(p.apply());  // apply() with no saved state returns false
+    CHECK_FALSE(p.apply()); // apply() with no saved state returns false
     CHECK_FALSE(p.is_active());
 }
 
@@ -138,14 +162,15 @@ TEST_CASE("VtablePatch apply after revert reactivates registry entry") {
     REQUIRE(mem != MAP_FAILED);
     void** slots = (void**)mem;
     slots[0] = (void*)0x1111;
-    hp::VtablePatch<void(*)()> p;
-    p.orig = (void(*)())slots[0];
-    p.repl_ = (void(*)())0x2222;
+    hp::VtablePatch<void (*)()> p;
+    p.orig = (void (*)())slots[0];
+    p.repl_ = (void (*)())0x2222;
     p.slot_ptr = &slots[0];
     p.slot_ptr_saved_ = &slots[0];
     p.restore_prot_ = PROT_READ | PROT_WRITE;
 
-    hp::detail::registry_add(hp::detail::PatchType::Vtable, "test-vtable", &slots[0], (void*)p.orig, (void*)p.repl_);
+    hp::detail::registry_add(hp::detail::PatchType::Vtable, "test-vtable", &slots[0], (void*)p.orig,
+                             (void*)p.repl_);
     p.revert();
 
     {
@@ -190,8 +215,8 @@ TEST_CASE("VtablePatch apply after revert reactivates registry entry") {
 }
 
 TEST_CASE("VtablePatch apply without saved state leaves patch inactive") {
-    hp::VtablePatch<void(*)()> p;
-    p.repl_ = (void(*)())0x2222;
+    hp::VtablePatch<void (*)()> p;
+    p.repl_ = (void (*)())0x2222;
 
     CHECK_FALSE(p.apply());
     CHECK_FALSE(p.is_active());
@@ -199,7 +224,7 @@ TEST_CASE("VtablePatch apply without saved state leaves patch inactive") {
 }
 
 TEST_CASE("InlinePatch apply without saved state leaves patch inactive") {
-    hp::InlinePatch<void(*)()> p;
+    hp::InlinePatch<void (*)()> p;
 
     CHECK_FALSE(p.apply());
     CHECK_FALSE(p.is_active());
@@ -219,10 +244,12 @@ TEST_CASE("patch registry add with same slot_ptr updates in place without growin
         } else {
             idx = r.count - 1;
         }
-        r.entries[idx] = { hp::detail::PatchType::Vtable, true, "first", slot, (void*)0x1111, (void*)0x2222 };
+        r.entries[idx] = {
+            hp::detail::PatchType::Vtable, true, "first", slot, (void*)0x1111, (void*)0x2222};
     }
 
-    hp::detail::registry_add(hp::detail::PatchType::Inline, "second", slot, (void*)0x3333, (void*)0x4444);
+    hp::detail::registry_add(hp::detail::PatchType::Inline, "second", slot, (void*)0x3333,
+                             (void*)0x4444);
 
     {
         std::lock_guard<std::mutex> guard(r.lock);
@@ -247,7 +274,12 @@ TEST_CASE("patch registry reuses inactive entry for new slot_ptr without growing
         } else {
             seeded_idx = r.count - 1;
         }
-        r.entries[seeded_idx] = { hp::detail::PatchType::Vtable, false, "inactive", (void*)0xAAA0, (void*)0x1111, (void*)0x2222 };
+        r.entries[seeded_idx] = {hp::detail::PatchType::Vtable,
+                                 false,
+                                 "inactive",
+                                 (void*)0xAAA0,
+                                 (void*)0x1111,
+                                 (void*)0x2222};
     }
 
     hp::detail::registry_add(hp::detail::PatchType::Instance, "replacement", (void*)0xBBB0,
@@ -268,9 +300,8 @@ TEST_CASE("patch registry reuses inactive entry for new slot_ptr without growing
             }
         }
         CHECK(found);
-        bool seeded_slot_unchanged_or_reused =
-            r.entries[seeded_idx].slot_ptr == (void*)0xAAA0 ||
-            r.entries[seeded_idx].slot_ptr == (void*)0xBBB0;
+        bool seeded_slot_unchanged_or_reused = r.entries[seeded_idx].slot_ptr == (void*)0xAAA0 ||
+                                               r.entries[seeded_idx].slot_ptr == (void*)0xBBB0;
         CHECK(seeded_slot_unchanged_or_reused);
     }
 }
@@ -317,9 +348,24 @@ TEST_CASE("registry reactivation only revives matching inactive entry") {
     {
         std::lock_guard<std::mutex> guard(r.lock);
         r.count = 3;
-        r.entries[0] = { hp::detail::PatchType::Inline, true,  "active-a",   (void*)0x1110, (void*)0x2110, (void*)0x3110 };
-        r.entries[1] = { hp::detail::PatchType::Inline, false, "inactive-a", (void*)0x2220, (void*)0x2221, (void*)0x2222 };
-        r.entries[2] = { hp::detail::PatchType::Inline, true,  "active-b",   (void*)0x2220, (void*)0x2330, (void*)0x3330 };
+        r.entries[0] = {hp::detail::PatchType::Inline,
+                        true,
+                        "active-a",
+                        (void*)0x1110,
+                        (void*)0x2110,
+                        (void*)0x3110};
+        r.entries[1] = {hp::detail::PatchType::Inline,
+                        false,
+                        "inactive-a",
+                        (void*)0x2220,
+                        (void*)0x2221,
+                        (void*)0x2222};
+        r.entries[2] = {hp::detail::PatchType::Inline,
+                        true,
+                        "active-b",
+                        (void*)0x2220,
+                        (void*)0x2330,
+                        (void*)0x3330};
     }
 
     hp::detail::registry_reactivate_by_slot((void*)0x2220);
@@ -341,9 +387,17 @@ TEST_CASE("Vtable registry deactivate/reactivate toggles only matching entry") {
     {
         std::lock_guard<std::mutex> guard(r.lock);
         r.count = 3;
-        r.entries[0] = { hp::detail::PatchType::Vtable, true,  "vt-a", slot_key,      (void*)rob_vtable_orig, (void*)rob_vtable_repl };
-        r.entries[1] = { hp::detail::PatchType::Vtable, true,  "vt-b", (void*)0x6161, (void*)0x7171,          (void*)0x8181 };
-        r.entries[2] = { hp::detail::PatchType::Inline, true,  "in-c", slot_key,      (void*)0x9191,          (void*)0xA1A1 };
+        r.entries[0] = {
+            hp::detail::PatchType::Vtable, true, "vt-a", slot_key, (void*)rob_vtable_orig,
+            (void*)rob_vtable_repl};
+        r.entries[1] = {hp::detail::PatchType::Vtable,
+                        true,
+                        "vt-b",
+                        (void*)0x6161,
+                        (void*)0x7171,
+                        (void*)0x8181};
+        r.entries[2] = {
+            hp::detail::PatchType::Inline, true, "in-c", slot_key, (void*)0x9191, (void*)0xA1A1};
     }
 
     hp::detail::registry_deactivate_by_slot(slot_key);
@@ -397,8 +451,8 @@ TEST_CASE("patch registry full reuses inactive hole for different patch type") {
         std::lock_guard<std::mutex> guard(r.lock);
         r.count = hp::detail::kMaxRegistry;
         for (int i = 0; i < r.count; i++) {
-            r.entries[i] = { hp::detail::PatchType::Vtable, true, "seed", (void*)(uintptr_t)(0x1000 + i),
-                             (void*)0x1111, (void*)0x2222 };
+            r.entries[i] = {hp::detail::PatchType::Vtable,  true,          "seed",
+                            (void*)(uintptr_t)(0x1000 + i), (void*)0x1111, (void*)0x2222};
         }
         r.entries[17].active = false;
         r.entries[17].slot_ptr = (void*)0xDEAD;
@@ -418,7 +472,8 @@ TEST_CASE("patch registry full reuses inactive hole for different patch type") {
     }
 }
 
-TEST_CASE("patch registry prefers same-slot active overwrite over unrelated inactive hole at capacity") {
+TEST_CASE(
+    "patch registry prefers same-slot active overwrite over unrelated inactive hole at capacity") {
     RegistrySnapshot snapshot;
     hp::detail::PatchRegistry& r = hp::detail::g_registry();
     const void* target_slot = (void*)0xCAFE;
@@ -426,8 +481,8 @@ TEST_CASE("patch registry prefers same-slot active overwrite over unrelated inac
         std::lock_guard<std::mutex> guard(r.lock);
         r.count = hp::detail::kMaxRegistry;
         for (int i = 0; i < r.count; i++) {
-            r.entries[i] = { hp::detail::PatchType::Vtable, true, "seed", (void*)(uintptr_t)(0x2000 + i),
-                             (void*)0x1111, (void*)0x2222 };
+            r.entries[i] = {hp::detail::PatchType::Vtable,  true,          "seed",
+                            (void*)(uintptr_t)(0x2000 + i), (void*)0x1111, (void*)0x2222};
         }
         r.entries[9].active = false;
         r.entries[9].slot_ptr = (void*)0xD00D;
@@ -458,7 +513,7 @@ TEST_CASE("InstanceVtablePatch default-constructed: not active, no crash on reve
     hp::InstanceVtablePatch p;
     CHECK_FALSE(p.is_active());
     p.revert();
-    CHECK_FALSE(p.apply());  // no saved state → false
+    CHECK_FALSE(p.apply()); // no saved state → false
     CHECK_FALSE(p.is_active());
 }
 
@@ -473,23 +528,23 @@ TEST_CASE("VtablePatch revert with protected slot: normal success path") {
     void* mem = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     REQUIRE(mem != MAP_FAILED);
     void** slots = (void**)mem;
-    slots[0] = (void*)0x2222;  // replacement already installed
+    slots[0] = (void*)0x2222; // replacement already installed
 
-    hp::VtablePatch<void(*)()> p;
-    p.orig            = (void(*)())0x1111;
-    p.repl_           = (void(*)())0x2222;
-    p.slot_ptr        = &slots[0];
+    hp::VtablePatch<void (*)()> p;
+    p.orig = (void (*)())0x1111;
+    p.repl_ = (void (*)())0x2222;
+    p.slot_ptr = &slots[0];
     p.slot_ptr_saved_ = &slots[0];
-    p.restore_prot_   = PROT_READ | PROT_WRITE;
+    p.restore_prot_ = PROT_READ | PROT_WRITE;
 
-    hp::detail::registry_add(hp::detail::PatchType::Vtable, "test-protect-revert",
-                             &slots[0], (void*)p.orig, (void*)p.repl_);
+    hp::detail::registry_add(hp::detail::PatchType::Vtable, "test-protect-revert", &slots[0],
+                             (void*)p.orig, (void*)p.repl_);
 
     // On success: revert restores orig and clears slot_ptr.
     p.revert();
 
     CHECK_FALSE(p.is_active());
-    CHECK(slots[0] == (void*)0x1111);  // orig restored
+    CHECK(slots[0] == (void*)0x1111); // orig restored
 
     munmap(mem, 4096);
 }
@@ -497,8 +552,12 @@ TEST_CASE("VtablePatch revert with protected slot: normal success path") {
 // InstanceVtablePatch::commit() rejects a mismatched obj (prepared != commit).
 // The fix in commit() returns early with an error log when obj != vptr_loc.
 TEST_CASE("InstanceVtablePatch commit with different obj than prepare: commit is rejected") {
-    struct Tiny { virtual int v() { return 1; } virtual ~Tiny() {} };
+    struct Tiny {
+        virtual int v() { return 1; }
+        virtual ~Tiny() {}
+    };
     Tiny obj_a, obj_b;
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.Assign) - vptr set by the C++ runtime
     void** orig_vptr_a = *(void***)&obj_a;
     void** orig_vptr_b = *(void***)&obj_b;
     REQUIRE(orig_vptr_a == orig_vptr_b);
@@ -517,7 +576,10 @@ TEST_CASE("InstanceVtablePatch commit with different obj than prepare: commit is
 }
 
 TEST_CASE("InstanceVtablePatch apply after revert reactivates registry entry") {
-    struct Tiny { virtual int v() { return 1; } virtual ~Tiny() {} };
+    struct Tiny {
+        virtual int v() { return 1; }
+        virtual ~Tiny() {}
+    };
     Tiny obj;
 
     hp::AgentContext ctx("test-instance-registry-reactivation");
@@ -563,7 +625,10 @@ TEST_CASE("InstanceVtablePatch apply after revert reactivates registry entry") {
 // so log_patch_inventory() and reactivation via apply() work correctly.
 TEST_CASE("InstanceVtablePatch staged API registers in global registry") {
     RegistrySnapshot snapshot;
-    struct Tiny { virtual int v() { return 1; } virtual ~Tiny() {} };
+    struct Tiny {
+        virtual int v() { return 1; }
+        virtual ~Tiny() {}
+    };
     Tiny obj;
     void*** slot_key = (void***)&obj;
 
@@ -585,7 +650,7 @@ TEST_CASE("InstanceVtablePatch staged API registers in global registry") {
                 break;
             }
         }
-        CHECK(found);  // staged API must appear in registry
+        CHECK(found); // staged API must appear in registry
     }
 
     p.revert();
@@ -611,7 +676,10 @@ TEST_CASE("InstanceVtablePatch staged API registers in global registry") {
 TEST_CASE("InstanceVtablePatch registry overflow patch is active and reverts") {
     RegistrySnapshot snapshot;
     // Fill up the registry with inactive slots (use the snapshot to restore them).
-    struct Tiny { virtual int v() { return 1; } virtual ~Tiny() {} };
+    struct Tiny {
+        virtual int v() { return 1; }
+        virtual ~Tiny() {}
+    };
     static Tiny arr[hp::detail::kMaxRegistry + 1];
 
     // Saturate the registry.
@@ -640,7 +708,10 @@ TEST_CASE("InstanceVtablePatch registry overflow patch is active and reverts") {
 TEST_CASE("registry first-loop reuse: old slot overwritten by same-slot reuse") {
     RegistrySnapshot snapshot;
     // Use a scratch slot pointer as key.
-    struct Tiny { virtual int v() { return 1; } virtual ~Tiny() {} };
+    struct Tiny {
+        virtual int v() { return 1; }
+        virtual ~Tiny() {}
+    };
     Tiny obj;
     void*** slot_key = (void***)&obj;
 
@@ -662,8 +733,7 @@ TEST_CASE("registry first-loop reuse: old slot overwritten by same-slot reuse") 
             CHECK(std::string(r.entries[i].sym) == "sym-B");
         }
     }
-    CHECK(matches == 1);  // only one entry per slot_ptr
+    CHECK(matches == 1); // only one entry per slot_ptr
 }
 
 #endif // !HOTPATCH_TEST_AGENT
-

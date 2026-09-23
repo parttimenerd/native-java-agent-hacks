@@ -26,10 +26,10 @@
 #include <atomic>
 
 struct Thread;
-using do_thread_fn_t = void(*)(void* self, Thread* thread);
+using do_thread_fn_t = void (*)(void* self, Thread* thread);
 
 static hp::AgentContext g_ctx("exception-suppressor");
-static do_thread_fn_t   g_orig = nullptr;
+static do_thread_fn_t g_orig = nullptr;
 static std::atomic<int> g_suppressed{0};
 
 // Count of threads we've decided to suppress for (demo: suppress all)
@@ -57,10 +57,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     auto& p = g_ctx.patch_vtable<do_thread_fn_t>(
-        ASYNC_EXCEPTION_DO_THREAD.lib,
-        ASYNC_EXCEPTION_DO_THREAD.vtable_sym,
-        ASYNC_EXCEPTION_DO_THREAD.method_sym,
-        replacement_do_thread);
+        ASYNC_EXCEPTION_DO_THREAD.lib, ASYNC_EXCEPTION_DO_THREAD.vtable_sym,
+        ASYNC_EXCEPTION_DO_THREAD.method_sym, replacement_do_thread);
     if (!g_ctx.ok()) {
         HP_ERR("exception-suppressor: vtable patch failed");
         return JNI_ERR;
@@ -73,6 +71,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("exception-suppressor: AsyncExceptionHandshake::do_thread patched at slot 0");
-    HP_INFO("exception-suppressor: all async exceptions (ThreadDeath, OOM, JVMTI inject) will be suppressed");
+    HP_INFO("exception-suppressor: all async exceptions (ThreadDeath, OOM, JVMTI inject) will be "
+            "suppressed");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

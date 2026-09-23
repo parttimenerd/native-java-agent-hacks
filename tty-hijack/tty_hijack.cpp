@@ -39,15 +39,15 @@
 // Configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
-static constexpr int  LOG_INITIAL_KB = 256;  // initial buffer size
+static constexpr int LOG_INITIAL_KB = 256; // initial buffer size
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Thread-safe grow buffer
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct LogBuffer {
-    char*  data     = nullptr;
-    size_t size     = 0;    // bytes used
+    char* data = nullptr;
+    size_t size = 0; // bytes used
     size_t capacity = 0;
 
     bool init(size_t initial) {
@@ -62,7 +62,7 @@ struct LogBuffer {
         if (size + n > capacity) {
             size_t new_cap = capacity * 2 + n;
             char* p = (char*)realloc(data, new_cap);
-            if (!p) return;    // drop rather than crash
+            if (!p) return; // drop rather than crash
             data = p;
             capacity = new_cap;
         }
@@ -70,7 +70,11 @@ struct LogBuffer {
         size += n;
     }
 
-    void destroy() { free(data); data = nullptr; size = capacity = 0; }
+    void destroy() {
+        free(data);
+        data = nullptr;
+        size = capacity = 0;
+    }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -79,12 +83,12 @@ struct LogBuffer {
 
 typedef void (*write_fn_t)(void* self, const char* str, size_t len);
 
-static write_fn_t             g_orig_write = nullptr;
+static write_fn_t g_orig_write = nullptr;
 static hp::InstanceVtablePatch g_patch;
-static pthread_mutex_t        g_lock       = PTHREAD_MUTEX_INITIALIZER;
-static LogBuffer              g_log;
-static char                   g_logdir[1024] = ".";
-static bool                   g_quiet        = false;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static LogBuffer g_log;
+static char g_logdir[1024] = ".";
+static bool g_quiet = false;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Hook
@@ -138,8 +142,7 @@ static bool install() {
     g_patch.patch_slot(write_slot, (void*)hooked_write);
     g_patch.commit(stream);
 
-    HP_INFO("installed (slot %d → hooked_write, orig=%p)",
-            write_slot, (void*)g_orig_write);
+    HP_INFO("installed (slot %d → hooked_write, orig=%p)", write_slot, (void*)g_orig_write);
     return true;
 }
 
@@ -224,10 +227,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit  = cb_vm_init;
+    cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,  nullptr);
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     return JNI_OK;

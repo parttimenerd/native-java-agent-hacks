@@ -36,9 +36,8 @@ static void replacement_write(void* stream, const char* data, unsigned long len)
 
     // Log every 10KB of output
     uint64_t total = g_bytes_written.load(std::memory_order_relaxed);
-    if (total % 10240 < len) {  // Crossed a 10KB boundary
-        HP_DBG("output_capturer: %llu bytes written so far",
-               (unsigned long long)total);
+    if (total % 10240 < len) { // Crossed a 10KB boundary
+        HP_DBG("output_capturer: %llu bytes written so far", (unsigned long long)total);
     }
 
     // Call the original write
@@ -53,8 +52,7 @@ static hp::AgentContext g_ctx("output-capturer");
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options,
-                                     void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
     // Patch outputStream::write() slot 1 (pure virtual, typically not directly used,
@@ -69,10 +67,10 @@ JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
     uint64_t total_bytes = g_bytes_written.load(std::memory_order_relaxed);
     int total_calls = g_write_calls.load(std::memory_order_relaxed);
 
-    HP_INFO("output_capturer: %d write calls, %llu bytes total",
-            total_calls, (unsigned long long)total_bytes);
+    HP_INFO("output_capturer: %d write calls, %llu bytes total", total_calls,
+            (unsigned long long)total_bytes);
     if (total_calls > 0) {
         HP_INFO("output_capturer: avg bytes per write: %llu",
-               (unsigned long long)(total_bytes / total_calls));
+                (unsigned long long)(total_bytes / total_calls));
     }
 }

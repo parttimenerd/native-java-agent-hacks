@@ -63,8 +63,8 @@ static void replacement_collect_for_alloc_doit(void* op) {
     void* result = nullptr;
     if (g_g1_heap && g_attempt_at_safepoint && word_size > 0)
         result = g_attempt_at_safepoint(g_g1_heap, word_size, false);
-    HP_INFO("attempt_allocation_at_safepoint(%zu) → %p%s",
-            word_size, result, result ? "" : " (null — heap full, OOM)");
+    HP_INFO("attempt_allocation_at_safepoint(%zu) → %p%s", word_size, result,
+            result ? "" : " (null — heap full, OOM)");
     memcpy((char*)op + 0x28, &result, sizeof(result));
 }
 
@@ -79,29 +79,34 @@ typedef void (*doit_fn_t)(void*);
 // ---------------------------------------------------------------------------
 static bool patch_vtables() {
     void* heap_field = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
-    if (!heap_field) { HP_ERR("_collectedHeap not found"); return false; }
+    if (!heap_field) {
+        HP_ERR("_collectedHeap not found");
+        return false;
+    }
     void* heap_obj = *(void**)heap_field;
-    if (!heap_obj)   { HP_ERR("_collectedHeap is null");   return false; }
+    if (!heap_obj) {
+        HP_ERR("_collectedHeap is null");
+        return false;
+    }
     g_g1_heap = heap_obj;
 
     g_attempt_at_safepoint = (attempt_at_sp_fn)hp::find_symbol(
         "libjvm", "__ZN15G1CollectedHeap31attempt_allocation_at_safepointEmb");
-    if (!g_attempt_at_safepoint)
-        HP_ERR("attempt_allocation_at_safepoint not found");
+    if (!g_attempt_at_safepoint) HP_ERR("attempt_allocation_at_safepoint not found");
 
     HP_DBG("G1CollectedHeap @ %p  vptr @ %p", heap_obj, *(void***)heap_obj);
 
     // Auto-size the per-instance vtable copy from the loaded vtable
     if (!g_g1_patch.prepare(heap_obj, HP_SLOT(G1CollectedHeap, collect))) return false;
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect),           (void*)replacement_collect);
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection), (void*)replacement_do_full_collection);
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect), (void*)replacement_collect);
+    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection),
+                          (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
     HP_INFO("G1CollectedHeap vtable patched");
 
     g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit),
                        (doit_fn_t)replacement_collect_for_alloc_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull, doit),
-                       (doit_fn_t)replacement_collect_full_doit);
+    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull, doit), (doit_fn_t)replacement_collect_full_doit);
     if (g_ctx.ok()) HP_INFO("VM-op vtables patched");
     return g_ctx.ok();
 }
@@ -129,12 +134,16 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit  = on_vm_init;
+    cbs.VMInit = on_vm_init;
     cbs.VMDeath = on_vm_death;
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,  nullptr);
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("agent loaded");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

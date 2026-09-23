@@ -46,16 +46,15 @@
 static std::mutex g_hidden_lock;
 static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_hidden_threads;
 
-static bool replacement_is_hidden(void* /*self*/) { return true; }
+static bool replacement_is_hidden(void* /*self*/) {
+    return true;
+}
 
 // is_hidden_from_external_view is defined on Thread (base class), not JavaThread.
 // Use VtableSlot with the mangled symbol so the scan finds it via address match.
-static const hp::VtableSlot k_is_hidden_slot = {
-    "libjvm",
-    "__ZTV10JavaThread",
-    "__ZNK6Thread28is_hidden_from_external_viewEv",
-    "Thread::is_hidden_from_external_view()"
-};
+static const hp::VtableSlot k_is_hidden_slot = {"libjvm", "__ZTV10JavaThread",
+                                                "__ZNK6Thread28is_hidden_from_external_viewEv",
+                                                "Thread::is_hidden_from_external_view()"};
 
 // ---------------------------------------------------------------------------
 // JVMTI helper: resolve jthread → native JavaThread*
@@ -86,8 +85,7 @@ static bool hide_thread(void* native_thread) {
     if (g_hidden_threads.count(key)) return true;
 
     auto* patch = new hp::InstanceVtablePatch();
-    if (!patch->apply(native_thread, k_is_hidden_slot,
-                      (void*)replacement_is_hidden)) {
+    if (!patch->apply(native_thread, k_is_hidden_slot, (void*)replacement_is_hidden)) {
         delete patch;
         return false;
     }
@@ -146,26 +144,26 @@ static jboolean JNICALL java_is_hidden(JNIEnv* jni, jclass /*cls*/) {
 }
 
 static const JNINativeMethod kNativeMethods[] = {
-    { const_cast<char*>("hideCurrentThread"), const_cast<char*>("()V"), (void*)java_hide_current_thread },
-    { const_cast<char*>("showCurrentThread"), const_cast<char*>("()V"), (void*)java_show_current_thread },
-    { const_cast<char*>("isHidden"),          const_cast<char*>("()Z"), (void*)java_is_hidden           },
+    {const_cast<char*>("hideCurrentThread"), const_cast<char*>("()V"),
+     (void*)java_hide_current_thread},
+    {const_cast<char*>("showCurrentThread"), const_cast<char*>("()V"),
+     (void*)java_show_current_thread},
+    {const_cast<char*>("isHidden"), const_cast<char*>("()Z"), (void*)java_is_hidden},
 };
 
 // ---------------------------------------------------------------------------
 // JVMTI ClassPrepare — register natives when ThreadHider is loaded
 // ---------------------------------------------------------------------------
-static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni,
-                                     jthread /*thread*/, jclass klass) {
+static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /*thread*/,
+                                     jclass klass) {
     char* sig = nullptr;
-    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig)
-        return;
+    if (g_jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
     bool match = strcmp(sig, "LThreadHider;") == 0;
     g_jvmti->Deallocate((unsigned char*)sig);
     if (!match) return;
 
     HP_INFO("ThreadHider class loaded — registering native methods");
-    jni->RegisterNatives(klass, kNativeMethods,
-                         sizeof(kNativeMethods) / sizeof(kNativeMethods[0]));
+    jni->RegisterNatives(klass, kNativeMethods, sizeof(kNativeMethods) / sizeof(kNativeMethods[0]));
 }
 
 // ---------------------------------------------------------------------------
@@ -217,15 +215,19 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_jvmti->AddCapabilities(&caps);
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMDeath      = on_vm_death;
+    cbs.VMDeath = on_vm_death;
     cbs.ClassPrepare = on_class_prepare;
-    cbs.ThreadStart  = on_thread_start;
+    cbs.ThreadStart = on_thread_start;
     g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH,      nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
     if (g_target_thread_name)
         g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
 
     HP_INFO("agent loaded");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

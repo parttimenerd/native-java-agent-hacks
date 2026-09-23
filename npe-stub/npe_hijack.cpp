@@ -79,6 +79,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <atomic>
 #include <pthread.h>
 #include <stdint.h>
 
@@ -91,11 +92,11 @@
 // ---------------------------------------------------------------------------
 
 static jvmtiEnv* g_jvmti = nullptr;
-static JavaVM*   g_jvm   = nullptr;
+static JavaVM* g_jvm = nullptr;
 
 #if NPE_MODE == 0 || NPE_MODE == 2
-static void**    g_npe_entry_slot = nullptr;
-static void*     g_orig_npe_entry = nullptr;
+static void** g_npe_entry_slot = nullptr;
+static void* g_orig_npe_entry = nullptr;
 #endif
 
 // ---------------------------------------------------------------------------
@@ -113,8 +114,8 @@ static bool install_stub_swap() {
         return false;
     }
     g_orig_npe_entry = *g_npe_entry_slot;
-    fprintf(stderr, "npe_hijack: NPE entry slot @ %p, current code ptr = %p\n",
-            g_npe_entry_slot, g_orig_npe_entry);
+    fprintf(stderr, "npe_hijack: NPE entry slot @ %p, current code ptr = %p\n", g_npe_entry_slot,
+            g_orig_npe_entry);
 
 #if NPE_MODE == 0
     const char* arith_sym = "_ZN19TemplateInterpreter32_throw_ArithmeticException_entryE";
@@ -125,7 +126,7 @@ static bool install_stub_swap() {
     }
     fprintf(stderr, "npe_hijack: ArithmeticException entry = %p\n", *arith_slot);
     *g_npe_entry_slot = *arith_slot;
-    __sync_synchronize();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     fprintf(stderr, "npe_hijack: MODE 0 installed — interpreter NPE → ArithmeticException\n");
 
 #else // NPE_MODE == 2
@@ -137,8 +138,9 @@ static bool install_stub_swap() {
     }
     fprintf(stderr, "npe_hijack: remove_activation_entry = %p\n", *remove_slot);
     *g_npe_entry_slot = *remove_slot;
-    __sync_synchronize();
-    fprintf(stderr, "npe_hijack: MODE 2 installed — interpreter NPE suppressed (DEMO: may crash!)\n");
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    fprintf(stderr,
+            "npe_hijack: MODE 2 installed — interpreter NPE suppressed (DEMO: may crash!)\n");
 #endif
     return true;
 }
@@ -146,7 +148,7 @@ static bool install_stub_swap() {
 static void uninstall_stub_swap() {
     if (g_npe_entry_slot && g_orig_npe_entry) {
         *g_npe_entry_slot = g_orig_npe_entry;
-        __sync_synchronize();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         fprintf(stderr, "npe_hijack: NPE entry restored to %p\n", g_orig_npe_entry);
         g_orig_npe_entry = nullptr;
     }
@@ -182,10 +184,10 @@ static void uninstall_stub_swap() {
 
 #if NPE_MODE == 1
 
-static const uint64_t KLASS_MASK     = 0xFFFFF00000000000ULL;
+static const uint64_t KLASS_MASK = 0xFFFFF00000000000ULL;
 
-static jclass  g_npe_class      = nullptr;
-static uint64_t g_ise_klass_bits = 0;  // ISE narrow-klass bits (already positioned in mask area)
+static jclass g_npe_class = nullptr;
+static uint64_t g_ise_klass_bits = 0; // ISE narrow-klass bits (already positioned in mask area)
 
 // Resolve a local or global jobject to the raw OOP pointer (Java object address).
 static uintptr_t oop_from_jobject(jobject ref) {
@@ -204,16 +206,15 @@ static void mutate_klass_to_ise(jobject exc_obj) {
     volatile uint64_t* markword_ptr = (volatile uint64_t*)oop;
     uint64_t old_mark = *markword_ptr;
     uint64_t new_mark = (old_mark & ~KLASS_MASK) | g_ise_klass_bits;
-    fprintf(stderr, "npe_hijack: OOP=%p markword 0x%016llx → 0x%016llx\n",
-            (void*)oop, (unsigned long long)old_mark, (unsigned long long)new_mark);
+    fprintf(stderr, "npe_hijack: OOP=%p markword 0x%016llx → 0x%016llx\n", (void*)oop,
+            (unsigned long long)old_mark, (unsigned long long)new_mark);
     *markword_ptr = new_mark;
-    __sync_synchronize();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-static void JNICALL cb_exception(jvmtiEnv* jvmti, JNIEnv* env,
-                                  jthread thread, jmethodID method,
-                                  jlocation location, jobject exception,
-                                  jmethodID catch_method, jlocation catch_location) {
+static void JNICALL cb_exception(jvmtiEnv* jvmti, JNIEnv* env, jthread thread, jmethodID method,
+                                 jlocation location, jobject exception, jmethodID catch_method,
+                                 jlocation catch_location) {
     if (!exception || !g_npe_class || !g_ise_klass_bits) return;
     if (!env->IsInstanceOf(exception, g_npe_class)) return;
 
@@ -260,12 +261,11 @@ static void JNICALL cb_vm_init(jvmtiEnv* jvmti, JNIEnv* env, jthread) {
         uint64_t ise_markword = *(uint64_t*)oop;
         g_ise_klass_bits = ise_markword & KLASS_MASK;
         fprintf(stderr, "npe_hijack: ISE OOP=%p markword=0x%016llx klass_bits=0x%016llx\n",
-                (void*)oop, (unsigned long long)ise_markword,
-                (unsigned long long)g_ise_klass_bits);
+                (void*)oop, (unsigned long long)ise_markword, (unsigned long long)g_ise_klass_bits);
         env->DeleteLocalRef(ise_local);
     }
-    fprintf(stderr, "npe_hijack: cached NPE=%p ise_klass_bits=0x%016llx\n",
-            g_npe_class, (unsigned long long)g_ise_klass_bits);
+    fprintf(stderr, "npe_hijack: cached NPE=%p ise_klass_bits=0x%016llx\n", g_npe_class,
+            (unsigned long long)g_ise_klass_bits);
 #endif
 }
 
@@ -299,7 +299,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
 #endif
 
     jvmtiEventCallbacks cbs = {};
-    cbs.VMInit  = cb_vm_init;
+    cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
 #if NPE_MODE == 1
     cbs.Exception = cb_exception;
@@ -307,11 +307,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
     jvmtiError err_cb = g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     fprintf(stderr, "npe_hijack: SetEventCallbacks = %d\n", err_cb);
 
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,  nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 #if NPE_MODE == 1
     {
-        jvmtiError err = g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_EXCEPTION, nullptr);
+        jvmtiError err =
+            g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_EXCEPTION, nullptr);
         fprintf(stderr, "npe_hijack: SetEventNotificationMode(EXCEPTION) = %d\n", err);
     }
 #endif

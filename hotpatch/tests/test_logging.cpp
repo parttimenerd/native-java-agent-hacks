@@ -78,34 +78,45 @@ TEST_CASE("log_patch_inventory: no crash when no active patches") {
 static void log_inv_hook(void*) {}
 
 TEST_CASE("log_patch_inventory: no crash with active instance patches") {
-    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    struct Tiny {
+        virtual void f() {}
+        virtual ~Tiny() {}
+    };
     static Tiny obj1, obj2;
     hp::AgentContext ctx("test-inventory-active");
     ctx.patch_instance_vtable(&obj1, 0, (void*)log_inv_hook, 3);
     ctx.patch_instance_vtable(&obj2, 0, (void*)log_inv_hook, 3);
-    hp::log_patch_inventory();  // should log 2 active patches, no crash
+    hp::log_patch_inventory(); // should log 2 active patches, no crash
 }
 
 TEST_CASE("log_patch_inventory: no crash after revert_all") {
-    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    struct Tiny {
+        virtual void f() {}
+        virtual ~Tiny() {}
+    };
     Tiny obj;
     {
         hp::AgentContext ctx("test-inventory-reverted");
         ctx.patch_instance_vtable(&obj, 0, (void*)log_inv_hook, 3);
         ctx.revert_all();
-        hp::log_patch_inventory();  // registry shows deactivated entries — no crash
+        hp::log_patch_inventory(); // registry shows deactivated entries — no crash
     }
 }
 
 TEST_CASE("patch registry: 64 patches accepted") {
-    struct Tiny { virtual void f(){} virtual ~Tiny(){} };
+    struct Tiny {
+        virtual void f() {}
+        virtual ~Tiny() {}
+    };
     static Tiny arr[64];
-    struct H { static void fn(void*) {} };
+    struct H {
+        static void fn(void*) {}
+    };
     hp::AgentContext ctx("test-registry-max");
     for (int i = 0; i < 64; i++) {
         ctx.patch_instance_vtable(&arr[i], 0, (void*)H::fn, 3);
     }
-    CHECK(true);  // no crash = pass
+    CHECK(true); // no crash = pass
 }
 
 #ifdef HP_USE_SPDLOG
@@ -161,7 +172,10 @@ TEST_CASE("AgentContext revert_all logs actual active patch count") {
     logger->set_level(spdlog::level::trace);
     spdlog::register_logger(logger);
 
-    struct Tiny { virtual int f() { return 1; } virtual ~Tiny(){} };
+    struct Tiny {
+        virtual int f() { return 1; }
+        virtual ~Tiny() {}
+    };
     Tiny obj;
     {
         hp::AgentContext ctx("test-revert-count");
@@ -192,7 +206,10 @@ TEST_CASE("log_patch_inventory logs exact 65 active patch count") {
     logger->set_level(spdlog::level::trace);
     spdlog::register_logger(logger);
 
-    struct Tiny { virtual int f() { return 1; } virtual ~Tiny(){} };
+    struct Tiny {
+        virtual int f() { return 1; }
+        virtual ~Tiny() {}
+    };
     static Tiny arr[65];
     {
         hp::AgentContext ctx("test-inventory-65");
@@ -220,7 +237,10 @@ TEST_CASE("log_patch_inventory active counts track revert holes and reuse") {
         spdlog::drop("hotpatch");
     }
 
-    struct Tiny { virtual int f() { return 1; } virtual ~Tiny(){} };
+    struct Tiny {
+        virtual int f() { return 1; }
+        virtual ~Tiny() {}
+    };
     static Tiny arr[4];
 
     // Three separate capture buffers — one per inventory call.

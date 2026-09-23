@@ -30,14 +30,14 @@
 struct Thread;
 using do_thread_fn_t = void (*)(void* self, Thread* thread);
 
-static jvmtiEnv*               g_jvmti  = nullptr;
+static jvmtiEnv* g_jvmti = nullptr;
 static hp::VtablePatch<do_thread_fn_t> g_patch;
-static do_thread_fn_t          g_orig   = nullptr;
+static do_thread_fn_t g_orig = nullptr;
 
 // JavaThread* (eetop value) of the thread that is immune to suspension.
 static std::atomic<uintptr_t> g_immune{0};
-static std::atomic<uint64_t>  g_blocked{0};
-static std::atomic<uint64_t>  g_forwarded{0};
+static std::atomic<uint64_t> g_blocked{0};
+static std::atomic<uint64_t> g_forwarded{0};
 
 // ── replacement ──────────────────────────────────────────────────────────────
 // Handshake closures run in the target thread's context at a safepoint poll.
@@ -45,9 +45,10 @@ static std::atomic<uint64_t>  g_forwarded{0};
 static void replacement_do_thread(void* self, Thread* thread) {
     if ((uintptr_t)thread == g_immune.load(std::memory_order_acquire)) {
         uint64_t n = g_blocked.fetch_add(1, std::memory_order_relaxed) + 1;
-        HP_INFO("suspend-immunity: dropped SuspendThreadHandshake #%lu on immune thread %p — thread keeps running",
+        HP_INFO("suspend-immunity: dropped SuspendThreadHandshake #%lu on immune thread %p — "
+                "thread keeps running",
                 (unsigned long)n, (void*)thread);
-        return;  // handshake "completes" instantly; thread never suspends
+        return; // handshake "completes" instantly; thread never suspends
     }
     g_forwarded.fetch_add(1, std::memory_order_relaxed);
     g_orig(self, thread);
@@ -57,8 +58,11 @@ static void replacement_do_thread(void* self, Thread* thread) {
 
 static void JNICALL n_make_immune(JNIEnv* env, jclass /*cls*/, jthread t) {
     jclass tc = env->GetObjectClass(t);
-    jfieldID fid = env->GetFieldID(tc, "eetop", "J");   // sanctioned field-name access
-    if (!fid) { HP_ERR("suspend-immunity: eetop field not found"); return; }
+    jfieldID fid = env->GetFieldID(tc, "eetop", "J"); // sanctioned field-name access
+    if (!fid) {
+        HP_ERR("suspend-immunity: eetop field not found");
+        return;
+    }
     uintptr_t eetop = (uintptr_t)env->GetLongField(t, fid);
     g_immune.store(eetop, std::memory_order_release);
     HP_INFO("suspend-immunity: thread %p is now immune to JVMTI suspension", (void*)eetop);
@@ -78,14 +82,16 @@ static jint JNICALL n_resume(JNIEnv* /*env*/, jclass /*cls*/, jthread t) {
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("makeImmune"),    const_cast<char*>("(Ljava/lang/Thread;)V"), (void*)n_make_immune    },
-    { const_cast<char*>("clearImmunity"), const_cast<char*>("()V"),                   (void*)n_clear_immunity },
-    { const_cast<char*>("suspendOther"),  const_cast<char*>("(Ljava/lang/Thread;)I"), (void*)n_suspend        },
-    { const_cast<char*>("resumeOther"),   const_cast<char*>("(Ljava/lang/Thread;)I"), (void*)n_resume         },
+    {const_cast<char*>("makeImmune"), const_cast<char*>("(Ljava/lang/Thread;)V"),
+     (void*)n_make_immune},
+    {const_cast<char*>("clearImmunity"), const_cast<char*>("()V"), (void*)n_clear_immunity},
+    {const_cast<char*>("suspendOther"), const_cast<char*>("(Ljava/lang/Thread;)I"),
+     (void*)n_suspend},
+    {const_cast<char*>("resumeOther"), const_cast<char*>("(Ljava/lang/Thread;)I"), (void*)n_resume},
 };
 
 static hp::NativeRegistrar g_natives("LDemo;", kNatives,
-                                     (int)(sizeof(kNatives)/sizeof(kNatives[0])));
+                                     (int)(sizeof(kNatives) / sizeof(kNatives[0])));
 
 static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
     g_natives.on_class_prepare(jvmti, jni, klass);
@@ -105,10 +111,10 @@ static bool patch_slot0_blind(const char* lib, const char* vtable_sym) {
     if (!vtable) return false;
     void** base = (void**)vtable + 2;
     if (!hp::make_writable(base, sizeof(void*))) return false;
-    g_patch.orig            = (do_thread_fn_t)*base;
-    g_patch.slot_ptr        = base;
+    g_patch.orig = (do_thread_fn_t)*base;
+    g_patch.slot_ptr = base;
     g_patch.slot_ptr_saved_ = base;
-    g_patch.repl_           = replacement_do_thread;
+    g_patch.repl_ = replacement_do_thread;
     hp::detail::atomic_store_ptr(base, (void*)replacement_do_thread);
 #ifdef __APPLE__
     hp::restore_protection(base, sizeof(void*), VM_PROT_READ | VM_PROT_EXECUTE);
@@ -123,25 +129,23 @@ static bool patch_slot0_blind(const char* lib, const char* vtable_sym) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
-        return JNI_ERR;
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
     jvmtiCapabilities caps{};
-    caps.can_suspend = 1;   // required for SuspendThread/ResumeThread
+    caps.can_suspend = 1; // required for SuspendThread/ResumeThread
     if (g_jvmti->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
         HP_ERR("suspend-immunity: can_suspend capability refused");
         return JNI_ERR;
     }
 
-    bool patched = g_patch._init(HP_SLOT(SuspendThreadHandshake, do_thread),
-                                  replacement_do_thread);
+    bool patched = g_patch._init(HP_SLOT(SuspendThreadHandshake, do_thread), replacement_do_thread);
 
     if (!patched) {
         // JDK >= 26 renamed the class.
         HP_INFO("suspend-immunity: SuspendThreadHandshake symbol missing — "
                 "trying JDK>=26 SuspendThreadHandshakeClosure");
-        patched = g_patch._init(HP_SLOT(SuspendThreadHandshakeClosure, do_thread),
-                                 replacement_do_thread);
+        patched =
+            g_patch._init(HP_SLOT(SuspendThreadHandshakeClosure, do_thread), replacement_do_thread);
 
         if (!patched) {
             // JDK 28 defines do_thread inline; method symbol may be absent.
@@ -168,6 +172,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
 
-    HP_INFO("suspend-immunity: SuspendThreadHandshake::do_thread patched — selective immunity active");
+    HP_INFO(
+        "suspend-immunity: SuspendThreadHandshake::do_thread patched — selective immunity active");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

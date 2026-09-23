@@ -14,10 +14,10 @@
 
 #include <atomic>
 
-using doit_fn_t = void(*)(void* self);
+using doit_fn_t = void (*)(void* self);
 
 static hp::AgentContext g_ctx("thread-dump-spy");
-static doit_fn_t        g_orig = nullptr;
+static doit_fn_t g_orig = nullptr;
 static std::atomic<int> g_count{0};
 
 static void replacement_doit(void* self) {
@@ -29,8 +29,7 @@ static void replacement_doit(void* self) {
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
     g_ctx.revert_all();
-    HP_INFO("thread-dump-spy: %d thread dump(s) observed; patch reverted",
-            g_count.load());
+    HP_INFO("thread-dump-spy: %d thread dump(s) observed; patch reverted", g_count.load());
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
@@ -42,11 +41,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable<doit_fn_t>(
-        VM_THREADDUMP_DOIT.lib,
-        VM_THREADDUMP_DOIT.vtable_sym,
-        VM_THREADDUMP_DOIT.method_sym,
-        replacement_doit);
+    auto& p = g_ctx.patch_vtable<doit_fn_t>(VM_THREADDUMP_DOIT.lib, VM_THREADDUMP_DOIT.vtable_sym,
+                                            VM_THREADDUMP_DOIT.method_sym, replacement_doit);
     if (!g_ctx.ok()) {
         HP_ERR("thread-dump-spy: vtable patch failed");
         return JNI_ERR;
@@ -59,6 +55,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("thread-dump-spy: VM_ThreadDump::doit patched at slot 0");
-    HP_INFO("thread-dump-spy: jstack, jcmd Thread.print, and ThreadMXBean.dumpAllThreads all monitored");
+    HP_INFO("thread-dump-spy: jstack, jcmd Thread.print, and ThreadMXBean.dumpAllThreads all "
+            "monitored");
     return JNI_OK;
+}
+
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

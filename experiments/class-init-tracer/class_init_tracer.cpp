@@ -19,7 +19,7 @@
 #include <string>
 #include <time.h>
 
-static jvmtiEnv*             g_jvmti = nullptr;
+static jvmtiEnv* g_jvmti = nullptr;
 static std::atomic<uint64_t> g_loaded{0};
 static std::atomic<uint64_t> g_prepared{0};
 static std::atomic<uint64_t> g_first_prepare_ms{0};
@@ -44,18 +44,16 @@ static jstring JNICALL n_class_init_summary(JNIEnv* env, jclass) {
     uint64_t last = g_last_prepare_ms.load(std::memory_order_relaxed);
     uint64_t window = (first && last && last >= first) ? (last - first) : 0;
 
-    std::string s =
-        "loaded=" + std::to_string(loaded) +
-        " prepared=" + std::to_string(prepared) +
-        " firstPrepareMs=" + std::to_string(first) +
-        " lastPrepareMs=" + std::to_string(last) +
-        " prepareWindowMs=" + std::to_string(window) +
-        " mode=observe-only";
+    std::string s = "loaded=" + std::to_string(loaded) + " prepared=" + std::to_string(prepared) +
+                    " firstPrepareMs=" + std::to_string(first) +
+                    " lastPrepareMs=" + std::to_string(last) +
+                    " prepareWindowMs=" + std::to_string(window) + " mode=observe-only";
     return env->NewStringUTF(s.c_str());
 }
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("classInitSummary"), const_cast<char*>("()Ljava/lang/String;"), (void*)n_class_init_summary },
+    {const_cast<char*>("classInitSummary"), const_cast<char*>("()Ljava/lang/String;"),
+     (void*)n_class_init_summary},
 };
 
 static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv* env, jthread) {
@@ -104,4 +102,7 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*)
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return JNI_OK;
+}
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

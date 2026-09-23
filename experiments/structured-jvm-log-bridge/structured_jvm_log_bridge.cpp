@@ -51,9 +51,7 @@ static std::atomic<uint64_t> g_unstructured{0};
 static jclass g_demo_class = nullptr;
 static jmethodID g_emit_method = nullptr;
 
-static bool parse_xlog(const char* str, size_t len,
-                       std::string& out_level,
-                       std::string& out_area,
+static bool parse_xlog(const char* str, size_t len, std::string& out_level, std::string& out_area,
                        std::string& out_message) {
     if (!str || len == 0 || str[0] != '[') return false;
 
@@ -68,7 +66,8 @@ static bool parse_xlog(const char* str, size_t len,
         p = close + 1;
     }
     if (found < 3) return false;
-    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
 
     out_level = fields[1];
     out_area = fields[2];
@@ -103,18 +102,28 @@ static void hooked_write(void* self, const char* str, size_t len) {
     g_orig_write(self, str, len);
 }
 
-static jlong JNICALL n_seen(JNIEnv*, jclass) { return (jlong)g_seen.load(std::memory_order_relaxed); }
-static jlong JNICALL n_dropped(JNIEnv*, jclass) { return (jlong)g_dropped.load(std::memory_order_relaxed); }
-static jlong JNICALL n_emitted(JNIEnv*, jclass) { return (jlong)g_emitted.load(std::memory_order_relaxed); }
-static jlong JNICALL n_structured(JNIEnv*, jclass) { return (jlong)g_structured.load(std::memory_order_relaxed); }
-static jlong JNICALL n_unstructured(JNIEnv*, jclass) { return (jlong)g_unstructured.load(std::memory_order_relaxed); }
+static jlong JNICALL n_seen(JNIEnv*, jclass) {
+    return (jlong)g_seen.load(std::memory_order_relaxed);
+}
+static jlong JNICALL n_dropped(JNIEnv*, jclass) {
+    return (jlong)g_dropped.load(std::memory_order_relaxed);
+}
+static jlong JNICALL n_emitted(JNIEnv*, jclass) {
+    return (jlong)g_emitted.load(std::memory_order_relaxed);
+}
+static jlong JNICALL n_structured(JNIEnv*, jclass) {
+    return (jlong)g_structured.load(std::memory_order_relaxed);
+}
+static jlong JNICALL n_unstructured(JNIEnv*, jclass) {
+    return (jlong)g_unstructured.load(std::memory_order_relaxed);
+}
 
 static const JNINativeMethod kNatives[] = {
-    { const_cast<char*>("seenCount"), const_cast<char*>("()J"), (void*)n_seen },
-    { const_cast<char*>("droppedCount"), const_cast<char*>("()J"), (void*)n_dropped },
-    { const_cast<char*>("emittedCount"), const_cast<char*>("()J"), (void*)n_emitted },
-    { const_cast<char*>("structuredCount"), const_cast<char*>("()J"), (void*)n_structured },
-    { const_cast<char*>("unstructuredCount"), const_cast<char*>("()J"), (void*)n_unstructured },
+    {const_cast<char*>("seenCount"), const_cast<char*>("()J"), (void*)n_seen},
+    {const_cast<char*>("droppedCount"), const_cast<char*>("()J"), (void*)n_dropped},
+    {const_cast<char*>("emittedCount"), const_cast<char*>("()J"), (void*)n_emitted},
+    {const_cast<char*>("structuredCount"), const_cast<char*>("()J"), (void*)n_structured},
+    {const_cast<char*>("unstructuredCount"), const_cast<char*>("()J"), (void*)n_unstructured},
 };
 
 static size_t drain_buffer(JNIEnv* env) {
@@ -184,7 +193,8 @@ static bool install_patch() {
     g_patch.patch_slot(HP_SLOT(defaultStream, write), (void*)hooked_write);
     g_patch.commit(stream);
     g_installed.store(true, std::memory_order_release);
-    HP_INFO("structured-jvm-log-bridge: installed on _tty slot=%d orig=%p", slot, (void*)g_orig_write);
+    HP_INFO("structured-jvm-log-bridge: installed on _tty slot=%d orig=%p", slot,
+            (void*)g_orig_write);
     return true;
 }
 
@@ -217,7 +227,8 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* env, jthread, jclass kla
 
     env->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
     g_demo_class = (jclass)env->NewGlobalRef(klass);
-    g_emit_method = env->GetStaticMethodID(klass, "recordLog", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+    g_emit_method = env->GetStaticMethodID(
+        klass, "recordLog", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     if (!g_emit_method) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         HP_ERR("structured-jvm-log-bridge: Demo.recordLog not found");
@@ -231,11 +242,10 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv* env) {
         g_demo_class = nullptr;
     }
     g_emit_method = nullptr;
-    HP_INFO("structured-jvm-log-bridge: reverted on VMDeath (seen=%llu emitted=%llu dropped=%llu structured=%llu unstructured=%llu)",
-            (unsigned long long)g_seen.load(),
-            (unsigned long long)g_emitted.load(),
-            (unsigned long long)g_dropped.load(),
-            (unsigned long long)g_structured.load(),
+    HP_INFO("structured-jvm-log-bridge: reverted on VMDeath (seen=%llu emitted=%llu dropped=%llu "
+            "structured=%llu unstructured=%llu)",
+            (unsigned long long)g_seen.load(), (unsigned long long)g_emitted.load(),
+            (unsigned long long)g_dropped.load(), (unsigned long long)g_structured.load(),
             (unsigned long long)g_unstructured.load());
 }
 

@@ -65,6 +65,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <atomic>
 #include <stdint.h>
 #include <pthread.h>
 
@@ -76,14 +77,14 @@
 // Global state
 // ---------------------------------------------------------------------------
 
-static jvmtiEnv*   g_jvmti = nullptr;
+static jvmtiEnv* g_jvmti = nullptr;
 
 // SafepointMechanism statics
-static uintptr_t*  g_poll_page_armed    = nullptr;
-static uintptr_t*  g_poll_page_disarmed = nullptr;
-static uintptr_t*  g_poll_word_armed    = nullptr;
-static uintptr_t*  g_poll_word_disarmed = nullptr;
-static uintptr_t** g_polling_page       = nullptr;
+static uintptr_t* g_poll_page_armed = nullptr;
+static uintptr_t* g_poll_page_disarmed = nullptr;
+static uintptr_t* g_poll_word_armed = nullptr;
+static uintptr_t* g_poll_word_disarmed = nullptr;
+static uintptr_t** g_polling_page = nullptr;
 
 // SafepointSynchronize::_state
 // enum SynchronizeState { _not_synchronized=0, _synchronizing=1, _synchronized=2 }
@@ -132,8 +133,8 @@ static void my_doit_impl(void* self) {
     fprintf(stderr, "safepoint_hijack: doit() running on VMThread!\n");
     if (g_sp_state) {
         int s = *g_sp_state;
-        fprintf(stderr, "safepoint_hijack:   SafepointSynchronize::_state = %d (%s)\n",
-                s, sp_state_name(s));
+        fprintf(stderr, "safepoint_hijack:   SafepointSynchronize::_state = %d (%s)\n", s,
+                sp_state_name(s));
     }
     if (g_poll_page_armed) {
         fprintf(stderr, "safepoint_hijack:   poll_page_armed    = 0x%llx\n",
@@ -173,12 +174,12 @@ static int my_type_impl(void* self) {
 // Strategy: copy the base __ZTV12VM_Operation vtable and patch slots 5 and 7.
 
 struct MyVMOp {
-    void** vtable_ptr;          // offset 0: C++ vptr
-    void*  calling_thread;      // offset 8: _calling_thread
+    void** vtable_ptr;    // offset 0: C++ vptr
+    void* calling_thread; // offset 8: _calling_thread
 };
 
-static void** g_base_vtable = nullptr;   // __ZTV12VM_Operation + 2 (skip offset/rtti)
-static void*  g_my_vtable[20] = {};     // our patched copy
+static void** g_base_vtable = nullptr; // __ZTV12VM_Operation + 2 (skip offset/rtti)
+static void* g_my_vtable[20] = {};     // our patched copy
 static MyVMOp g_my_op = {};
 
 static bool build_vm_op() {
@@ -250,8 +251,8 @@ static bool build_vm_op() {
     }
 
     // Build the operation object
-    g_my_op.vtable_ptr     = g_my_vtable;
-    g_my_op.calling_thread = nullptr;  // execute() sets this
+    g_my_op.vtable_ptr = g_my_vtable;
+    g_my_op.calling_thread = nullptr; // execute() sets this
 
     fprintf(stderr, "safepoint_hijack: VM_Operation built — vtable @ %p, doit=%p type=%p\n",
             g_my_vtable, g_my_vtable[3], g_my_vtable[5]);
@@ -266,7 +267,7 @@ static bool build_vm_op() {
 
 #if SP_MODE == 2
 
-static uintptr_t g_saved_armed    = 0;
+static uintptr_t g_saved_armed = 0;
 static uintptr_t g_saved_disarmed = 0;
 
 static void swap_poll_values() {
@@ -274,24 +275,24 @@ static void swap_poll_values() {
         fprintf(stderr, "safepoint_hijack: poll_page symbols not found, cannot swap\n");
         return;
     }
-    g_saved_armed    = *g_poll_page_armed;
+    g_saved_armed = *g_poll_page_armed;
     g_saved_disarmed = *g_poll_page_disarmed;
     fprintf(stderr, "safepoint_hijack: MODE 2 — swapping poll_page values:\n");
-    fprintf(stderr, "  armed    was 0x%llx → now 0x%llx\n",
-            (unsigned long long)g_saved_armed, (unsigned long long)g_saved_disarmed);
-    fprintf(stderr, "  disarmed was 0x%llx → now 0x%llx\n",
-            (unsigned long long)g_saved_disarmed, (unsigned long long)g_saved_armed);
-    *g_poll_page_armed    = g_saved_disarmed;
+    fprintf(stderr, "  armed    was 0x%llx → now 0x%llx\n", (unsigned long long)g_saved_armed,
+            (unsigned long long)g_saved_disarmed);
+    fprintf(stderr, "  disarmed was 0x%llx → now 0x%llx\n", (unsigned long long)g_saved_disarmed,
+            (unsigned long long)g_saved_armed);
+    *g_poll_page_armed = g_saved_disarmed;
     *g_poll_page_disarmed = g_saved_armed;
-    __sync_synchronize();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     fprintf(stderr, "safepoint_hijack: swap complete — safepoint polling inverted!\n");
 }
 
 static void restore_poll_values() {
     if (!g_poll_page_armed) return;
-    *g_poll_page_armed    = g_saved_armed;
+    *g_poll_page_armed = g_saved_armed;
     *g_poll_page_disarmed = g_saved_disarmed;
-    __sync_synchronize();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     fprintf(stderr, "safepoint_hijack: MODE 2 — poll values restored\n");
 }
 
@@ -303,45 +304,37 @@ static void restore_poll_values() {
 
 static void load_symbols() {
     // SafepointMechanism static fields — in __DATA (writable, no mprotect needed)
-    g_poll_page_armed = (uintptr_t*)hp::find_symbol(
-        "libjvm", "_ZN18SafepointMechanism22_poll_page_armed_valueE");
+    g_poll_page_armed =
+        (uintptr_t*)hp::find_symbol("libjvm", "_ZN18SafepointMechanism22_poll_page_armed_valueE");
     g_poll_page_disarmed = (uintptr_t*)hp::find_symbol(
         "libjvm", "_ZN18SafepointMechanism25_poll_page_disarmed_valueE");
-    g_poll_word_armed = (uintptr_t*)hp::find_symbol(
-        "libjvm", "_ZN18SafepointMechanism22_poll_word_armed_valueE");
+    g_poll_word_armed =
+        (uintptr_t*)hp::find_symbol("libjvm", "_ZN18SafepointMechanism22_poll_word_armed_valueE");
     g_poll_word_disarmed = (uintptr_t*)hp::find_symbol(
         "libjvm", "_ZN18SafepointMechanism25_poll_word_disarmed_valueE");
-    g_polling_page = (uintptr_t**)hp::find_symbol(
-        "libjvm", "_ZN18SafepointMechanism13_polling_pageE");
+    g_polling_page =
+        (uintptr_t**)hp::find_symbol("libjvm", "_ZN18SafepointMechanism13_polling_pageE");
 
     // SafepointSynchronize::_state
-    g_sp_state = (volatile int*)hp::find_symbol(
-        "libjvm", "_ZN20SafepointSynchronize6_stateE");
+    g_sp_state = (volatile int*)hp::find_symbol("libjvm", "_ZN20SafepointSynchronize6_stateE");
 
     // VMThread::execute
-    g_vmthread_execute = (vmthread_execute_fn)hp::find_symbol(
-        "libjvm", "_ZN8VMThread7executeEP12VM_Operation");
+    g_vmthread_execute =
+        (vmthread_execute_fn)hp::find_symbol("libjvm", "_ZN8VMThread7executeEP12VM_Operation");
 
     fprintf(stderr, "safepoint_hijack: symbols loaded:\n");
-    fprintf(stderr, "  poll_page_armed    @ %p = 0x%llx\n",
-            g_poll_page_armed,
+    fprintf(stderr, "  poll_page_armed    @ %p = 0x%llx\n", g_poll_page_armed,
             g_poll_page_armed ? (unsigned long long)*g_poll_page_armed : 0ULL);
-    fprintf(stderr, "  poll_page_disarmed @ %p = 0x%llx\n",
-            g_poll_page_disarmed,
+    fprintf(stderr, "  poll_page_disarmed @ %p = 0x%llx\n", g_poll_page_disarmed,
             g_poll_page_disarmed ? (unsigned long long)*g_poll_page_disarmed : 0ULL);
-    fprintf(stderr, "  poll_word_armed    @ %p = 0x%llx\n",
-            g_poll_word_armed,
+    fprintf(stderr, "  poll_word_armed    @ %p = 0x%llx\n", g_poll_word_armed,
             g_poll_word_armed ? (unsigned long long)*g_poll_word_armed : 0ULL);
-    fprintf(stderr, "  poll_word_disarmed @ %p = 0x%llx\n",
-            g_poll_word_disarmed,
+    fprintf(stderr, "  poll_word_disarmed @ %p = 0x%llx\n", g_poll_word_disarmed,
             g_poll_word_disarmed ? (unsigned long long)*g_poll_word_disarmed : 0ULL);
-    fprintf(stderr, "  polling_page       @ %p → %p\n",
-            g_polling_page,
+    fprintf(stderr, "  polling_page       @ %p → %p\n", g_polling_page,
             g_polling_page ? (void*)*g_polling_page : nullptr);
-    fprintf(stderr, "  _state             @ %p = %d (%s)\n",
-            g_sp_state,
-            g_sp_state ? *g_sp_state : -1,
-            g_sp_state ? sp_state_name(*g_sp_state) : "?");
+    fprintf(stderr, "  _state             @ %p = %d (%s)\n", g_sp_state,
+            g_sp_state ? *g_sp_state : -1, g_sp_state ? sp_state_name(*g_sp_state) : "?");
     fprintf(stderr, "  VMThread::execute  @ %p\n", (void*)g_vmthread_execute);
 }
 
@@ -373,8 +366,8 @@ static void JNICALL cb_vm_init(jvmtiEnv* jvmti, JNIEnv* env, jthread thread) {
     g_vmthread_execute(&g_my_op);
     fprintf(stderr, "safepoint_hijack: VMThread::execute returned — safepoint complete\n");
     if (g_sp_state) {
-        fprintf(stderr, "safepoint_hijack: _state after safepoint = %d (%s)\n",
-                *g_sp_state, sp_state_name(*g_sp_state));
+        fprintf(stderr, "safepoint_hijack: _state after safepoint = %d (%s)\n", *g_sp_state,
+                sp_state_name(*g_sp_state));
     }
 #endif
 
@@ -400,8 +393,7 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 // ---------------------------------------------------------------------------
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
-    fprintf(stderr, "safepoint_hijack: Agent_OnLoad (pid=%d, mode=%d)\n",
-            (int)getpid(), SP_MODE);
+    fprintf(stderr, "safepoint_hijack: Agent_OnLoad (pid=%d, mode=%d)\n", (int)getpid(), SP_MODE);
 
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
         fprintf(stderr, "safepoint_hijack: GetEnv failed\n");
@@ -409,10 +401,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
     }
 
     jvmtiEventCallbacks cbs = {};
-    cbs.VMInit  = cb_vm_init;
+    cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
     g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT,  nullptr);
+    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     return JNI_OK;
