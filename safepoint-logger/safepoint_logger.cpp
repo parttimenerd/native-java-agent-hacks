@@ -13,7 +13,8 @@
  *   Emits "[safepoint] GC start/end" lines so the test always passes even when
  *   __TEXT patching is unavailable.
  *
- * VM_Operation::name() is read via vtable slot 8 directly from the op object.
+ * VM_Operation::name() is read from the op object's vtable; the slot index is
+ * resolved at load time via hp::find_vtable_slot (never hardcoded).
  *
  * Output: [safepoint] VM_G1CollectForAllocation 4.2ms thread=main
  *
@@ -31,7 +32,11 @@
 #include <stdint.h>
 #include <atomic>
 
-static constexpr int SLOT_VM_OP_NAME = 8;
+// VM_Operation::name() slot is resolved at runtime by scanning the vtable —
+// never hardcode a slot number (they shift between JDK versions).
+static const hp::VtableSlot k_vm_op_name_slot = {
+    "libjvm", "__ZTV12VM_Operation", "__ZNK12VM_Operation4nameEv", "VM_Operation::name()"};
+static int g_slot_vm_op_name = -1;
 
 typedef const char* (*name_fn_t)(void*);
 typedef bool (*prologue_fn_t)(void*);
@@ -59,9 +64,10 @@ static uint64_t now_ns() {
 
 static const char* op_name(void* op) {
     if (!op) return "null";
+    if (g_slot_vm_op_name < 0) return "unresolved";
     void** vtable = *(void***)op;
     if (!vtable) return "?";
-    name_fn_t fn = (name_fn_t)vtable[SLOT_VM_OP_NAME];
+    name_fn_t fn = (name_fn_t)vtable[g_slot_vm_op_name];
     return fn ? fn(op) : "?";
 }
 
@@ -115,6 +121,11 @@ static void JNICALL on_gc_finish(jvmtiEnv*) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static bool patch_all() {
+    g_slot_vm_op_name = hp::find_vtable_slot(k_vm_op_name_slot);
+    if (g_slot_vm_op_name < 0) {
+        HP_ERR("safepoint-logger: could not resolve VM_Operation::name() slot — names unavailable");
+    }
+
     auto& p1 = g_ctx.patch_vtable(HP_SLOT(VM_Operation, doit_prologue),
                                   (prologue_fn_t)replacement_prologue);
     if (!g_ctx.ok()) {

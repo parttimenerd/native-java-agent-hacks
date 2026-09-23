@@ -20,7 +20,7 @@ test: libheap_watermark_cmd.$(LIB_EXT) Demo.class
 	printf '%s\n' "$$output" | head -60; \
 	printf '%s\n' "$$output" | grep -Eq 'patched [0-9]+ vtables'; \
 	printf '%s\n' "$$output" | grep -q 'FIRING #1'; \
-	printf '%s\n' "$$output" | grep -q 'ALERT: heap at'; \
+	printf '%s\n' "$$output" | grep -Eq 'ALERT: heap at [0-9]+% used'; \
 	printf '%s\n' "$$output" | grep -q 'Demo done.'
 
 # Show the fullgc=1 path

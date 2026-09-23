@@ -37,8 +37,16 @@
 // ── heap vtable helpers ──────────────────────────────────────────────────────
 using heap_size_fn_t = size_t (*)(const void* heap);
 
-static const int SLOT_USED = 12;     // CollectedHeap::used()     — SapMachine 25 aarch64
-static const int SLOT_CAPACITY = 11; // CollectedHeap::capacity() — SapMachine 25 aarch64
+// CollectedHeap::used()/capacity() slot indices are resolved at runtime by
+// scanning a concrete heap vtable (override slots keep the same index in all
+// subclasses) — never hardcode slot numbers.
+static const hp::VtableSlot k_slot_used = {
+    "libjvm", "__ZTV15G1CollectedHeap", "__ZNK15G1CollectedHeap4usedEv", "CollectedHeap::used()"};
+static const hp::VtableSlot k_slot_capacity = {"libjvm", "__ZTV15G1CollectedHeap",
+                                               "__ZNK15G1CollectedHeap8capacityEv",
+                                               "CollectedHeap::capacity()"};
+static int g_slot_used = -1;
+static int g_slot_capacity = -1;
 
 // ── VM_GC_Operation object layout ───────────────────────────────────────────
 struct VMGCOpView {
@@ -145,12 +153,13 @@ static jmethodID g_fire_mid = nullptr;  // fire(IDJJ)V
 // ── heap reading ──────────────────────────────────────────────────────────────
 static bool read_heap_usage(double* pct, size_t* used, size_t* cap) {
     if (!g_heap_ptr) return false;
+    if (g_slot_used < 0 || g_slot_capacity < 0) return false; // slots not resolved
     void* heap = *g_heap_ptr;
     if (!heap) return false;
     void** vptr = *(void***)heap;
     if (!vptr) return false;
-    size_t u = ((heap_size_fn_t)vptr[SLOT_USED])(heap);
-    size_t c = ((heap_size_fn_t)vptr[SLOT_CAPACITY])(heap);
+    size_t u = ((heap_size_fn_t)vptr[g_slot_used])(heap);
+    size_t c = ((heap_size_fn_t)vptr[g_slot_capacity])(heap);
     if (c == 0) return false;
     *used = u;
     *cap = c;
@@ -406,6 +415,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_heap_ptr = (void**)hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
     if (!g_heap_ptr) {
         HP_ERR("heap-watermark-hooks: Universe::_collectedHeap not found");
+        return 1;
+    }
+
+    g_slot_used = hp::find_vtable_slot(k_slot_used);
+    g_slot_capacity = hp::find_vtable_slot(k_slot_capacity);
+    if (g_slot_used < 0 || g_slot_capacity < 0) {
+        HP_ERR("heap-watermark-hooks: could not resolve used()/capacity() vtable slots — "
+               "watermark checks disabled");
         return 1;
     }
 

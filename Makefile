@@ -50,8 +50,10 @@ gc-toggle thread-hider thread-namer tty-hijack npe-stub gc-disabler hotpatch saf
 # clang-format / clang-tidy PyPI wheels). To use Homebrew LLVM locally:
 #   make format-check tidy CLANG_FORMAT=/opt/homebrew/opt/llvm/bin/clang-format \
 #                          CLANG_TIDY=/opt/homebrew/opt/llvm/bin/clang-tidy
-CLANG_FORMAT ?= clang-format
-CLANG_TIDY   ?= clang-tidy
+# Resolve from PATH if present, otherwise fall back to the Homebrew LLVM prefix
+# (matches the documented local setup: brew install llvm, no PATH entry).
+CLANG_FORMAT ?= $(shell command -v clang-format 2>/dev/null || echo /opt/homebrew/opt/llvm/bin/clang-format)
+CLANG_TIDY   ?= $(shell command -v clang-tidy 2>/dev/null || echo /opt/homebrew/opt/llvm/bin/clang-tidy)
 
 include common.mk
 
