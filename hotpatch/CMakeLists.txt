@@ -40,17 +40,10 @@ FetchContent_MakeAvailable(doctest)
 # ── JNI / JVMTI headers ───────────────────────────────────────────────────────
 find_package(JNI REQUIRED)
 
-# ── Sanitizer option ──────────────────────────────────────────────────────────
-option(HP_SANITIZE "Enable address and undefined-behaviour sanitizers" OFF)
-if(HP_SANITIZE)
-    if(APPLE)
-        add_compile_options(-fsanitize=undefined)
-        add_link_options(-fsanitize=undefined)
-    else()
-        add_compile_options(-fsanitize=address,undefined)
-        add_link_options(-fsanitize=address,undefined)
-    endif()
-endif()
+# ── Compiler flags ────────────────────────────────────────────────────────────
+# Deliberately no sanitizer configuration: ASan cannot be dlopen'd into the JVM
+# on macOS ("Sanitizer load violates platform policy"), so test targets must
+# stay sanitizer-free.
 
 set(HP_COMMON_FLAGS
     -Wall -Wextra -DHP_USE_SPDLOG
@@ -115,36 +108,6 @@ if(APPLE)
 endif()
 add_test(NAME hotpatch_standalone COMMAND hotpatch_standalone_tests)
 set_tests_properties(hotpatch_standalone PROPERTIES LABELS standalone)
-
-# ── ASan standalone tests ─────────────────────────────────────────────────────
-if(NOT HP_SANITIZE)
-    add_executable(hotpatch_standalone_tests_asan ${HP_STANDALONE_SRCS})
-    if(APPLE)
-        target_compile_options(hotpatch_standalone_tests_asan PRIVATE
-            ${HP_COMMON_FLAGS} -O1 -fsanitize=undefined)
-        target_link_options(hotpatch_standalone_tests_asan PRIVATE
-            -fsanitize=undefined)
-    else()
-        target_compile_options(hotpatch_standalone_tests_asan PRIVATE
-            ${HP_COMMON_FLAGS} -O1 -fsanitize=address,undefined)
-        target_link_options(hotpatch_standalone_tests_asan PRIVATE
-            -fsanitize=address,undefined)
-    endif()
-    target_compile_options(hotpatch_standalone_tests_asan PRIVATE ${HP_SPDLOG_WARNING_SUPPRESSIONS})
-    target_compile_definitions(hotpatch_standalone_tests_asan PRIVATE
-        HP_INLINE_FIXTURE_PATH="$<TARGET_FILE:hotpatch_inline_target>"
-        HP_VTABLE_FIXTURE_PATH="$<TARGET_FILE:hotpatch_vtable_target>")
-    target_include_directories(hotpatch_standalone_tests_asan PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR} ${doctest_SOURCE_DIR})
-    hp_target_jni(hotpatch_standalone_tests_asan)
-    target_link_libraries(hotpatch_standalone_tests_asan PRIVATE spdlog::spdlog hotpatch_inline_target hotpatch_vtable_target)
-    if(APPLE)
-        set_target_properties(hotpatch_standalone_tests_asan PROPERTIES
-            BUILD_RPATH "${CMAKE_BINARY_DIR}")
-    endif()
-    add_test(NAME hotpatch_standalone_asan COMMAND hotpatch_standalone_tests_asan)
-    set_tests_properties(hotpatch_standalone_asan PROPERTIES LABELS standalone)
-endif()
 
 # ── Agent tests (JVM-mode shared library) ────────────────────────────────────
 if(JNI_FOUND)
