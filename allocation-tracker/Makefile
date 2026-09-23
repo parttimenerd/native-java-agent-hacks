@@ -10,7 +10,11 @@ Demo.class: Demo.java
 	javac Demo.java
 
 test: liballocation_tracker.dylib Demo.class
-	java -agentpath:$(CURDIR)/liballocation_tracker.dylib -cp . Demo 2>&1 | head -50
+	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/liballocation_tracker.dylib -cp . Demo 2>&1); \
+	printf '%s\n' "$$output" | head -50; \
+	printf '%s\n' "$$output" | grep -q 'successfully patched G1CollectedHeap::mem_allocate()'; \
+	printf '%s\n' "$$output" | grep -q 'allocation_tracker statistics:'; \
+	printf '%s\n' "$$output" | grep -q 'PASS: allocation-tracker demo completed'
 
 check: test
 	@echo "PASS: allocation-tracker"

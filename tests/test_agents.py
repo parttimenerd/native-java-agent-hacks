@@ -8,6 +8,7 @@ import subprocess
 import os
 import glob
 import platform
+import re
 from pathlib import Path
 import pytest
 
@@ -606,3 +607,147 @@ def test_heap_watermark_hooks_parallel_gc():
     assert code == 0,           f"Parallel demo exited {code}:\n{out}"
     assert "DEMO-PASS" in out,  f"Expected DEMO-PASS with ParallelGC:\n{out}"
     assert "patched" in out,    f"Expected vtable patch log with ParallelGC:\n{out}"
+
+
+# ── Behavior tests for agents previously covered by build-only checks ────────
+
+
+def _run_agent_demo(dir_name, class_name, extra_java=None, agent_opts="", timeout=90):
+    """Run an agent demo: java -agentpath:<agent>[=opts] -cp <dir> <class>."""
+    lib = agent(dir_name)
+    cp = f"{REPO}/{dir_name}"
+    cmd = ["java", f"-agentpath:{lib}{agent_opts}"]
+    cmd += extra_java or []
+    cmd += ["-cp", cp, class_name]
+    return run(cmd, timeout=timeout)
+
+
+def test_allocation_tracker_prints_stats():
+    out, code = _run_agent_demo("allocation-tracker", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "successfully patched G1CollectedHeap::mem_allocate()" in out, \
+        f"Expected mem_allocate patch confirmation:\n{out}"
+    assert "allocation_tracker statistics:" in out, f"Missing stats dump:\n{out}"
+    assert "PASS: allocation-tracker demo completed" in out, out
+
+
+def test_output_capturer_counts_writes():
+    out, code = _run_agent_demo("output-capturer", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "output_capturer: loaded" in out, f"Missing load log:\n{out}"
+    assert re.search(r"output_capturer: \d+ write calls, \d+ bytes total", out), \
+        f"Missing write counters:\n{out}"
+    assert "PASS: output-capturer demo completed" in out, out
+
+
+def test_thread_activity_logger_tracks_lifecycle():
+    out, code = _run_agent_demo("thread-activity-logger", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "loaded and tracking thread lifecycle" in out, f"Missing load log:\n{out}"
+    assert re.search(r"thread_activity_logger: thread started '", out), \
+        f"Expected at least one thread-start log:\n{out}"
+    assert "PASS: thread-activity-logger demo completed" in out, out
+
+
+def test_vm_operation_logger_logs_histogram():
+    out, code = _run_agent_demo("vm-operation-logger", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "patched VM_Operation::name()" in out, f"Missing patch log:\n{out}"
+    assert "VM operations executed" in out, f"Missing op count:\n{out}"
+    assert "breakdown by type:" in out, f"Missing histogram:\n{out}"
+    assert "PASS: vm-operation-logger demo completed" in out, out
+
+
+def test_explicit_gc_rate_limiter_blocks_rapid_jcmds():
+    """Demo fires several `jcmd GC.run` within the cooldown — some must be blocked."""
+    out, code = _run_agent_demo("experiments/explicit-gc-rate-limiter", "Demo",
+                          agent_opts="=cooldown_ms=4000", timeout=120)
+    assert code == 0, f"demo exited {code}:\n{out}"
+    m = re.search(r"RATE-LIMITER allowed=(\d+) blocked=(\d+)", out)
+    assert m, f"Missing RATE-LIMITER summary:\n{out}"
+    assert int(m.group(1)) >= 1, f"Expected at least one allowed GC:\n{out}"
+    assert int(m.group(2)) >= 1, f"Expected at least one blocked GC:\n{out}"
+    assert re.search(r"patch reverted on VMDeath \(allowed=\d+ blocked=\d+\)", out), \
+        f"Missing VMDeath revert log:\n{out}"
+
+
+def test_heap_dump_hijack_suppresses_real_dump():
+    out, code = _run_agent_demo("experiments/heap-dump-hijack", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "HeapDumpDCmd::execute patched" in out, f"Missing patch log:\n{out}"
+    assert re.search(r"intercepted GC\.heap_dump request #\d+", out), \
+        f"Expected at least one interception:\n{out}"
+    assert "wrote fake HPROF header" in out, f"Fake dump not written:\n{out}"
+    assert re.search(r"\d+ dump\(s\) intercepted; patch reverted", out), \
+        f"Missing VMDeath summary:\n{out}"
+    assert "Demo done." in out, out
+
+
+def test_jfr_throttle_override_patches_and_reverts():
+    out, code = _run_agent_demo("experiments/jfr-throttle-override", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "jfr-throttle-override: JfrEventThrottler::next_window_params" in out, \
+        f"Missing patch log:\n{out}"
+    assert re.search(r"\d+ window boundaries intercepted; patch reverted", out), \
+        f"Missing VMDeath revert log:\n{out}"
+    assert "Demo done." in out, out
+
+
+def test_jit_logger_sees_c2_compilations():
+    out, code = _run_agent_demo(
+        "experiments/jit-logger", "Demo",
+        extra_java=["-XX:+TieredCompilation", "-XX:CompileThreshold=100"])
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "jit-logger: C2Compiler::compile_method patched at slot 4" in out, \
+        f"Missing patch log:\n{out}"
+    assert re.search(r"#\d+\s+bci=\d+", out), \
+        f"Expected at least one compilation entry:\n{out}"
+    m = re.search(r"(\d+) compilations observed; patch reverted", out)
+    assert m and int(m.group(1)) >= 1, f"Missing compile counter:\n{out}"
+
+
+def test_memory_pool_faker_deflates_eden_stats():
+    out, code = _run_agent_demo("experiments/memory-pool-faker", "Demo",
+                          extra_java=["-XX:+UseG1GC"])
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "memory-pool-faker: G1EdenPool::get_memory_usage patched at slot 4" in out, \
+        f"Missing patch log:\n{out}"
+    m = re.search(r"(\d+) get_memory_usage calls intercepted; patch reverted", out)
+    assert m and int(m.group(1)) >= 1, f"Missing intercept counter:\n{out}"
+    assert "Demo done." in out, out
+
+
+def test_thread_dump_spy_observes_dumps():
+    out, code = _run_agent_demo("experiments/thread-dump-spy", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "thread-dump-spy: VM_ThreadDump::doit patched at slot 0" in out, \
+        f"Missing patch log:\n{out}"
+    assert re.search(r"VM_ThreadDump::doit\(\) #\d+", out), \
+        f"Expected at least one live dump observation:\n{out}"
+    m = re.search(r"(\d+) thread dump\(s\) observed; patch reverted", out)
+    assert m and int(m.group(1)) >= 1, f"Missing dump counter:\n{out}"
+    assert "Demo done." in out, out
+
+
+def test_vmstructs_probe_resolves_fields():
+    """Probe must resolve gHotSpotVMStructs offsets for HeapDump/DCmd fields."""
+    out, code = run([
+        "java",
+        f"-agentpath:{agent('experiments/vmstructs-probe')}=HeapDump,DCmd,file,path,output,name",
+        "-version",
+    ])
+    assert code == 0, f"probe run exited {code}:\n{out}"
+    assert "vmstructs-probe: matches=" in out, f"Missing match summary:\n{out}"
+
+
+def test_exception_suppressor_suppresses_async_exception():
+    """Injector throws an async exception at main(); suppressor must swallow it."""
+    d = "experiments/exception-suppressor"
+    out, code = run([
+        "java",
+        f"-agentpath:{REPO}/{d}/libexception_suppressor.{lib_ext()}",
+        f"-agentpath:{REPO}/{d}/libinjector.{lib_ext()}",
+        "-cp", f"{REPO}/{d}", "Demo",
+    ], timeout=90)
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "DEMO-PASS" in out, f"Suppression failed:\n{out}"
