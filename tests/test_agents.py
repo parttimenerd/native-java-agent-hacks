@@ -41,6 +41,20 @@ def test_every_agent_has_an_unload_fallback():
     )
 
 
+def test_no_bare_vtable_slot_numbers():
+    """Vtable slot indices must come from hp::find_vtable_slot, never literals."""
+    bad = []
+    pat = re.compile(r"\b[A-Za-z_]*SLOT_[A-Z0-9_]*\s*=\s*\d+")
+    for source in agent_sources():
+        for i, line in enumerate(source.read_text(errors="replace").splitlines(), 1):
+            if pat.search(line) and not line.strip().startswith(("*", "/", "//")):
+                bad.append(f"{source.relative_to(REPO)}:{i}: {line.strip()}")
+    assert not bad, (
+        "Hardcoded vtable slot numbers — use hp::VtableSlot + "
+        "hp::find_vtable_slot instead:\n" + "\n".join(bad)
+    )
+
+
 def lib_ext():
     return "dylib" if platform.system() == "Darwin" else "so"
 
@@ -781,7 +795,9 @@ def test_heap_watermark_cmd_fires_command():
     assert re.search(r"patched \d+ vtables", out), f"Missing patch count:\n{out}"
     assert "FIRING #1" in out, f"Watermark never fired:\n{out}"
     assert "running: echo ALERT" in out, f"Command not launched:\n{out}"
-    assert "ALERT: heap at" in out, f"Command output missing:\n{out}"
+    m = re.search(r"ALERT: heap at (\d+)% used pid=(\d+)", out)
+    assert m and int(m.group(1)) > 0 and int(m.group(2)) > 0, \
+        f"Expected substituted 'ALERT: heap at N% used pid=P' (%% must collapse to %):\n{out}"
     assert "Demo done." in out, out
 
 

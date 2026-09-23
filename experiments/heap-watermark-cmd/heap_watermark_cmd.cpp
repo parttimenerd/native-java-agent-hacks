@@ -24,7 +24,8 @@
  *   -agentpath:libheap_watermark_cmd.dylib=watermark=70,cmd=jcmd %p GC.heap_dump
  * /tmp/oom.hprof,fullgc=1,cooldown=120
  *
- * The %p in cmd is replaced with the process PID at fire time.
+ * Placeholders in cmd: %p → process PID, %u → integer percent used, %% → a
+ * literal percent sign — all substituted at fire time.
  *
  * Category: 🛠 Useful
  */
@@ -68,9 +69,15 @@ struct VMGCOpView {
     int32_t gc_cause;
 };
 
-// CollectedHeap vtable slot indices (SapMachine 25 aarch64)
-static const int SLOT_USED = 12;
-static const int SLOT_CAPACITY = 11;
+// CollectedHeap::used()/capacity() slot indices resolved at runtime by scanning
+// a concrete heap vtable — never hardcode slot numbers.
+static const hp::VtableSlot k_slot_used = {
+    "libjvm", "__ZTV15G1CollectedHeap", "__ZNK15G1CollectedHeap4usedEv", "CollectedHeap::used()"};
+static const hp::VtableSlot k_slot_capacity = {"libjvm", "__ZTV15G1CollectedHeap",
+                                               "__ZNK15G1CollectedHeap8capacityEv",
+                                               "CollectedHeap::capacity()"};
+static int g_slot_used = -1;
+static int g_slot_capacity = -1;
 
 struct Config {
     double watermark_pct = 80.0;
@@ -136,10 +143,11 @@ static size_t call_heap_slot(void* heap, int slot) {
 
 static bool read_heap_usage(double* pct_out, size_t* used_out, size_t* capacity_out) {
     if (!g_heap_ptr) return false;
+    if (g_slot_used < 0 || g_slot_capacity < 0) return false; // slots not resolved
     void* heap = *g_heap_ptr;
     if (!heap) return false;
-    size_t used = call_heap_slot(heap, SLOT_USED);
-    size_t capacity = call_heap_slot(heap, SLOT_CAPACITY);
+    size_t used = call_heap_slot(heap, g_slot_used);
+    size_t capacity = call_heap_slot(heap, g_slot_capacity);
     if (capacity == 0) return false;
     *used_out = used;
     *capacity_out = capacity;
@@ -154,14 +162,17 @@ static void fire_command(double pct, size_t used_mb, size_t cap_mb) {
     HP_INFO("heap-watermark-cmd: FIRING #%lu at %.1f%% used (%zu/%zu MB)", (unsigned long)n, pct,
             used_mb, cap_mb);
 
-    // Build the command — replace %p with PID, %u with integer percent
+    // Build the command — replace %p with PID, %u with integer percent, %% with %
     char cmd[2048];
     const char* src = g_cfg.cmd;
     char* dst = cmd;
     char* end = cmd + sizeof(cmd) - 1;
     pid_t pid = getpid();
     while (*src && dst < end) {
-        if (src[0] == '%' && src[1] == 'p') {
+        if (src[0] == '%' && src[1] == '%') {
+            *dst++ = '%';
+            src += 2;
+        } else if (src[0] == '%' && src[1] == 'p') {
             dst += snprintf(dst, end - dst, "%d", (int)pid);
             src += 2;
         } else if (src[0] == '%' && src[1] == 'u') {
@@ -304,6 +315,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
     g_heap_ptr = (void**)hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
     if (!g_heap_ptr) {
         HP_ERR("heap-watermark-cmd: could not find Universe::_collectedHeap");
+        return 1;
+    }
+
+    g_slot_used = hp::find_vtable_slot(k_slot_used);
+    g_slot_capacity = hp::find_vtable_slot(k_slot_capacity);
+    if (g_slot_used < 0 || g_slot_capacity < 0) {
+        HP_ERR("heap-watermark-cmd: could not resolve used()/capacity() vtable slots — "
+               "watermark checks disabled");
         return 1;
     }
 
