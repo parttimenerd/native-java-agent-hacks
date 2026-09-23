@@ -4,34 +4,33 @@
 >
 > These agents manipulate undocumented JVM internals (vtable slots, private
 > symbols, Metaspace fields) that **will crash your JVM** if symbol names,
-> struct offsets, or vtable layouts differ from what is expected. Vtable slots
-> are now discovered dynamically at load time via demangled symbol scanning
+> struct offsets, or vtable layouts differ from what is expected, but the code 
+> is trying to do its best not to. Vtable slots
+> are discovered dynamically at load time via demangled symbol scanning
 > (no hardcoded slot numbers), but the symbol names themselves are still
-> version-specific — a refactored or renamed HotSpot class will break a patch
-> silently or fatally. This is research code — not a library, not a framework,
-> not production software. If you are not comfortable reading `nm` output,
-> aarch64/x86_64 disassembly, and HotSpot source, stop here.
+> version-specific, a refactored or renamed HotSpot class will break a patch
+> silently or fatally. This is research code.
 
 Low-level JVM internals manipulation via JVMTI agents.
 Each hack is self-contained in its own directory with a Makefile, a Java demo class, and CI-tested assertions.
-
-**Platform verified on:** Apple Silicon (aarch64) · macOS Sequoia · SapMachine / OpenJDK 25
 
 ---
 
 ## The Game
 
-These hacks are primarily **fun** — a playground for exploring how deep you can reach into a live JVM without touching bytecode or using the standard instrumentation APIs. Watching `jstack` show threads named `"lanky-narwhal"` or making `Math.random()` tick like a clock is its own reward.
+The idea is to explore how one can use different hot patching techniques to manipulate the JVM at runtime without touching bytecode or using the standard instrumentation APIs. Each agent is a small experiment in live JVM introspection and manipulation. This is based on the experience of implementing [meta-agent](https://github.com/parttimenerd/meta-agent) (https://mostlynerdless.de/blog/2025/03/11/who-instruments-the-instrumenters-and-has-a-runtime-handler/).
 
-But each hack also has a **real usefulness angle**: some techniques here are exactly what profilers, debuggers, and chaos-engineering tools do under the hood. Part of the game is finding that angle.
+The goal is to implement fun and useful native Java agents using mainly vtable patching, method entry-point surgery, and other low-level techniques.
 
-### Constraints (what makes it a game)
+### Constraints
+
+The game has some rules to keep it interesting and to avoid the obvious "just redefine the bytecode" approach:
 
 1. **No bytecode changes.** `RedefineClasses` and `RetransformClasses` are banned. The bytecode stream the JVM loaded must never be altered.
-2. **No JVMTI debugger APIs** in new agents (`SetBreakpoint`, `ForceEarlyReturn`, `PopFrame`, etc.). `math-random-override` is kept as a documented counter-example.
+2. **No JVMTI debugger APIs** 
 3. **Sanctioned techniques only**: vtable patching (`hp::VtablePatch` / `hp::InstanceVtablePatch`), `Method*` entry-point surgery, JNI field access, and Mach-O symbol scanning.
 4. **No hard-coded struct offsets** — all field offsets are read at runtime from `gHotSpotVMStructs`.
-5. **Every patch must revert on `VMDeath`** — the JVM must exit in an unmodified state.
+5. **Every patch must revert on `VMDeath` and agent unload/removal** — the JVM must exit in an unmodified state.
 6. **No deliberate heap corruption** — side effects (OOM from suppressing GC) are acceptable; intentional corruption is not.
 
 See [AGENTS.md](AGENTS.md) for the full rule set.
@@ -78,13 +77,6 @@ hand-written aarch64 stub in an `mmap(MAP_JIT)` page.
 Field offsets are read at agent load time from `gHotSpotVMStructs` — the same
 introspection table used by async-profiler — making it version-independent.
 
-### 4. JVMTI breakpoints + `ForceEarlyReturn` (math-random-override)
-
-A simpler but slower technique: set a JVMTI breakpoint at bytecode index 0 of the
-target method. The JVM calls your `Breakpoint` callback before executing any bytecode.
-Call `ForceEarlyReturnDouble(thread, value)` to short-circuit the method entirely.
-Overhead: ~10 µs per call. Only works in interpreted mode.
-
 ---
 
 ## Framework: hotpatch.h and AgentContext
@@ -115,7 +107,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 }
 ```
 
-`init()` acquires the JVMTI env and parses the log-level option. `commit()` installs the patches, registers the ClassPrepare listener for `RegisterNatives`, and sets up the VMDeath cleanup. Everything reverts automatically.
+`init()` acquires the JVMTI env and parses the log-level option. `commit()` installs the patches, registers the ClassPrepare listener for `RegisterNatives`, and sets up the VMDeath / unload cleanup. Everything reverts automatically.
 
 > **Note:** `AgentContext` is only compiled when `<jvmti.h>` is included **before** `"hotpatch/hotpatch.h"`.
 
@@ -151,13 +143,11 @@ Platform key: **🍎** = macOS aarch64 (verified) · **🐧** = Linux x86_64/aar
 | [gc-toggle/](gc-toggle/) | Suppress / resume all G1 GC pauses at runtime | Patch 6 VM-op vtable slots; heap-copy `G1CollectedHeap` vptr | 🍎 | Allocate forever without a single GC log line | Chaos engineering: test OOM handling without `kill -9` | Heap exhaustion → OOM |
 | [thread-hider/](thread-hider/) | Hide a Java thread from `jstack`, JConsole, JFR, and all monitoring | Per-object `JavaThread` vptr swap, slot 10 (`is_hidden_from_external_view`) | 🍎 | A ghost thread that no tool can see | Understand how HotSpot enumerates threads internally | Wrong slot → crash |
 | [thread-namer/](thread-namer/) | Give every thread a random adjective-noun name on every `name()` call | Per-object `JavaThread` vptr swap, slot 22 (`name()`) | 🍎 | `jstack` output that reads like a nature documentary | Shows the gap between C++ `JavaThread::name()` and `Thread.getName()` | `Thread.getName()` unaffected (reads Java field) |
-| [math-random-override/](math-random-override/) | Make `Math.random()` return a deterministic counter | JVMTI breakpoint + `ForceEarlyReturnDouble` | 🍎 🔬 | Deterministic "randomness" — flip a coin 1000× and always get heads | Reference for why the debugger API approach is slow; compare to `math-live` | ~10 µs/call overhead; interpreted mode only |
 | [tty-hijack/](tty-hijack/) | Capture all JVM diagnostic / tty output to a gzip file | Heap-copy vptr swap on `defaultStream`, patch `write()` slot | 🍎 | Silently archive every GC log, JIT trace, and safepoint notice | Low-overhead JVM log capture without `-Xlog:file` redirection | Deadlock if hook re-enters tty |
 | [tty-hijack/](tty-hijack/) *(JFR variant)* | Emit each JVM tty / `-Xlog` write as a custom JFR event (`me.bechberger.TtyLog`) with structured `level` + `area` + `message` fields | Per-object vptr swap on `_tty`; shared vtable patch on `LogStdoutOutput` + `LogStderrOutput` slot 7; level/area read from `LogDecorations` struct via `LogLevel::_name[]` + `LogTag::_name[]`; drain thread to avoid JNI on JIT compiler threads | 🍎 | Every GC log and JIT trace in JDK Mission Control, queryable with `jfr print --events me.bechberger.TtyLog` | Correlate JVM internal diagnostics with application events in a single JFR recording | `LogDecorations` field offsets are version-specific |
 | [npe-stub/](npe-stub/) | Convert `NullPointerException` to a different type, or suppress it | Interpreter stub swap or in-place klass field surgery | 🍎 | Make NPE throw `ArithmeticException` — chaos for anyone reading stack traces | Explore how HotSpot dispatches interpreter exceptions | Interpreter-only; klass bits version-specific |
 | [gc-disabler/](gc-disabler/) | Suppress G1 GC permanently (prototype) | `G1CollectedHeap` vptr + `VM_G1CollectForAllocation` vtable | 🍎 | Simpler always-on reference for the gc-toggle technique | See `gc-toggle/` for the version with a runtime Java API | Heap exhaustion; no Java API to re-enable |
 | [math-live/](math-live/) | Interactive calculator + live browser UI for live `Method*` patching | `Method*` surgery via `gHotSpotVMStructs`; C++ HTTP server | 🍎 | Toggle `Math.min` → "always 0" live in a browser while the REPL runs | Shows version-independent Method* patching via `gHotSpotVMStructs` | Interpreter-only; ~5 µs/call |
-| [clock-skew/](clock-skew/) | Make the JVM clock run faster, slower, or backwards | 16-byte trampoline on `os::javaTimeMillis`/`Nanos` in libjvm `__TEXT` | 🍎 | Watch a 10s timer fire in 1 real second | Deterministic time in integration tests without mocking | Wrong symbol offset → crash |
 | [safepoint-logger/](safepoint-logger/) | Log every VM operation with name, duration, and thread | 16-byte trampoline on `VMThread::evaluate_operation()` | 🍎 | Live ticker of every GC pause and deoptimization | Zero-overhead safepoint log without `-Xlog` | Bounce stub must survive VMThread lifecycle |
 | [jit-suppressor/](jit-suppressor/) | Prevent named classes or methods from being JIT-compiled | `Method::set_not_compilable()` via JVMTI `GetClassMethods` | 🍎 | Freeze one class in interpreted mode while everything else JITs | Runtime equivalent of `-XX:CompileCommand=exclude`, no restart | Affects all compilation levels |
 | [heap-watermark-hooks/](heap-watermark-hooks/) | Register Java callbacks that fire when heap usage crosses a watermark after GC | Vtable patch on `VM_GC_Operation::doit_epilogue` (28 slots across G1/Serial/Parallel/ZGC/Shenandoah); JNI bridge to user-supplied `Runnable`/`Listener` | 🍎 | Watch the JVM call your Java code the moment GC leaves the heap above 80 % | Drop caches, trigger heap dumps, or log heap pressure events without polling or bytecode changes | `fullGcFirst` at ≥ 92 % heap is skipped to avoid OOM |
@@ -207,6 +197,23 @@ cd math-live && make run      # start REPL, open http://localhost:7654 in browse
 cd math-live && make test     # Playwright browser tests (requires make run in another terminal)
 ```
 
+## Lint and format
+
+All C++ is checked with clang-format + clang-tidy (LLVM 20) in CI:
+
+```sh
+make format-check   # verify formatting (CI gate)
+make tidy           # static analysis over all translation units
+make format         # auto-fix formatting in place
+```
+
+The tools are resolved from `PATH` (CI installs the pinned PyPI wheels
+`clang-format==20.1.*` / `clang-tidy==20.1.*`). Homebrew LLVM works too —
+override the binaries, e.g.
+`make tidy CLANG_TIDY=/opt/homebrew/opt/llvm/bin/clang-tidy`.
+`make tidy` requires a hotpatch build first (`make -C hotpatch all`) because
+the library test TUs include doctest headers.
+
 ---
 
 ## Running the Tests
@@ -220,12 +227,12 @@ pytest tests/ -v
 cd hotpatch           && make test
 cd gc-toggle          && make test
 cd thread-hider       && make test
-cd math-random-override && make test
 cd tty-hijack         && make test
 cd tty-hijack         && make test-jfr   # JFR variant
 cd npe-stub           && make test
 cd gc-disabler        && make test
 cd heap-watermark-hooks && make test
+# ...
 ```
 
 ---
