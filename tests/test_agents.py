@@ -751,3 +751,47 @@ def test_exception_suppressor_suppresses_async_exception():
     ], timeout=90)
     assert code == 0, f"demo exited {code}:\n{out}"
     assert "DEMO-PASS" in out, f"Suppression failed:\n{out}"
+
+
+def test_capacity_monitor_samples_capacity():
+    out, code = _run_agent_demo("capacity-monitor", "Demo")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "capacity_monitor: patched G1CollectedHeap::capacity()" in out, \
+        f"Missing patch log:\n{out}"
+    m = re.search(r"cleanup complete \((\d+) capacity queries", out)
+    assert m and int(m.group(1)) >= 1, f"Missing query counter:\n{out}"
+    assert re.search(r"last capacity=[1-9]\d*", out), f"Missing final capacity:\n{out}"
+
+
+def _run_watermark_cmd(opts, timeout=120):
+    d = "experiments/heap-watermark-cmd"
+    return run([
+        "java",
+        f"-agentpath:{REPO}/{d}/libheap_watermark_cmd.{lib_ext()}={opts}",
+        "-XX:+UseG1GC", "-Xmx64m",
+        "-cp", f"{REPO}/{d}", "Demo",
+    ], timeout=timeout)
+
+
+def test_heap_watermark_cmd_fires_command():
+    """watermark=40 under -Xmx64m: command must execute and echo ALERT."""
+    out, code = _run_watermark_cmd(
+        "watermark=40,verbose,cooldown=5,cmd=echo ALERT: heap at %u%% used pid=%p")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert re.search(r"patched \d+ vtables", out), f"Missing patch count:\n{out}"
+    assert "FIRING #1" in out, f"Watermark never fired:\n{out}"
+    assert "running: echo ALERT" in out, f"Command not launched:\n{out}"
+    assert "ALERT: heap at" in out, f"Command output missing:\n{out}"
+    assert "Demo done." in out, out
+
+
+def test_heap_watermark_cmd_fullgc_path():
+    """watermark=1,fullgc=1: full-GC decision path must be exercised."""
+    out, code = _run_watermark_cmd(
+        "watermark=1,fullgc=1,cooldown=5,verbose,"
+        "cmd=echo ALERT: still high after full GC: %u%%")
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert "after full GC:" in out, f"fullgc decision path not exercised:\n{out}"
+    assert "FIRING #1" in out, f"Watermark never fired:\n{out}"
+    assert "ALERT: still high" in out, f"Command output missing:\n{out}"
+    assert "Demo done." in out, out

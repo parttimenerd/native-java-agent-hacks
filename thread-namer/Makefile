@@ -13,7 +13,9 @@ ThreadNamer.class: ThreadNamer.java
 
 test: $(TARGET) ThreadNamer.class
 	@echo "=== thread-namer smoke test ==="
-	java -agentpath:$(CURDIR)/$(TARGET) -cp . ThreadNamer 2>&1 | head -30
+	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/$(TARGET) -cp . ThreadNamer 2>&1); \
+	printf '%s\n' "$$output" | head -30; \
+	printf '%s\n' "$$output" | grep -q 'patched'
 
 check: test
 	@echo "PASS: thread-namer"
