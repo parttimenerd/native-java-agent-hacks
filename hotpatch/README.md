@@ -30,6 +30,7 @@ Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = [](jvmtiEnv*, JNIEnv*) { g_ctx.revert_all(); };
+    // Use the same cleanup path from Agent_OnUnload if your agent can be removed.
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     return JNI_OK;

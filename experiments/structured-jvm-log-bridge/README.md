@@ -19,7 +19,7 @@ This stays within repo constraints:
 - no bytecode rewriting
 - no debugger APIs
 - no hard-coded defaultStream slot literals
-- patch reverted on `VMDeath`
+- patch reverted on `VMDeath` and agent unload/removal
 
 ## Demo
 

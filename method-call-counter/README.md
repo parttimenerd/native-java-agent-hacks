@@ -14,7 +14,7 @@ then jumps to the displaced original instruction and continues normally.
 
 Early prototype — the trampoline infrastructure is in place but the agent does
 not yet target specific methods at startup. Total call count is printed on
-VMDeath.
+VMDeath and agent unload/removal.
 
 ## Notes
 

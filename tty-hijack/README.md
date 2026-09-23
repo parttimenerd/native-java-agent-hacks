@@ -39,8 +39,9 @@ memory. The trick:
    optionally prefixes stderr with a yellow `[TTY-HIJACK]` tag, then calls
    through to the original `write` so JVM output still appears normally.
 
-4. **Flush on exit.** On `VMDeath`, the buffer is compressed with zlib level 9
-   and written to `tty_hijack_<pid>.log.gz` in the configured directory.
+4. **Flush on exit.** On `VMDeath` and agent unload/removal, the buffer is
+   compressed with zlib level 9 and written to `tty_hijack_<pid>.log.gz` in
+   the configured directory.
 
 ```
 defaultStream object (heap):

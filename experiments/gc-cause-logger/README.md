@@ -22,7 +22,7 @@ repo policy.
 - JVMTI agent bootstrap
 - JNI `RegisterNatives` bridge
 - Standard Java management beans queried from native code
-- `VMDeath` callback for clean shutdown bookkeeping
+- `VMDeath` callback and unload/removal bookkeeping for clean shutdown
 
 ## Why this exists
 

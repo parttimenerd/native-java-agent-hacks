@@ -1,0 +1,20 @@
+---
+Checks: >
+  -*,
+  clang-analyzer-core.*,
+  clang-analyzer-deadcode.*,
+  clang-analyzer-unix.*,
+  bugprone-sizeof-expression,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-realloc-usage,
+  performance-faster-string-find,
+  performance-for-range-copy,
+  performance-implicit-conversion-in-loop,
+  performance-move-const-arg,
+  performance-no-automatic-move,
+  performance-trivially-destructible
+WarningsAsErrors: '*'
+HeaderFilterRegex: '^(?!.*(?:build|target|node_modules|_deps)/).*$'
+SystemHeaders: false
+FormatStyle: file
+...

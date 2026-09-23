@@ -8,7 +8,7 @@ diagnostic streams.
 
 Patches vtable slot 1 of `outputStream::write()`. The replacement atomically
 increments write-call and byte counters, then calls through to the original.
-Totals are printed to stderr on VMDeath.
+Totals are printed to stderr on VMDeath and agent unload/removal.
 
 ## Demo
 

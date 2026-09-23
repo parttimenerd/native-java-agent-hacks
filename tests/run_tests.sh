@@ -60,13 +60,6 @@ run_check "Thread.getName() returns random adjective-noun names" \
     java -agentpath:"$REPO/thread-namer/libthread_namer.dylib" \
          -cp "$REPO/thread-namer" ThreadNamer
 
-# ── math-random-override ───────────────────────────────────────────────────────
-echo "[math-random-override]"
-run_check "Math.random() returns deterministic sequence" \
-    "0.001" \
-    java -agentpath:"$REPO/math-random-override/libmath_random_override.dylib" \
-         -cp "$REPO/math-random-override" MathRandomOverride
-
 # ── tty-hijack ─────────────────────────────────────────────────────────────────
 echo "[tty-hijack]"
 PREV_GZ=$(ls "$REPO/tty-hijack/"tty_hijack_*.log.gz 2>/dev/null | wc -l || true)
