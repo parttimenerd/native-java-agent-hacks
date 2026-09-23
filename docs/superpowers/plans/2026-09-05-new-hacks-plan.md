@@ -29,7 +29,7 @@ jit-suppressor/
   JitSuppressorDemo.java  — demo: hot loop, suppress mid-run, confirm no more compilations
   Makefile
 
-hotpatch/slot_descriptors.h  — add VM_OPERATION_EVALUATE and COMPILE_QUEUE_ADD slots
+inline slot definitions  — add VM_OPERATION_EVALUATE and COMPILE_QUEUE_ADD slots
 tests/test_agents.py         — add clock_skew, safepoint_logger, jit_suppressor test cases
 .github/workflows/ci.yml     — add build+test steps for the three new agents
 ```
@@ -378,7 +378,7 @@ git commit -m "feat: clock-skew — patch javaTimeMillis/Nanos to run at configu
 - Create: `safepoint-logger/SafepointLoggerDemo.java`
 - Create: `safepoint-logger/Makefile`
 - Create: `safepoint-logger/README.md`
-- Modify: `hotpatch/slot_descriptors.h` — add `VM_OPERATION_EVALUATE` slot
+- Modify: the slot definitions — add `VM_OPERATION_EVALUATE` slot
 
 ### Background
 
@@ -402,7 +402,7 @@ nm -U $(java -XshowSettings:all -version 2>&1 | grep java.home | awk '{print $3}
   | grep '__ZN12VM_Operation8evaluateEv'
 ```
 
-- [ ] **Step 2: Add `VM_OPERATION_EVALUATE` to `hotpatch/slot_descriptors.h`**
+- [ ] **Step 2: Add `VM_OPERATION_EVALUATE` to the slot definitions**
 
 Add after the `DEFAULT_STREAM_WRITE` entry and update `ALL_SLOTS` and `N_ALL_SLOTS`:
 
@@ -429,7 +429,7 @@ TARGET = libsafepoint_logger.dylib
 
 all: $(TARGET) SafepointLoggerDemo.class
 
-$(TARGET): safepoint_logger.cpp ../hotpatch/hotpatch.h ../hotpatch/slot_descriptors.h
+$(TARGET): safepoint_logger.cpp ../hotpatch/hotpatch.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
@@ -487,7 +487,7 @@ public class SafepointLoggerDemo {
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
+// slot definitions are now inline
 
 #include <jvmti.h>
 #include <cstdio>
@@ -596,7 +596,7 @@ type name, wall duration, and triggering thread name.
 
 `VM_Operation::evaluate()` is the virtual method the VMThread calls to execute
 every VM op. We apply `hp::VtablePatch` to the shared `VM_Operation` vtable
-(slot 4 on SapMachine 25, auto-recovered via `slot_descriptors.h`). The
+(slot 4 on SapMachine 25, auto-recovered via the slot definitions). The
 replacement records `clock_gettime(CLOCK_MONOTONIC)` before and after, calls
 the original via the saved function pointer, then formats and `write()`s a
 line to stdout — all async-signal-safe.
@@ -638,7 +638,7 @@ Expected: output contains at least one `[safepoint]` line.
 - [ ] **Step 8: Commit**
 
 ```sh
-git add safepoint-logger/ hotpatch/slot_descriptors.h
+git add safepoint-logger/
 git commit -m "feat: safepoint-logger — log every VM_Operation with name, duration, thread"
 ```
 
@@ -652,7 +652,7 @@ git commit -m "feat: safepoint-logger — log every VM_Operation with name, dura
 - Create: `jit-suppressor/JitSuppressorDemo.java`
 - Create: `jit-suppressor/Makefile`
 - Create: `jit-suppressor/README.md`
-- Modify: `hotpatch/slot_descriptors.h` — add `COMPILE_QUEUE_ADD` slot
+- Modify: the slot definitions — add `COMPILE_QUEUE_ADD` slot
 
 ### Background
 
@@ -672,7 +672,7 @@ nm -U $JAVA_HOME/lib/server/libjvm.dylib | grep '_c2_compile_queue\|_c1_compile_
 
 Expected slot for `add`: **2** (after destructor×2, `~CompileQueue`, `add`). Verify the mangled symbol matches `__ZN12CompileQueue3addEP11CompileTask`.
 
-- [ ] **Step 2: Add `COMPILE_QUEUE_ADD` to `hotpatch/slot_descriptors.h`**
+- [ ] **Step 2: Add `COMPILE_QUEUE_ADD` to the slot definitions**
 
 After `VM_OPERATION_EVALUATE`, add:
 
@@ -752,7 +752,7 @@ TARGET = libjit_suppressor.dylib
 
 all: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
 
-$(TARGET): jit_suppressor.cpp ../hotpatch/hotpatch.h ../hotpatch/slot_descriptors.h
+$(TARGET): jit_suppressor.cpp ../hotpatch/hotpatch.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
@@ -797,7 +797,7 @@ clean:
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "../hotpatch/slot_descriptors.h"
+// slot definitions are now inline
 
 #include <jvmti.h>
 #include <jni.h>
@@ -1123,7 +1123,7 @@ Expected: output contains `suppressed: true`, `re-allowed: true`, `JitSuppressor
 - [ ] **Step 9: Commit**
 
 ```sh
-git add jit-suppressor/ hotpatch/slot_descriptors.h
+git add jit-suppressor/
 git commit -m "feat: jit-suppressor — drop CompileQueue entries for named classes at runtime"
 ```
 
@@ -1228,7 +1228,6 @@ AGENTS = [
     "gc-toggle",
     "thread-hider",
     "thread-namer",
-    "math-random-override",
     "tty-hijack",
     "npe-stub",
     "gc-disabler",
@@ -1241,9 +1240,9 @@ AGENTS = [
 
 Also update `agent()` helper — note `clock-skew` → `libclock_skew.dylib` etc. already handled by `replace('-', '_')`.
 
-- [ ] **Step 5: Update `hotpatch/slot_descriptors.h` test assertion**
+- [ ] **Step 5: Update the slot-definition test assertion**
 
-In `test_slot_descriptors_verified`, update the expected count to match the new `N_ALL_SLOTS`. Find this line:
+In `test_vtable_slots_verified`, update the expected count to match the new `N_ALL_SLOTS`. Find this line:
 
 ```python
 assert "All 7 slot descriptors OK" in out, \
@@ -1351,5 +1350,5 @@ git commit -m "docs: add clock-skew, safepoint-logger, jit-suppressor to README 
 - **Spec coverage**: all three agents covered with technique, Java API, demo, Makefile, README, tests, CI steps, slot descriptors, and README update. ✓
 - **Placeholders**: none — all steps contain complete code. ✓
 - **Type consistency**: `replacement_add(void* queue, void* task)` matches `add_fn` typedef. `saved_slot()` matches usage in Task 3 Step 6. `g_orig_add` is `add_fn` and called as `g_orig_add(queue, task)`. ✓
-- **Slot count**: `N_ALL_SLOTS` updated to 9 in slot_descriptors.h (Task 2 + Task 3), test assertion updated to match (Task 5 Step 5). ✓
+- **Slot count**: `N_ALL_SLOTS` updated to 9 in the slot definitions (Task 2 + Task 3), test assertion updated to match (Task 5 Step 5). ✓
 - **CompileTask ownership**: flagged in README risk section; dropping without freeing may leak. If tests show leaks, add `CompileTask::free()` call — symbol: `__ZN11CompileTask4freeEv`. ✓

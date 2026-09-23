@@ -7,7 +7,7 @@ Status: Approved
 
 ## Overview
 
-Three new JVMTI agents following the existing repo conventions (common.mk, slot_descriptors.h, VMDeath revert, sanctioned techniques only).
+Three new JVMTI agents following the existing repo conventions (common.mk, inline slot definitions, VMDeath revert, sanctioned techniques only).
 
 ---
 
@@ -87,7 +87,7 @@ Logs every VM operation (GC pause, deoptimization, biased-lock revocation, etc.)
 
 ### Technique
 
-`VM_Operation::evaluate()` is the virtual method the VMThread calls for every op. We patch slot N of the `VM_Operation` vtable (verified via `slot_descriptors.h`) using `hp::VtablePatch`. The replacement:
+`VM_Operation::evaluate()` is the virtual method the VMThread calls for every op. We patch slot N of the `VM_Operation` vtable (verified via the slot definitions) using `hp::VtablePatch`. The replacement:
 
 1. Records `clock_gettime(CLOCK_MONOTONIC)` before
 2. Calls the original `evaluate()` via the saved pointer
@@ -200,7 +200,7 @@ Same idea as `-XX:CompileCommand=exclude` but switchable at runtime via Java cod
 - All targets: `all`, `test`, `check`, `clean`
 - `check` prints `PASS: <agent-name>` on success
 - All patches reverted in `VMDeath` callback
-- Slot numbers in `slot_descriptors.h`; no bare integer literals
+- Slot numbers in the slot definitions; no bare integer literals
 - No `RedefineClasses`, no JVMTI debugger API
 - No hard-coded struct offsets — `gHotSpotVMStructs` for all field reads
 - Behavioural tests added to `tests/test_agents.py`

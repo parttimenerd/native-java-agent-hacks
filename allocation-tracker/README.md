@@ -7,7 +7,8 @@ G1's fast allocation path.
 
 Patches vtable slot 2 of `G1CollectedHeap::mem_allocate()`. The replacement
 calls the original, then atomically increments a per-size-bucket counter and a
-total-bytes counter. Counters are printed to stderr on VMDeath.
+total-bytes counter. Counters are printed to stderr on VMDeath and agent
+unload/removal.
 
 ## Demo
 

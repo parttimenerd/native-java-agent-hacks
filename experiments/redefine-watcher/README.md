@@ -28,7 +28,7 @@ That keeps the empty directory useful without normalizing forbidden APIs.
 
 - JVMTI `ClassLoad` / `ClassPrepare`
 - JNI `RegisterNatives`
-- `VMDeath` callback for clean state reset
+- `VMDeath` callback and unload/removal cleanup for clean state reset
 
 ## Building and testing
 

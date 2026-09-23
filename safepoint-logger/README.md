@@ -39,7 +39,7 @@ The replacement function:
 2. Records the start time via `clock_gettime(CLOCK_MONOTONIC)`.
 3. Calls the original via the bounce stub.
 4. Computes elapsed time and writes a line to stdout with `write(2)` (async-signal-safe).
-5. Reverts the patch on `VMDeath`.
+5. Reverts the patch on `VMDeath` and agent unload/removal.
 
 `VM_Operation::name()` is at vtable slot 8 on SapMachine 25 aarch64
 (confirmed at runtime against the live vtable).

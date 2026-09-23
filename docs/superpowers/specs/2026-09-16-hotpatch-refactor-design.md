@@ -25,7 +25,7 @@ This is the north-star. Everything in the design is in service of making this wo
 // system-gc-guard.cpp — AFTER refactor (~45 lines total including replacement logic)
 
 #include "hotpatch/hotpatch.h"
-#include "hotpatch/slot_descriptors.h"
+// slot definitions are now inline; no extra include needed
 #include <jvmti.h>
 #include <jni.h>
 #include <atomic>
@@ -145,7 +145,7 @@ Multiple `natives()` calls are allowed (one per Java class).
 3. If no: scan slots 0..`max_scan` for `method_addr`. If found at slot N: log `HP_INFO` auto-recovery warning, return N.
 4. If not found after scan: return -1, refuse to patch.
 
-The framework **never** patches using the hardcoded slot number without step 2 or 3 confirming the method address. Slot numbers in `slot_descriptors.h` are approximate hints for the fast path; the symbol scan is the source of truth.
+The framework **never** patches using the hardcoded slot number without step 2 or 3 confirming the method address. Slot numbers in the slot definitions are approximate hints for the fast path; the symbol scan is the source of truth.
 
 ### Raw-slot overload removal
 
@@ -251,7 +251,7 @@ Restructure the existing ad-hoc file into named test cases with a result summary
 | `find_vtable_slot_wrong_expected` | pass wrong expected_slot, verify auto-recovery to correct slot |
 | `find_vtable_slot_bad_symbol` | pass nonexistent method_sym, verify returns -1 |
 | `vtablepatch_apply_revert` | `VtablePatch::apply(VtableSlot, ...)` patches and reverts |
-| `all_slot_descriptors` | `find_vtable_slot` for all 20 slots in `ALL_SLOTS[]` — all confirm or auto-recover, none return -1 |
+| `all_vtable_slots` | `find_vtable_slot` for all 20 slots in `ALL_SLOTS[]` — all confirm or auto-recover, none return -1 |
 
 `AgentContext` tests **cannot** run in the C++ binary because `AgentContext::init` requires a live `JavaVM*`. Those tests live in Python.
 
@@ -301,7 +301,7 @@ Agents that forward to the original keep their `static Fn g_orig` at file scope 
 ## What does NOT change
 
 - `hp::VtablePatch`, `hp::InstanceVtablePatch`, `hp::InlinePatch` — available for agents with non-standard lifetime, but the raw-slot `VtablePatch::apply` overload is removed.
-- `hotpatch/slot_descriptors.h` — all 20 descriptors unchanged.
+- the inline slot definitions — all 20 descriptors unchanged.
 - Agent replacement functions and business logic — untouched.
 - `hotpatch_test.cpp` Makefile target — rebuilt, not renamed.
 

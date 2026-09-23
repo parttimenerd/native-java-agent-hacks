@@ -24,7 +24,7 @@ dispatch slots, not bytecode.
 
 ### 2. No JVMTI debugger APIs in new agents
 
-These are banned in any new or updated agent:
+These are banned in all agents:
 
 - `SetBreakpoint` / `ClearBreakpoint`
 - `ForceEarlyReturn` (any variant)
@@ -32,14 +32,9 @@ These are banned in any new or updated agent:
 - `PopFrame`
 - `NotifyFramePop`
 
-`math-random-override` uses `ForceEarlyReturn` and is kept as a
-documented comparison example showing what *not* to do; it will be rewritten
-to use `Method*` surgery. `npe-stub` uses the `EXCEPTION` event (not a
-debugger capability) and is a legitimate exception.
-
 ### 3. Sanctioned interception techniques
 
-New agents must use one of:
+Agents must use one of:
 
 | Technique | Use for |
 |---|---|
@@ -47,11 +42,11 @@ New agents must use one of:
 | `hp::InstanceVtablePatch` | Patch one object's vtable without touching others |
 | `Method*` surgery (`_from_interpreted_entry` / `_i2i_entry`) | Intercept static Java methods (no vtable) |
 | JNI field read/write | Read or update Java object fields |
-| Mach-O symbol scan (`hp::find_symbol`) | Locate private JVM symbols at runtime |
+| Mach-O/ELF symbol scan (`hp::find_symbol`) | Locate private JVM symbols at runtime |
 
 ### 4. Vtable slots: compile-time constants + runtime auto-recovery
 
-Vtable slot numbers live in `hotpatch/slot_descriptors.h` as
+Vtable slot numbers live in the slot definitions as
 `hp::slots::*` `VtableSlot` descriptors. Each descriptor carries an
 `expected_slot` integer (the verified value on SapMachine 25) and
 `hp::find_vtable_slot` scans the live vtable at runtime to confirm or
@@ -66,13 +61,15 @@ introspection table used by async-profiler and `jhsdb`). Exception: the
 `eetop` field on `java.lang.Thread` is accessed by name via JNI `GetFieldID`
 and does not require `gHotSpotVMStructs`.
 
-### 6. Every agent must revert all patches on VMDeath
+### 6. Every agent must revert all patches on VMDeath and unload/removal
 
-Register a `VMDeath` JVMTI callback. Inside it, call `.revert()` on every
-`VtablePatch` and `InstanceVtablePatch`, free any allocated vtable copies,
-and clear every `Method*` entry-point swap. The JVM must be in an unmodified
-state when `VMDeath` returns. `gc-disabler` is a documented exception (its
-design is load-and-forget; see its README).
+Register a `VMDeath` JVMTI callback. Also register `Agent_OnUnload` and use
+the same cleanup path there when an agent is removed or unloaded. Inside the
+cleanup path, call `.revert()` on every `VtablePatch` and `InstanceVtablePatch`,
+free any allocated vtable copies, and clear every `Method*` entry-point swap.
+The JVM must be in an unmodified state when `VMDeath` returns and when the
+agent is unloaded. `gc-disabler` is a documented exception (its design is
+load-and-forget; see its README).
 
 ### 7. No deliberate heap corruption
 
@@ -103,8 +100,8 @@ buffers, `snprintf` into stack buffers) in hot-path replacements.
 - **Verified platforms:** aarch64 macOS Sequoia, Linux amd64 (per-agent — see
   each agent's `Verified on:` section)
 - Each agent's README must list its `Verified on:` platforms explicitly
-- Slot numbers and symbol names in `slot_descriptors.h` are SapMachine 25
-  values; mark clearly if they differ on other builds
+- Slot numbers and symbol names in the slot definitions are discovered
+  dynamically at load time
 
 ---
 
@@ -116,6 +113,19 @@ buffers, `snprintf` into stack buffers) in hot-path replacements.
 - Every agent directory must have: `all`, `test`, `check`, `clean` make targets
 - `check` must print `PASS: <agent-name>` on success and exit non-zero on failure
 - Root `make check` runs `check` in every agent directory
+
+## Lint and formatting
+
+- C++ style is enforced by clang-format (`.clang-format`) and clang-tidy
+  (`.clang-tidy`), pinned to LLVM 20. CI runs `make format-check` and
+  `make tidy` on every push.
+- Run `make format` at the repo root before committing. Homebrew LLVM works
+  locally: `make tidy CLANG_TIDY=/opt/homebrew/opt/llvm/bin/clang-tidy`.
+- `make tidy` needs a hotpatch build first (`make -C hotpatch all`) because
+  the hotpatch test TUs include doctest headers.
+- Suppress false positives with a short, single-line `// NOLINTNEXTLINE(check)`
+  comment plus the reason. clang-format reflows long comments, and a wrapped
+  `NOLINTNEXTLINE` silently stops suppressing.
 
 ---
 

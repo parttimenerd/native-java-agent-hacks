@@ -19,7 +19,7 @@ standard JVMTI event, not a banned debugger API.
 - JVMTI `can_generate_exception_events`
 - `JVMTI_EVENT_EXCEPTION`
 - JNI `RegisterNatives` for reading native state
-- `VMDeath` callback for cleanup/reset
+- `VMDeath` callback and unload/removal cleanup/reset
 
 ## Building and testing
 

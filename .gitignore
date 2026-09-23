@@ -14,6 +14,7 @@ renaissance-*.jar
 hotpatch/hotpatch_test
 hotpatch/Testing/
 hotpatch/build/
+hotpatch/build-local/
 hotpatch/build-j21/
 hotpatch/build-j24/
 hotpatch/build-jdk21/

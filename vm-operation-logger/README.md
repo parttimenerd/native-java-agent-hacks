@@ -7,7 +7,8 @@ JVMTI agent that logs every VM operation the JVM executes by patching
 
 Patches vtable slot 8 of `VM_Operation::name()`. The replacement records the
 operation name and a monotonic timestamp, calls through to the original, and
-logs to stderr. An operation-frequency histogram is printed on VMDeath.
+logs to stderr. An operation-frequency histogram is printed on VMDeath and
+agent unload/removal.
 
 ## Demo
 

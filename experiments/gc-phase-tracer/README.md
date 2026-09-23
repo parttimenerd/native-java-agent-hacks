@@ -7,7 +7,7 @@ patching sanctioned HotSpot C++ dispatch slots.
   - `VM_G1CollectForAllocation::doit()`
   - `VM_G1CollectFull::doit()`
 - Native counters exposed to `Demo` via `RegisterNatives` during `ClassPrepare`
-- All patches reverted on `VMDeath`
+- All patches reverted on `VMDeath` and agent unload/removal
 
 The replacements do only atomic increments, a tiny audit line to stderr, and a
 tail call to the original implementation.

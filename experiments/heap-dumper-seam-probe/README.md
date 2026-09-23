@@ -6,7 +6,7 @@ patchable seam in the `jcmd GC.heap_dump` path.
 ## Technique
 
 - Add a sanctioned shared-vtable descriptor for `VM_HeapDumper::doit()` in
-  `hotpatch/slot_descriptors.h`
+  the slot definitions
 - Patch that slot with `hp::VtablePatch`
 - Log a before/after marker and forward to the original implementation
 - Expose the invocation count back to Java via `RegisterNatives`

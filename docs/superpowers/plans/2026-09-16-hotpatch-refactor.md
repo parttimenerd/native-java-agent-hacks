@@ -82,11 +82,11 @@ include ../common.mk
 
 all: hotpatch_test libhotpatch_test.$(LIB_EXT)
 
-hotpatch_test: hotpatch_test.cpp hotpatch.h slot_descriptors.h
+hotpatch_test: hotpatch_test.cpp hotpatch.h
 	$(CXX) -std=c++17 -O1 -Wall -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) -o $@ hotpatch_test.cpp
 	@echo "Built: $@"
 
-libhotpatch_test.$(LIB_EXT): hotpatch_test.cpp hotpatch.h slot_descriptors.h
+libhotpatch_test.$(LIB_EXT): hotpatch_test.cpp hotpatch.h
 	$(CXX) -std=c++17 -O1 -Wall $(LIB_FLAGS) \
 	    -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) \
 	    -DHOTPATCH_TEST_AGENT \
@@ -664,10 +664,10 @@ git commit -m "feat(hotpatch): Linux make_writable/InlinePatch paths; remove raw
 
 - [ ] **Step 1: Add new slot descriptors for raw-slot agents**
 
-Before the `AgentContext` class, add missing `VtableSlot` descriptors to `slot_descriptors.h` for the slots currently used raw:
+Before the `AgentContext` class, add missing `VtableSlot` descriptors inline for the slots currently used raw:
 
 ```cpp
-// In slot_descriptors.h, add to the appropriate sections:
+// Add the missing slot descriptors in the appropriate sections:
 
 // ── AsyncExceptionHandshake ───────────────────────────────────────────────────
 // ← used by experiments/exception-suppressor
@@ -925,7 +925,7 @@ make -C hotpatch hotpatch_test
 - [ ] **Step 4: Commit**
 
 ```bash
-git add hotpatch/hotpatch.h hotpatch/slot_descriptors.h
+git add hotpatch/hotpatch.h
 git commit -m "feat(hotpatch): AgentContext fluent builder; new VtableSlot descriptors"
 ```
 
@@ -952,7 +952,7 @@ git commit -m "feat(hotpatch): AgentContext fluent builder; new VtableSlot descr
  */
 
 #include "hotpatch.h"
-#include "slot_descriptors.h"
+// slot definitions are now inline
 #include <cstdio>
 #include <cstring>
 #include <cassert>
@@ -1094,7 +1094,7 @@ static bool test_find_vtable_slot_bad_symbol() {
 
 // ── test: all canonical slot descriptors (libjvm required) ───────────────────
 
-static bool test_all_slot_descriptors() {
+static bool test_all_vtable_slots() {
     if (!hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE")) {
         fprintf(stdout, "  (skipped — libjvm not loaded)\n");
         return true;
@@ -1130,7 +1130,7 @@ static int run_all_tests() {
     RUN_TEST(test_find_vtable_slot_correct);
     RUN_TEST(test_find_vtable_slot_wrong_expected);
     RUN_TEST(test_find_vtable_slot_bad_symbol);
-    RUN_TEST(test_all_slot_descriptors);
+    RUN_TEST(test_all_vtable_slots);
 
     int passed = 0, failed = 0;
     for (int i = 0; i < g_nresults; i++)
@@ -1168,7 +1168,7 @@ make -C hotpatch hotpatch_test && ./hotpatch/hotpatch_test
 # [PASS] test_find_vtable_slot_correct    (skip if no libjvm)
 # [PASS] test_find_vtable_slot_wrong_expected
 # [PASS] test_find_vtable_slot_bad_symbol
-# [PASS] test_all_slot_descriptors
+# [PASS] test_all_vtable_slots
 # Results: 8 passed, 0 failed
 ```
 
@@ -1207,7 +1207,7 @@ These 5 agents use `VtablePatch` with raw slot strings but no `jvmtiEnv`. They d
 
 - [ ] **Step 1: Apply the pattern to each agent**
 
-For each agent, find the `g_patch.apply("libjvm", ...)` call and replace with the descriptor form. Also add `#include "hotpatch/slot_descriptors.h"` if missing.
+For each agent, find the `g_patch.apply("libjvm", ...)` call and replace with the descriptor form. The slot definitions now live inline, so no extra include is needed.
 
 **exception-suppressor:** (`experiments/exception-suppressor/exception_suppressor.cpp`)
 ```cpp
@@ -1218,7 +1218,7 @@ For each agent, find the `g_patch.apply("libjvm", ...)` call and replace with th
     if (!g_patch.apply(hp::slots::ASYNC_EXCEPTION_DO_THREAD,
                        (void*)replacement_do_thread)) {
 ```
-Add `#include "hotpatch/slot_descriptors.h"` after the hotpatch.h include.
+Add the inline slot definitions after the hotpatch.h include.
 
 **heap-dump-hijack:** (`experiments/heap-dump-hijack/heap_dump_hijack.cpp`)
 ```cpp
@@ -1288,7 +1288,7 @@ java -agentpath:experiments/jit-logger/libjit_logger.dylib -version 2>&1 | head 
 git add experiments/exception-suppressor/ experiments/heap-dump-hijack/ \
         experiments/jfr-throttle-override/ experiments/jit-logger/ \
         experiments/memory-pool-faker/ experiments/thread-dump-spy/ \
-        hotpatch/slot_descriptors.h
+        hotpatch/hotpatch.h
 git commit -m "refactor(agents): Group B — switch raw-slot apply() to VtableSlot descriptors"
 ```
 
@@ -1348,7 +1348,7 @@ Full refactored `system_gc_guard.cpp`:
  */
 
 #include "hotpatch/hotpatch.h"
-#include "hotpatch/slot_descriptors.h"
+// slot definitions are now inline; no extra include needed
 
 #include <jvmti.h>
 #include <jni.h>
@@ -1709,7 +1709,7 @@ make -C hotpatch test
 
 Address any test failures discovered. Common issues:
 - `g_ctx` not declared `static` at file scope in an agent (callbacks won't reach it)
-- Missing `#include "hotpatch/slot_descriptors.h"` in agents that switched to descriptors
+- Missing inline slot definitions in agents that switched to descriptors
 - `commit()` called before all `patch()`/`natives()` calls complete (check ordering)
 - New slot descriptors with wrong mangled method symbol (check via `find_vtable_slot` log)
 
@@ -1744,7 +1744,7 @@ git push
 | `InlinePatch` x86_64 trampoline | Task 3 |
 | Raw-slot `VtablePatch::apply` removed | Task 3 |
 | `HP_ALLOW_RAW_SLOT` gate | Task 3 |
-| New VtableSlot descriptors for Group B agents | Task 4 (slot_descriptors.h) |
+| New VtableSlot descriptors for Group B agents | Task 4 (inline slot definitions) |
 | C++ test runner with named cases | Task 5 |
 | Safe-mode test: wrong slot → auto-recover | Task 5 |
 | Safe-mode test: bad symbol → -1 | Task 5 |
