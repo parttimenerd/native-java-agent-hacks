@@ -34,8 +34,6 @@
 
 // VM_Operation::name() slot is resolved at runtime by scanning the vtable —
 // never hardcode a slot number (they shift between JDK versions).
-static const hp::VtableSlot k_vm_op_name_slot = {
-    "libjvm", "__ZTV12VM_Operation", "__ZNK12VM_Operation4nameEv", "VM_Operation::name()"};
 static int g_slot_vm_op_name = -1;
 
 typedef const char* (*name_fn_t)(void*);
@@ -121,7 +119,7 @@ static void JNICALL on_gc_finish(jvmtiEnv*) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static bool patch_all() {
-    g_slot_vm_op_name = hp::find_vtable_slot(k_vm_op_name_slot);
+    g_slot_vm_op_name = hp::find_vtable_slot(HP_SLOT(VM_Operation, name));
     if (g_slot_vm_op_name < 0) {
         HP_ERR("safepoint-logger: could not resolve VM_Operation::name() slot — names unavailable");
     }
