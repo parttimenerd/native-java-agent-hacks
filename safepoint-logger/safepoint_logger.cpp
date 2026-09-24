@@ -119,7 +119,8 @@ static void JNICALL on_gc_finish(jvmtiEnv*) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static bool patch_all() {
-    g_slot_vm_op_name = hp::find_vtable_slot(HP_SLOT(VM_Operation, name));
+    // VM_Operation::name() const — const anchor pins the virtual overload.
+    g_slot_vm_op_name = hp::find_vtable_slot(HP_SLOT_ARGS(VM_Operation, name, const));
     if (g_slot_vm_op_name < 0) {
         HP_ERR("safepoint-logger: could not resolve VM_Operation::name() slot — names unavailable");
     }

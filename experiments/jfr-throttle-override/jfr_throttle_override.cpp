@@ -1,15 +1,16 @@
 /*
  * jfr-throttle-override — educational vtable hack
  *
- * Patches JfrEventThrottler::next_window_params() (slot 3) — the virtual
- * method the JFR adaptive sampler calls at each window boundary to decide
- * how many events to allow in the next sampling window.
+ * Patches JfrEventThrottler::next_window_params() (slot resolved at runtime)
+ * — the virtual method the JFR adaptive sampler calls at each window boundary
+ * to decide how many events to allow in the next sampling window.
  *
  * Category: 🎓 Educational
  */
 
 #include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
+#include "slots.h"
 
 #include <atomic>
 #include <stddef.h>
@@ -88,7 +89,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable(HP_SLOT(JfrEventThrottler, next_window_params),
+    int slot = hp::find_vtable_slot(JFR_EVENT_THROTTLER_NEXT_WINDOW);
+    if (slot < 0) {
+        HP_ERR("jfr-throttle-override: slot resolution failed");
+        return JNI_ERR;
+    }
+    auto& p = g_ctx.patch_vtable(JFR_EVENT_THROTTLER_NEXT_WINDOW,
                                  (next_window_params_fn_t)replacement_next_window_params);
     if (!g_ctx.ok()) {
         HP_ERR("jfr-throttle-override: vtable patch failed");
@@ -102,7 +108,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
     HP_INFO("jfr-throttle-override: JfrEventThrottler::next_window_params "
-            "patched at slot 3 — all JFR throttling overridden to max rate");
+            "patched at slot %d — all JFR throttling overridden to max rate",
+            slot);
     return JNI_OK;
 }
 

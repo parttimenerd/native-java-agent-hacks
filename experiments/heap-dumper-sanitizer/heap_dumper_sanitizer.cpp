@@ -16,6 +16,7 @@
 #include <jni.h>
 #include "hotpatch/hotpatch.h"
 #include "../../hotpatch/hotpatch_jni.h"
+#include "slots.h"
 
 #include <algorithm>
 #include <atomic>
@@ -208,6 +209,11 @@ static void splice_marker_into_file(const char* path) {
 
 static char g_dump_path[4096] = {};
 
+// Struct layouts below verified on SapMachine 25 aarch64 by reading back path
+// strings and file contents at runtime; neither DumpWriter nor fileWriter is
+// in gHotSpotVMStructs:
+//   DumpWriter +0x28 : _file_writer (fileWriter*)
+//   fileWriter +0x08 : buffer/char* field, +0x18 : write position (size_t)
 static void capture_dump_path_if_metadata(void* dw, uint8_t first_byte) {
     if (first_byte != 0x4a) return; // only the metadata DumpWriter
     if (g_dump_path[0]) return;     // already captured
@@ -650,9 +656,9 @@ static void JNICALL replacement_doit(void* vmhd) {
     g_zeroed_bytes.store(0, std::memory_order_relaxed);
     g_dump_path[0] = '\0';
 
-    // Patch DumpWriter::flush (standalone, dynamic — installed only during doit)
-    bool patched = g_flush_patch._init("libjvm", hp::make_vtable_sym("DumpWriter").c_str(),
-                                       "__ZN10DumpWriter5flushEv", (flush_fn_t)replacement_flush);
+    // Patch DumpWriter::flush (standalone, dynamic — installed only during doit).
+    // DumpWriter::flush() — single zero-arg overload, verified against libjvm symbols.
+    bool patched = g_flush_patch._init(HP_SLOT(DumpWriter, flush), (flush_fn_t)replacement_flush);
     if (!patched)
         HP_ERR("heap-dumper-sanitizer: VtablePatch on DumpWriter::flush failed");
     else
@@ -706,7 +712,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p = g_ctx.patch_vtable(HP_SLOT(VM_HeapDumper, doit), (doit_fn_t)replacement_doit);
+    auto& p = g_ctx.patch_vtable(VM_HEAP_DUMPER_DOIT, (doit_fn_t)replacement_doit);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_doit = p.orig;
 

@@ -2,5 +2,4 @@
 #pragma once
 #include "../../hotpatch/hotpatch.h"
 
-static const hp::VtableSlot VM_THREADDUMP_DOIT = {
-    "libjvm", "__ZTV13VM_ThreadDump", "__ZN13VM_ThreadDump4doitEv", "VM_ThreadDump::doit()"};
+static const hp::SlotSpec VM_THREADDUMP_DOIT = HP_SLOT(VM_ThreadDump, doit);

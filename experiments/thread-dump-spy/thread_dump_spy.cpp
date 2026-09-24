@@ -41,8 +41,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable<doit_fn_t>(VM_THREADDUMP_DOIT.lib, VM_THREADDUMP_DOIT.vtable_sym,
-                                            VM_THREADDUMP_DOIT.method_sym, replacement_doit);
+    int slot = hp::find_vtable_slot(VM_THREADDUMP_DOIT);
+    if (slot < 0) {
+        HP_ERR("thread-dump-spy: slot resolution failed");
+        return JNI_ERR;
+    }
+    auto& p = g_ctx.patch_vtable<doit_fn_t>(VM_THREADDUMP_DOIT, replacement_doit);
     if (!g_ctx.ok()) {
         HP_ERR("thread-dump-spy: vtable patch failed");
         return JNI_ERR;
@@ -54,7 +58,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
-    HP_INFO("thread-dump-spy: VM_ThreadDump::doit patched at slot 0");
+    HP_INFO("thread-dump-spy: VM_ThreadDump::doit patched at slot %d", slot);
     HP_INFO("thread-dump-spy: jstack, jcmd Thread.print, and ThreadMXBean.dumpAllThreads all "
             "monitored");
     return JNI_OK;

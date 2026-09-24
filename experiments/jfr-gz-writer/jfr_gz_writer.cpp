@@ -46,6 +46,7 @@
 #include <jvmti.h>
 #include <jni.h>
 #include "hotpatch/hotpatch.h"
+#include "slots.h"
 #include <zlib.h>
 #include <zstd.h>
 #include <fcntl.h>
@@ -680,6 +681,8 @@ static void install() {
 
     // JfrChunkWriter::close() — fires for every chunk close (periodic + rec.close()).
     // This is the primary hook; the safepoint VM-ops below are belt-and-suspenders.
+    // JfrChunkWriter::close() — single zero-arg overload, verified in the
+    // libjvm symbol table.
     if (g_patch_cw_close._init(HP_FN(JfrChunkWriter, close), hooked_cw_close)) {
         g_orig_cw_close = g_patch_cw_close.orig;
         HP_INFO("jfr-gz-writer: JfrChunkWriter::close hooked");
@@ -688,14 +691,14 @@ static void install() {
                "chunk");
     }
 
-    if (g_patch_write._init(HP_SLOT(JfrSafepointWriteVMOperation, doit), hooked_write_doit)) {
+    if (g_patch_write._init(JFR_SAFEPOINT_WRITE_DOIT, hooked_write_doit)) {
         g_orig_write_doit = g_patch_write.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointWriteVMOperation::doit hooked");
     } else {
         HP_ERR("jfr-gz-writer: failed to hook JfrSafepointWriteVMOperation::doit");
     }
 
-    if (g_patch_clear._init(HP_SLOT(JfrSafepointClearVMOperation, doit), hooked_clear_doit)) {
+    if (g_patch_clear._init(JFR_SAFEPOINT_CLEAR_DOIT, hooked_clear_doit)) {
         g_orig_clear_doit = g_patch_clear.orig;
         HP_INFO("jfr-gz-writer: JfrSafepointClearVMOperation::doit hooked");
     } else {
@@ -836,18 +839,24 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
         HP_INFO("jfr-gz-writer: compress = %s", cname);
     }
 
-    g_chunk_path = (chunk_path_fn)hp::find_symbol("libjvm", "__ZNK8JfrChunk4pathEv");
+    // path() is a single zero-arg overload (verified: one symbol in libjvm);
+    // the "const" anchor asserts path() is const-qualified:  JfrChunk::path() const
+    const hp::FnSpec chunk_path_spec{"libjvm", "JfrChunk", "path", "const"};
+    g_chunk_path = (chunk_path_fn)hp::find_fn_by_demangled(chunk_path_spec);
     if (!g_chunk_path) HP_INFO("jfr-gz-writer: JfrChunk::path not found — will use F_GETPATH");
 
     // JfrRepository::chunkwriter() — used in shutdown fallback.
-    g_chunkwriter_fn =
-        (chunkwriter_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository11chunkwriterEv");
+    // chunkwriter() is a single zero-arg overload, verified in the libjvm
+    // symbol table — HP_FN is unambiguous here.
+    g_chunkwriter_fn = (chunkwriter_fn)hp::find_fn_by_demangled(HP_FN(JfrRepository, chunkwriter));
     if (!g_chunkwriter_fn)
         HP_INFO(
             "jfr-gz-writer: JfrRepository::chunkwriter not found — fallback strategy 1 disabled");
 
     // JfrRepository::instance() — used to find recording directory in fallback.
-    g_repository_fn = (repository_fn)hp::find_symbol("libjvm", "__ZN13JfrRepository8instanceEv");
+    // instance() is a single zero-arg static, verified in the libjvm symbol
+    // table — HP_FN is unambiguous here.
+    g_repository_fn = (repository_fn)hp::find_fn_by_demangled(HP_FN(JfrRepository, instance));
     if (!g_repository_fn)
         HP_INFO("jfr-gz-writer: JfrRepository::instance not found — fallback strategy 2 disabled");
 

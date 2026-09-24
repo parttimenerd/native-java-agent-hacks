@@ -2,37 +2,23 @@
 #pragma once
 #include "../../hotpatch/hotpatch.h"
 
-static const hp::VtableSlot SYSTEMGC_DCMD_EXECUTE = {
-    "libjvm", "__ZTV12SystemGCDCmd", "__ZN12SystemGCDCmd7executeE10DCmdSourceP10JavaThread",
-    "SystemGCDCmd::execute(DCmdSource, JavaThread*)"};
-
-static const hp::VtableSlot HEAPDUMP_DCMD_EXECUTE = {
-    "libjvm", "__ZTV12HeapDumpDCmd", "__ZN12HeapDumpDCmd7executeE10DCmdSourceP10JavaThread",
-    "HeapDumpDCmd::execute(DCmdSource, JavaThread*)"};
-
-static const hp::VtableSlot THREADDUMP_DCMD_EXECUTE = {
-    "libjvm", "__ZTV14ThreadDumpDCmd", "__ZN14ThreadDumpDCmd7executeE10DCmdSourceP10JavaThread",
-    "ThreadDumpDCmd::execute(DCmdSource, JavaThread*)"};
-
-static const hp::VtableSlot THREADDUMP_TO_FILE_DCMD_EXECUTE = {
-    "libjvm", "__ZTV20ThreadDumpToFileDCmd",
-    "__ZN20ThreadDumpToFileDCmd7executeE10DCmdSourceP10JavaThread",
-    "ThreadDumpToFileDCmd::execute(DCmdSource, JavaThread*)"};
-
-static const hp::VtableSlot JFR_START_DCMD_EXECUTE = {
-    "libjvm", "__ZTV27JfrStartFlightRecordingDCmd",
-    "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
-    "JfrStartFlightRecordingDCmd::execute(DCmdSource, JavaThread*)"};
-
-static const hp::VtableSlot JFR_CONFIGURE_DCMD_EXECUTE = {
-    "libjvm", "__ZTV30JfrConfigureFlightRecorderDCmd",
-    "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
-    "JfrConfigureFlightRecorderDCmd::execute(DCmdSource, JavaThread*)"};
-
-static const hp::VtableSlot JFR_DUMP_DCMD_EXECUTE = {
-    "libjvm", "__ZTV26JfrDumpFlightRecordingDCmd", "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
-    "JfrDumpFlightRecordingDCmd::execute(DCmdSource, JavaThread*)"};
-
-static const hp::VtableSlot JFR_STOP_DCMD_EXECUTE = {
-    "libjvm", "__ZTV26JfrStopFlightRecordingDCmd", "__ZN7JfrDCmd7executeE10DCmdSourceP10JavaThread",
-    "JfrStopFlightRecordingDCmd::execute(DCmdSource, JavaThread*)"};
+static const hp::SlotSpec SYSTEMGC_DCMD_EXECUTE =
+    HP_SLOT_ARGS(SystemGCDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec HEAPDUMP_DCMD_EXECUTE =
+    HP_SLOT_ARGS(HeapDumpDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec THREADDUMP_DCMD_EXECUTE =
+    HP_SLOT_ARGS(ThreadDumpDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec THREADDUMP_TO_FILE_DCMD_EXECUTE =
+    HP_SLOT_ARGS(ThreadDumpToFileDCmd, execute, DCmdSource, JavaThread*);
+// The JFR dcmds do not override execute() — the vtable slot points to the
+// inherited JfrDCmd::execute implementation.
+static const hp::SlotSpec JFR_START_DCMD_EXECUTE =
+    HP_SLOT_INHERITED_ARGS(JfrStartFlightRecordingDCmd, JfrDCmd, execute, DCmdSource, JavaThread*);
+// JfrConfigureFlightRecorderDCmd provides its own execute() override
+// (verified via nm on libjvm — a local text symbol).
+static const hp::SlotSpec JFR_CONFIGURE_DCMD_EXECUTE =
+    HP_SLOT_ARGS(JfrConfigureFlightRecorderDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec JFR_DUMP_DCMD_EXECUTE =
+    HP_SLOT_INHERITED_ARGS(JfrDumpFlightRecordingDCmd, JfrDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec JFR_STOP_DCMD_EXECUTE =
+    HP_SLOT_INHERITED_ARGS(JfrStopFlightRecordingDCmd, JfrDCmd, execute, DCmdSource, JavaThread*);

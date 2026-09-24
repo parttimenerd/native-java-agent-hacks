@@ -50,8 +50,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p = g_ctx.patch_vtable<doit_fn_t>(VM_HEAP_DUMPER_DOIT.lib, VM_HEAP_DUMPER_DOIT.vtable_sym,
-                                            VM_HEAP_DUMPER_DOIT.method_sym, replacement_doit);
+    auto& p = g_ctx.patch_vtable<doit_fn_t>(VM_HEAP_DUMPER_DOIT, replacement_doit);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig = p.orig;
 

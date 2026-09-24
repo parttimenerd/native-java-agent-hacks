@@ -55,6 +55,9 @@ typedef void* (*attempt_at_sp_fn)(void* heap, size_t word_size, bool expect_null
 static attempt_at_sp_fn g_attempt_at_safepoint = nullptr;
 static void* g_g1_heap = nullptr;
 
+// VM_G1CollectForAllocation field layout (gcVMOperations.hpp, SapMachine 25
+// aarch64 — this class is not in gHotSpotVMStructs, offsets verified by
+// disassembly):  +0x20 = _word_size (size_t), +0x28 = _result (HeapWord*)
 static void replacement_collect_for_alloc_doit(void* op) {
     size_t word_size;
     memcpy(&word_size, (char*)op + 0x20, sizeof(word_size));
@@ -90,16 +93,23 @@ static bool patch_vtables() {
     }
     g_g1_heap = heap_obj;
 
-    g_attempt_at_safepoint = (attempt_at_sp_fn)hp::find_symbol(
-        "libjvm", "__ZN15G1CollectedHeap31attempt_allocation_at_safepointEmb");
+    g_attempt_at_safepoint = (attempt_at_sp_fn)hp::find_fn_by_demangled(
+        HP_FN_ARGS(G1CollectedHeap, attempt_allocation_at_safepoint, unsigned long, bool));
     if (!g_attempt_at_safepoint) HP_ERR("attempt_allocation_at_safepoint not found");
 
     HP_DBG("G1CollectedHeap @ %p  vptr @ %p", heap_obj, *(void***)heap_obj);
 
     // Auto-size the per-instance vtable copy from the loaded vtable
-    if (!g_g1_patch.prepare(heap_obj, HP_SLOT(G1CollectedHeap, collect))) return false;
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect), (void*)replacement_collect);
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection),
+    // libjvm symbols: G1CollectedHeap::collect(GCCause::Cause) — single overload,
+    // args verified.
+    if (!g_g1_patch.prepare(heap_obj, HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause)))
+        return false;
+    g_g1_patch.patch_slot(HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause),
+                          (void*)replacement_collect);
+    // G1CollectedHeap::do_full_collection(bool) — the other overload
+    // do_full_collection(bool, bool, unsigned long) is not virtual; arg "bool" anchors
+    // both, but only the single-arg override exists in the vtable.
+    g_g1_patch.patch_slot(HP_SLOT_ARGS(G1CollectedHeap, do_full_collection, bool),
                           (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
     HP_INFO("G1CollectedHeap vtable patched");

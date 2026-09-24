@@ -2,6 +2,5 @@
 #pragma once
 #include "../../hotpatch/hotpatch.h"
 
-static const hp::VtableSlot SUSPENDTHREAD_DO_THREAD = {
-    "libjvm", "__ZTV22SuspendThreadHandshake", "__ZN22SuspendThreadHandshake9do_threadEP6Thread",
-    "SuspendThreadHandshake::do_thread(Thread*)"};
+static const hp::SlotSpec SUSPENDTHREAD_DO_THREAD =
+    HP_SLOT_ARGS(SuspendThreadHandshake, do_thread, Thread*);

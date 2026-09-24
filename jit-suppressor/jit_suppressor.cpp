@@ -44,7 +44,8 @@
 
 // ── Method::set_not_compilable / flag bits ────────────────────────────────────
 //
-// Verified via disassembly of SapMachine 25 aarch64:
+// Verified via disassembly of SapMachine 25 aarch64 (Method layout is not in
+// gHotSpotVMStructs, so the _flags offset is fixed per-JVM):
 //   set_not_compilable(reason, comp_level=-1, report=false)
 //     → atomically ORs (0x200 | 0x100) into *(uint32_t*)(method + 0x30)
 //   is_not_compilable(comp_level=-1)
@@ -309,8 +310,8 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass kla
 
 static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
     // Resolve Method::set_not_compilable
-    g_set_not_compilable =
-        (set_not_compilable_fn)hp::find_symbol("libjvm", "__ZN6Method18set_not_compilableEPKcib");
+    g_set_not_compilable = (set_not_compilable_fn)hp::find_fn_by_demangled(
+        HP_FN_ARGS(Method, set_not_compilable, char const*, int, bool));
     if (!g_set_not_compilable) {
         HP_ERR("jit-suppressor: Method::set_not_compilable not found — agent disabled");
     } else {

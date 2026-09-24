@@ -2,6 +2,5 @@
 #pragma once
 #include "../../hotpatch/hotpatch.h"
 
-static const hp::VtableSlot THREADDUMP_DCMD_EXECUTE = {
-    "libjvm", "__ZTV14ThreadDumpDCmd", "__ZN14ThreadDumpDCmd7executeE10DCmdSourceP10JavaThread",
-    "ThreadDumpDCmd::execute(DCmdSource, JavaThread*)"};
+static const hp::SlotSpec THREADDUMP_DCMD_EXECUTE =
+    HP_SLOT_ARGS(ThreadDumpDCmd, execute, DCmdSource, JavaThread*);

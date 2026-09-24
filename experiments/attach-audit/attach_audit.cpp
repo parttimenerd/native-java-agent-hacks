@@ -198,51 +198,37 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p0 = g_ctx.patch_vtable<execute_fn_t>(
-        SYSTEMGC_DCMD_EXECUTE.lib, SYSTEMGC_DCMD_EXECUTE.vtable_sym,
-        SYSTEMGC_DCMD_EXECUTE.method_sym, replacement_gc_run);
+    auto& p0 = g_ctx.patch_vtable<execute_fn_t>(SYSTEMGC_DCMD_EXECUTE, replacement_gc_run);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_gc_run = p0.orig;
 
-    auto& p1 = g_ctx.patch_vtable<execute_fn_t>(
-        HEAPDUMP_DCMD_EXECUTE.lib, HEAPDUMP_DCMD_EXECUTE.vtable_sym,
-        HEAPDUMP_DCMD_EXECUTE.method_sym, replacement_gc_heap_dump);
+    auto& p1 = g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE, replacement_gc_heap_dump);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_gc_heap_dump = p1.orig;
 
-    auto& p2 = g_ctx.patch_vtable<execute_fn_t>(
-        THREADDUMP_DCMD_EXECUTE.lib, THREADDUMP_DCMD_EXECUTE.vtable_sym,
-        THREADDUMP_DCMD_EXECUTE.method_sym, replacement_thread_print);
+    auto& p2 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_DCMD_EXECUTE, replacement_thread_print);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_thread_print = p2.orig;
 
-    auto& p3 = g_ctx.patch_vtable<execute_fn_t>(
-        THREADDUMP_TO_FILE_DCMD_EXECUTE.lib, THREADDUMP_TO_FILE_DCMD_EXECUTE.vtable_sym,
-        THREADDUMP_TO_FILE_DCMD_EXECUTE.method_sym, replacement_thread_dump_to_file);
+    auto& p3 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_TO_FILE_DCMD_EXECUTE,
+                                                replacement_thread_dump_to_file);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_thread_dump_to_file = p3.orig;
 
-    auto& p4 = g_ctx.patch_vtable<execute_fn_t>(
-        JFR_START_DCMD_EXECUTE.lib, JFR_START_DCMD_EXECUTE.vtable_sym,
-        JFR_START_DCMD_EXECUTE.method_sym, replacement_jfr_start);
+    auto& p4 = g_ctx.patch_vtable<execute_fn_t>(JFR_START_DCMD_EXECUTE, replacement_jfr_start);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_start = p4.orig;
 
-    auto& p5 = g_ctx.patch_vtable<execute_fn_t>(
-        JFR_CONFIGURE_DCMD_EXECUTE.lib, JFR_CONFIGURE_DCMD_EXECUTE.vtable_sym,
-        JFR_CONFIGURE_DCMD_EXECUTE.method_sym, replacement_jfr_configure);
+    auto& p5 =
+        g_ctx.patch_vtable<execute_fn_t>(JFR_CONFIGURE_DCMD_EXECUTE, replacement_jfr_configure);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_configure = p5.orig;
 
-    auto& p6 = g_ctx.patch_vtable<execute_fn_t>(
-        JFR_DUMP_DCMD_EXECUTE.lib, JFR_DUMP_DCMD_EXECUTE.vtable_sym,
-        JFR_DUMP_DCMD_EXECUTE.method_sym, replacement_jfr_dump);
+    auto& p6 = g_ctx.patch_vtable<execute_fn_t>(JFR_DUMP_DCMD_EXECUTE, replacement_jfr_dump);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_dump = p6.orig;
 
-    auto& p7 = g_ctx.patch_vtable<execute_fn_t>(
-        JFR_STOP_DCMD_EXECUTE.lib, JFR_STOP_DCMD_EXECUTE.vtable_sym,
-        JFR_STOP_DCMD_EXECUTE.method_sym, replacement_jfr_stop);
+    auto& p7 = g_ctx.patch_vtable<execute_fn_t>(JFR_STOP_DCMD_EXECUTE, replacement_jfr_stop);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig_jfr_stop = p7.orig;
 

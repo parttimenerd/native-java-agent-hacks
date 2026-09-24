@@ -320,7 +320,7 @@ static void load_symbols() {
 
     // VMThread::execute
     g_vmthread_execute =
-        (vmthread_execute_fn)hp::find_symbol("libjvm", "_ZN8VMThread7executeEP12VM_Operation");
+        (vmthread_execute_fn)hp::find_fn_by_demangled(HP_FN_ARGS(VMThread, execute, VM_Operation*));
 
     fprintf(stderr, "safepoint_hijack: symbols loaded:\n");
     fprintf(stderr, "  poll_page_armed    @ %p = 0x%llx\n", g_poll_page_armed,

@@ -70,8 +70,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     // Resolve ciMethod::print_short_name(outputStream*)
-    g_print_short_name = (print_short_name_fn_t)hp::find_symbol(
-        "libjvm", "__ZN8ciMethod16print_short_nameEP12outputStream");
+    g_print_short_name = (print_short_name_fn_t)hp::find_fn_by_demangled(
+        HP_FN_ARGS(ciMethod, print_short_name, outputStream*));
 
     // tty is a global variable in libjvm: outputStream* tty
     void** tty_ptr = (void**)hp::find_symbol("libjvm", "_ZL3tty");
@@ -83,9 +83,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         g_print_short_name = nullptr;
     }
 
-    auto& p = g_ctx.patch_vtable<compile_method_fn_t>(
-        C2COMPILER_COMPILE_METHOD.lib, C2COMPILER_COMPILE_METHOD.vtable_sym,
-        C2COMPILER_COMPILE_METHOD.method_sym, replacement_compile_method);
+    int slot = hp::find_vtable_slot(C2COMPILER_COMPILE_METHOD);
+    if (slot < 0) {
+        HP_ERR("jit-logger: slot resolution failed");
+        return JNI_ERR;
+    }
+    auto& p = g_ctx.patch_vtable<compile_method_fn_t>(C2COMPILER_COMPILE_METHOD,
+                                                      replacement_compile_method);
     if (!g_ctx.ok()) {
         HP_ERR("jit-logger: vtable patch failed");
         return JNI_ERR;
@@ -97,7 +101,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
-    HP_INFO("jit-logger: C2Compiler::compile_method patched at slot 4");
+    HP_INFO("jit-logger: C2Compiler::compile_method patched at slot %d", slot);
     return JNI_OK;
 }
 

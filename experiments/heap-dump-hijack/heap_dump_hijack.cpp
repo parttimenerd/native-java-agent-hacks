@@ -70,8 +70,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE.lib, HEAPDUMP_DCMD_EXECUTE.vtable_sym,
-                                     HEAPDUMP_DCMD_EXECUTE.method_sym, replacement_execute);
+    g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE, replacement_execute);
     if (!g_ctx.ok()) {
         HP_ERR("heap-dump-hijack: vtable patch failed");
         return JNI_ERR;
@@ -82,7 +81,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
-    HP_INFO("heap-dump-hijack: HeapDumpDCmd::execute patched at slot 2");
+    HP_INFO("heap-dump-hijack: HeapDumpDCmd::execute patched (runtime-resolved)");
     HP_INFO("heap-dump-hijack: all jcmd GC.heap_dump calls will produce fake output");
     return JNI_OK;
 }

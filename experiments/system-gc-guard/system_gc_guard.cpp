@@ -89,8 +89,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    g_ctx.patch_vtable<execute_fn_t>(SYSTEMGC_DCMD_EXECUTE.lib, SYSTEMGC_DCMD_EXECUTE.vtable_sym,
-                                     SYSTEMGC_DCMD_EXECUTE.method_sym, replacement_execute);
+    g_ctx.patch_vtable<execute_fn_t>(SYSTEMGC_DCMD_EXECUTE, replacement_execute);
     if (!g_ctx.ok()) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};

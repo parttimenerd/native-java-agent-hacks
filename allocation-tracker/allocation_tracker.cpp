@@ -60,7 +60,9 @@ static hp::AgentContext g_ctx("allocation-tracker");
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    auto& p = g_ctx.patch_vtable(HP_SLOT(G1CollectedHeap, mem_allocate),
+    // G1CollectedHeap::mem_allocate(unsigned long, bool*) — single overload, args
+    // verified against libjvm symbols.
+    auto& p = g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long, bool*),
                                  (mem_allocate_t)replacement_mem_allocate);
     if (!g_ctx.ok()) {
         HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate()");

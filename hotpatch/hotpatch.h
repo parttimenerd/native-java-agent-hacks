@@ -1585,6 +1585,10 @@ struct SlotSpec {
     const char* method_name; ///< Unmangled method name, e.g. "doit"
     const char* arg_types;   ///< Optional arg types for disambiguation,
                              ///< e.g. "GCCause::Cause" — nullptr = first match
+    /// Optional: class whose implementation occupies the slot — for methods
+    /// inherited (not overridden) from a base class, e.g. JfrDCmd::execute in
+    /// a JfrStartFlightRecordingDCmd vtable. nullptr = use class_name.
+    const char* method_class = nullptr;
 };
 
 /*
@@ -1717,7 +1721,8 @@ inline int find_vtable_slot(const SlotSpec& s, int max_scan = 512) {
         HP_ERR("find_vtable_slot: vtable base %p not readable", (void*)base);
         return -1;
     }
-    std::string prefix = std::string(s.class_name) + "::" + s.method_name + "(";
+    const char* mclass = (s.method_class && s.method_class[0]) ? s.method_class : s.class_name;
+    std::string prefix = std::string(mclass) + "::" + s.method_name + "(";
     for (int i = 0; i < max_scan; i++) {
         if (!detail::is_readable(base + i)) break;
         if (!base[i]) break;
@@ -1731,13 +1736,13 @@ inline int find_vtable_slot(const SlotSpec& s, int max_scan = 512) {
         if (s.arg_types && s.arg_types[0] != '\0') {
             if (dm.find(s.arg_types, pos + prefix.size() - 1) == std::string::npos) continue;
         }
-        HP_INFO("find_vtable_slot: %s::%s found at slot %d (%s)", s.class_name, s.method_name, i,
-                dm.c_str());
+        HP_INFO("find_vtable_slot: %s::%s (vtable of %s) found at slot %d (%s)", mclass,
+                s.method_name, s.class_name, i, dm.c_str());
         return i;
     }
-    HP_ERR("find_vtable_slot: %s::%s%s%s%s not found in '%s' vtable (0..%d)", s.class_name,
+    HP_ERR("find_vtable_slot: %s::%s%s%s%s (vtable of %s) not found in '%s' (0..%d)", mclass,
            s.method_name, s.arg_types ? "(" : "", s.arg_types ? s.arg_types : "",
-           s.arg_types ? ")" : "", s.lib, max_scan - 1);
+           s.arg_types ? ")" : "", s.class_name, s.lib, max_scan - 1);
     return -1;
 }
 
@@ -1757,6 +1762,12 @@ struct FnSpec {
     const char* lib;         // e.g. "libjvm"
     const char* class_name;  // unmangled class name, e.g. "JfrChunkWriter"
     const char* method_name; // unmangled method name, e.g. "close"
+    // Optional argument anchor for overload verification. Searched as a
+    // substring of the demangled signature at/after the '(' of the parameter
+    // list, e.g. "char const*, int, bool" or "VM_Operation*". Use the full
+    // parameter list verified against the platform demangler whenever the
+    // method is overloaded — see HP_FN_ARGS. nullptr = first match.
+    const char* arg_types = nullptr;
 };
 
 /*
@@ -1764,7 +1775,9 @@ struct FnSpec {
  *
  * Locate a non-virtual function by demangled name — no mangled symbol needed.
  * Iterates all exported symbols in the named library and returns the address of
- * the first one whose demangled name starts with "class_name::method_name(".
+ * the first one whose demangled name starts with "class_name::method_name(";
+ * when s.arg_types is set it must additionally appear at/after the '(' of the
+ * parameter list (same semantics as find_vtable_slot).
  *
  * Returns the function address, or nullptr if not found.
  *
@@ -1817,6 +1830,9 @@ inline void* find_fn_by_demangled(const FnSpec& s) {
             const char* sname = (raw[0] == '_') ? raw + 1 : raw;
             std::string dm = demangle(sname);
             if (dm.find(prefix) == 0) {
+                if (s.arg_types && s.arg_types[0] != '\0') {
+                    if (dm.find(s.arg_types, prefix.size() - 1) == std::string::npos) continue;
+                }
                 void* addr = (void*)((uintptr_t)nl.n_value + (uintptr_t)slide);
                 HP_INFO("find_fn_by_demangled: %s::%s found @ %p (%s)", s.class_name, s.method_name,
                         addr, dm.c_str());
@@ -1829,9 +1845,10 @@ inline void* find_fn_by_demangled(const FnSpec& s) {
     struct Ctx {
         const char* lib_substr;
         std::string prefix;
+        const char* arg_types;
         void* result;
     };
-    Ctx ctx{s.lib, prefix, nullptr};
+    Ctx ctx{s.lib, prefix, s.arg_types, nullptr};
 
     dl_iterate_phdr(
         [](struct dl_phdr_info* info, size_t, void* data) -> int {
@@ -1897,6 +1914,10 @@ inline void* find_fn_by_demangled(const FnSpec& s) {
                 if (strsz > 0 && sym.st_name >= (uint32_t)strsz) continue;
                 std::string dm = demangle(strtab + sym.st_name);
                 if (dm.find(c->prefix) == 0) {
+                    if (c->arg_types && c->arg_types[0] != '\0') {
+                        if (dm.find(c->arg_types, c->prefix.size() - 1) == std::string::npos)
+                            continue;
+                    }
                     c->result = (void*)(info->dlpi_addr + sym.st_value);
                     return 1;
                 }
@@ -3019,6 +3040,18 @@ inline void log_patch_inventory() {
         lib, #cls, #method, nullptr                                                                \
     }
 
+// HP_SLOT_INHERITED(cls, method_cls, method) — scan the vtable of `cls` for a
+// slot whose implementation is inherited (not overridden) from `method_cls`.
+// E.g. JfrStartFlightRecordingDCmd's execute() slot points to JfrDCmd::execute.
+#define HP_SLOT_INHERITED(cls, method_cls, method)                                                 \
+    hp::SlotSpec {                                                                                 \
+        "libjvm", #cls, #method, nullptr, #method_cls                                              \
+    }
+#define HP_SLOT_INHERITED_ARGS(cls, method_cls, method, ...)                                       \
+    hp::SlotSpec {                                                                                 \
+        "libjvm", #cls, #method, #__VA_ARGS__, #method_cls                                         \
+    }
+
 // ─────────────────────────────────────────────────────────────────────────────
 // HP_FN / HP_FN_IN — construct hp::FnSpec literals for InlinePatch
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3026,12 +3059,20 @@ inline void log_patch_inventory() {
 // HP_FN(ClassName, method_name)
 //   Locates a non-virtual member function by demangled name at runtime.
 //   No mangled symbol string needed.  Default lib is "libjvm".
+//   Matches the first overload of method_name in the symbol table.
 //   e.g.  g_ctx.patch_inline(HP_FN(JfrChunkWriter, close), my_hook)
 //
-// HP_FN_IN(lib, ClassName, method_name)
-//   Like HP_FN but with an explicit library name.
+// HP_FN_ARGS(ClassName, method_name, arg_types...)
+//   Like HP_FN but requires the demangled signature to contain arg_types
+//   at/after the '(' of the parameter list — always use this (or verify the
+//   method has a single overload) when converting a symbol with arguments.
+//   Verify arg_types against the platform demangler's actual output, e.g.
+//   HP_FN_ARGS(Method, set_not_compilable, char const*, int, bool)
 //
-// Both produce an hp::FnSpec literal — zero runtime cost at definition time;
+// HP_FN_IN / HP_FN_IN_ARGS(lib, ...)
+//   Like HP_FN / HP_FN_ARGS but with an explicit library name.
+//
+// All produce an hp::FnSpec literal — zero runtime cost at definition time;
 // the demangled-name scan happens on first use in _init.
 
 #define HP_FN(cls, method)                                                                         \
@@ -3039,7 +3080,17 @@ inline void log_patch_inventory() {
         "libjvm", #cls, #method                                                                    \
     }
 
+#define HP_FN_ARGS(cls, method, ...)                                                               \
+    hp::FnSpec {                                                                                   \
+        "libjvm", #cls, #method, #__VA_ARGS__                                                      \
+    }
+
 #define HP_FN_IN(lib, cls, method)                                                                 \
     hp::FnSpec {                                                                                   \
         lib, #cls, #method                                                                         \
+    }
+
+#define HP_FN_IN_ARGS(lib, cls, method, ...)                                                       \
+    hp::FnSpec {                                                                                   \
+        lib, #cls, #method, #__VA_ARGS__                                                           \
     }

@@ -72,7 +72,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     hp::g_log_level = hp::parse_log_level(options);
 
     auto& p =
-        g_ctx.patch_vtable(HP_SLOT(G1CollectedHeap, capacity), (capacity_t)replacement_capacity);
+        // G1CollectedHeap::capacity() const — single zero-arg overload, virtual.
+        g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, capacity, const),
+                           (capacity_t)replacement_capacity);
     if (!g_ctx.ok()) {
         HP_ERR("capacity_monitor: failed to patch");
         return 1;
