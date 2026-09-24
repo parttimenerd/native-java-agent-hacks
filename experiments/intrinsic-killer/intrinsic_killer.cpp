@@ -87,9 +87,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p = g_ctx.patch_vtable<is_intrinsic_fn_t>(
-        C2COMPILER_IS_INTRINSIC_SUPPORTED.lib, C2COMPILER_IS_INTRINSIC_SUPPORTED.vtable_sym,
-        C2COMPILER_IS_INTRINSIC_SUPPORTED.method_sym, replacement_is_intrinsic_supported);
+    auto& p = g_ctx.patch_vtable<is_intrinsic_fn_t>(C2COMPILER_IS_INTRINSIC_SUPPORTED,
+                                                    replacement_is_intrinsic_supported);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig = p.orig;
 

@@ -56,9 +56,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable<do_thread_fn_t>(
-        ASYNC_EXCEPTION_DO_THREAD.lib, ASYNC_EXCEPTION_DO_THREAD.vtable_sym,
-        ASYNC_EXCEPTION_DO_THREAD.method_sym, replacement_do_thread);
+    auto& p = g_ctx.patch_vtable<do_thread_fn_t>(ASYNC_EXCEPTION_DO_THREAD, replacement_do_thread);
     if (!g_ctx.ok()) {
         HP_ERR("exception-suppressor: vtable patch failed");
         return JNI_ERR;
@@ -70,7 +68,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
-    HP_INFO("exception-suppressor: AsyncExceptionHandshake::do_thread patched at slot 0");
+    HP_INFO("exception-suppressor: AsyncExceptionHandshake::do_thread patched (runtime-resolved)");
     HP_INFO("exception-suppressor: all async exceptions (ThreadDeath, OOM, JVMTI inject) will be "
             "suppressed");
     return JNI_OK;

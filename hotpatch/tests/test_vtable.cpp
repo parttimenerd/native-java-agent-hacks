@@ -970,6 +970,14 @@ TEST_CASE("HP_FN produces correct FnSpec fields") {
     CHECK(strcmp(s.class_name, "JfrChunkWriter") == 0);
     CHECK(strcmp(s.method_name, "close") == 0);
     CHECK(strcmp(s.lib, "libjvm") == 0);
+    CHECK(s.arg_types == nullptr);
+}
+
+TEST_CASE("HP_FN_ARGS pins an argument anchor") {
+    auto s = HP_FN_ARGS(Method, set_not_compilable, char const*, int, bool);
+    CHECK(strcmp(s.class_name, "Method") == 0);
+    CHECK(strcmp(s.method_name, "set_not_compilable") == 0);
+    CHECK(strcmp(s.arg_types, "char const*, int, bool") == 0);
 }
 
 TEST_CASE("HP_FN_IN uses custom lib") {
@@ -977,6 +985,15 @@ TEST_CASE("HP_FN_IN uses custom lib") {
     CHECK(strcmp(s.lib, "libSystem") == 0);
     CHECK(strcmp(s.class_name, "JfrChunkWriter") == 0);
     CHECK(strcmp(s.method_name, "close") == 0);
+    CHECK(s.arg_types == nullptr);
+}
+
+TEST_CASE("HP_FN_IN_ARGS uses custom lib plus argument anchor") {
+    auto s = HP_FN_IN_ARGS("libSystem", LogFileStreamOutput, write, LogDecorations);
+    CHECK(strcmp(s.lib, "libSystem") == 0);
+    CHECK(strcmp(s.class_name, "LogFileStreamOutput") == 0);
+    CHECK(strcmp(s.method_name, "write") == 0);
+    CHECK(strcmp(s.arg_types, "LogDecorations") == 0);
 }
 
 TEST_CASE("find_fn_by_demangled: returns nullptr when libjvm not loaded") {

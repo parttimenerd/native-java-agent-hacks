@@ -75,9 +75,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p = g_ctx.patch_vtable<execute_fn_t>(
-        THREADDUMP_TO_FILE_DCMD_EXECUTE.lib, THREADDUMP_TO_FILE_DCMD_EXECUTE.vtable_sym,
-        THREADDUMP_TO_FILE_DCMD_EXECUTE.method_sym, replacement_execute);
+    auto& p =
+        g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_TO_FILE_DCMD_EXECUTE, replacement_execute);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig = p.orig;
     (void)g_orig;

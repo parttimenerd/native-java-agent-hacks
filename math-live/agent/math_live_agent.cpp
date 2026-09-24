@@ -744,8 +744,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     if (!read_vm_structs()) return JNI_ERR;
 
     // Step 2: Locate Method::checked_resolve_jmethod_id private symbol
-    g_resolve_jmethod_id = (resolve_fn_t)hp::find_symbol(
-        "libjvm", "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID");
+    g_resolve_jmethod_id = (resolve_fn_t)hp::find_fn_by_demangled(
+        HP_FN_ARGS(Method, checked_resolve_jmethod_id, _jmethodID*));
     if (!g_resolve_jmethod_id) {
         fprintf(stderr, "math_live: cannot find checked_resolve_jmethod_id\n");
         return JNI_ERR;

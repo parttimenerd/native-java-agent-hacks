@@ -24,6 +24,7 @@
 #include <jni.h>
 #include "../../hotpatch/hotpatch.h"
 #include "../../hotpatch/hotpatch_jni.h"
+#include "slots.h"
 #include <atomic>
 #include <string.h>
 
@@ -138,14 +139,16 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    bool patched = g_patch._init(HP_SLOT(SuspendThreadHandshake, do_thread), replacement_do_thread);
+    // SuspendThreadHandshake::do_thread(Thread*) — single overload,
+    // Thread* arg verified against libjvm symbols (see slots.h).
+    bool patched = g_patch._init(SUSPENDTHREAD_DO_THREAD, replacement_do_thread);
 
     if (!patched) {
         // JDK >= 26 renamed the class.
         HP_INFO("suspend-immunity: SuspendThreadHandshake symbol missing — "
                 "trying JDK>=26 SuspendThreadHandshakeClosure");
-        patched =
-            g_patch._init(HP_SLOT(SuspendThreadHandshakeClosure, do_thread), replacement_do_thread);
+        patched = g_patch._init(HP_SLOT_ARGS(SuspendThreadHandshakeClosure, do_thread, Thread*),
+                                replacement_do_thread);
 
         if (!patched) {
             // JDK 28 defines do_thread inline; method symbol may be absent.

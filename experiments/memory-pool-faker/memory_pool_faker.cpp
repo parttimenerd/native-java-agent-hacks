@@ -68,9 +68,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable<get_memory_usage_fn_t>(
-        G1EDEN_POOL_GET_MEMORY_USAGE.lib, G1EDEN_POOL_GET_MEMORY_USAGE.vtable_sym,
-        G1EDEN_POOL_GET_MEMORY_USAGE.method_sym, replacement_get_memory_usage);
+    int slot = hp::find_vtable_slot(G1EDEN_POOL_GET_MEMORY_USAGE);
+    if (slot < 0) {
+        HP_ERR("memory-pool-faker: slot resolution failed");
+        return JNI_ERR;
+    }
+    auto& p = g_ctx.patch_vtable<get_memory_usage_fn_t>(G1EDEN_POOL_GET_MEMORY_USAGE,
+                                                        replacement_get_memory_usage);
     if (!g_ctx.ok()) {
         HP_ERR("memory-pool-faker: vtable patch failed");
         return JNI_ERR;
@@ -82,7 +86,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
 
-    HP_INFO("memory-pool-faker: G1EdenPool::get_memory_usage patched at slot 4");
+    HP_INFO("memory-pool-faker: G1EdenPool::get_memory_usage patched at slot %d", slot);
     HP_INFO("memory-pool-faker: Eden memory stats will be deflated by 100x");
     return JNI_OK;
 }

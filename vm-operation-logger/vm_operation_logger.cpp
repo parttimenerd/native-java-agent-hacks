@@ -62,7 +62,8 @@ static hp::AgentContext g_ctx("vm-operation-logger");
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    auto& p = g_ctx.patch_vtable(HP_SLOT(VM_Operation, name), (name_t)replacement_name);
+    // VM_Operation::name() const — const anchor pins the virtual overload.
+    auto& p = g_ctx.patch_vtable(HP_SLOT_ARGS(VM_Operation, name, const), (name_t)replacement_name);
     if (!g_ctx.ok()) {
         HP_ERR("vm_operation_logger: failed to patch");
         return 1;

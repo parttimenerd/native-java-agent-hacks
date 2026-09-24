@@ -182,15 +182,17 @@ static bool install_patch() {
         HP_ERR("structured-jvm-log-bridge: _tty stream is null");
         return false;
     }
-    if (!g_patch.prepare(stream, HP_SLOT(defaultStream, write))) return false;
-    int slot = hp::find_vtable_slot(HP_SLOT(defaultStream, write));
+    if (!g_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long)))
+        return false;
+    int slot = hp::find_vtable_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
     if (slot < 0) {
         HP_ERR("structured-jvm-log-bridge: failed to resolve defaultStream::write slot");
         return false;
     }
     void** orig_vptr = *(void***)stream;
     g_orig_write = (write_fn_t)orig_vptr[slot];
-    g_patch.patch_slot(HP_SLOT(defaultStream, write), (void*)hooked_write);
+    g_patch.patch_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long),
+                       (void*)hooked_write);
     g_patch.commit(stream);
     g_installed.store(true, std::memory_order_release);
     HP_INFO("structured-jvm-log-bridge: installed on _tty slot=%d orig=%p", slot,

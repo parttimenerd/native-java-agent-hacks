@@ -90,29 +90,17 @@ static Config g_cfg;
 using doit_epilogue_fn_t = void (*)(void* self);
 
 // Patches for every concrete VM_GC_Operation subclass so we intercept all GCs.
-// For subclasses that inherit VM_GC_Operation::doit_epilogue, we use the base
-// class method symbol — find_vtable_slot() will locate it in each vtable.
-struct VtableTarget {
-    const char* class_name;
-    const char* method_sym;
-    const char* description;
-};
-
-static constexpr VtableTarget TARGETS[] = {
-    {"VM_GC_Operation", "__ZN15VM_GC_Operation13doit_epilogueEv",
-     "VM_GC_Operation::doit_epilogue()"},
-    {"VM_G1CollectForAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv",
-     "VM_G1CollectForAllocation::doit_epilogue()"},
-    {"VM_G1CollectFull", "__ZN15VM_GC_Operation13doit_epilogueEv",
-     "VM_G1CollectFull::doit_epilogue()"},
-    {"VM_G1TryInitiateConcMark", "__ZN15VM_GC_Operation13doit_epilogueEv",
-     "VM_G1TryInitiateConcMark::doit_epilogue()"},
-    {"VM_GC_HeapInspection", "__ZN15VM_GC_Operation13doit_epilogueEv",
-     "VM_GC_HeapInspection::doit_epilogue()"},
-    {"VM_GC_Sync_Operation", "__ZN20VM_GC_Sync_Operation13doit_epilogueEv",
-     "VM_GC_Sync_Operation::doit_epilogue()"},
-    {"VM_G1PauseConcurrent", "__ZN20VM_G1PauseConcurrent13doit_epilogueEv",
-     "VM_G1PauseConcurrent::doit_epilogue()"},
+// Most subclasses inherit VM_GC_Operation::doit_epilogue — only
+// VM_GC_Sync_Operation and VM_G1PauseConcurrent override it — so we scan each
+// concrete vtable but match the implementation in the class that defines it.
+static constexpr hp::SlotSpec TARGETS[] = {
+    HP_SLOT(VM_GC_Operation, doit_epilogue),
+    HP_SLOT_INHERITED(VM_G1CollectForAllocation, VM_GC_Operation, doit_epilogue),
+    HP_SLOT_INHERITED(VM_G1CollectFull, VM_GC_Operation, doit_epilogue),
+    HP_SLOT_INHERITED(VM_G1TryInitiateConcMark, VM_GC_Operation, doit_epilogue),
+    HP_SLOT_INHERITED(VM_GC_HeapInspection, VM_GC_Operation, doit_epilogue),
+    HP_SLOT(VM_GC_Sync_Operation, doit_epilogue),
+    HP_SLOT(VM_G1PauseConcurrent, doit_epilogue),
 };
 static constexpr int N_TARGETS = (int)(sizeof(TARGETS) / sizeof(TARGETS[0]));
 
@@ -314,8 +302,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
         return 1;
     }
 
-    g_slot_used = hp::find_vtable_slot(HP_SLOT(G1CollectedHeap, used));
-    g_slot_capacity = hp::find_vtable_slot(HP_SLOT(G1CollectedHeap, capacity));
+    // Both are zero-arg `const` virtuals, single overload — const anchor pins them.
+    g_slot_used = hp::find_vtable_slot(HP_SLOT_ARGS(G1CollectedHeap, used, const));
+    g_slot_capacity = hp::find_vtable_slot(HP_SLOT_ARGS(G1CollectedHeap, capacity, const));
     if (g_slot_used < 0 || g_slot_capacity < 0) {
         HP_ERR("heap-watermark-cmd: could not resolve used()/capacity() vtable slots — "
                "watermark checks disabled");
@@ -331,18 +320,16 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* /*vm*/, char* options, void* /*reser
     }
 
     // Patch the base class vtable first to get g_orig.
-    if (!g_patches[0]._init("libjvm", hp::make_vtable_sym(TARGETS[0].class_name).c_str(),
-                            TARGETS[0].method_sym, replacement_doit_epilogue)) {
-        HP_ERR("heap-watermark-cmd: vtable patch failed for %s", TARGETS[0].description);
+    if (!g_patches[0]._init(TARGETS[0], replacement_doit_epilogue)) {
+        HP_ERR("heap-watermark-cmd: vtable patch failed for %s::%s", TARGETS[0].class_name,
+               TARGETS[0].method_name);
         return 1;
     }
     g_orig = g_patches[0].orig;
 
     int applied = 1;
     for (int i = 1; i < N_TARGETS; i++) {
-        if (g_patches[i]._init("libjvm", hp::make_vtable_sym(TARGETS[i].class_name).c_str(),
-                               TARGETS[i].method_sym, replacement_doit_epilogue))
-            applied++;
+        if (g_patches[i]._init(TARGETS[i], replacement_doit_epilogue)) applied++;
         // Non-fatal: some subclass vtables may not exist in all JVM versions
     }
     HP_INFO("heap-watermark-cmd: patched %d vtables covering all GC operation types", applied);

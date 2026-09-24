@@ -2,7 +2,5 @@
 #pragma once
 #include "../../hotpatch/hotpatch.h"
 
-static const hp::VtableSlot JFR_EVENT_THROTTLER_NEXT_WINDOW = {
-    "libjvm", "__ZTV17JfrEventThrottler",
-    "__ZN17JfrEventThrottler18next_window_paramsEPK16JfrSamplerWindow",
-    "JfrEventThrottler::next_window_params(...)"};
+static const hp::SlotSpec JFR_EVENT_THROTTLER_NEXT_WINDOW =
+    HP_SLOT_ARGS(JfrEventThrottler, next_window_params, JfrSamplerWindow);

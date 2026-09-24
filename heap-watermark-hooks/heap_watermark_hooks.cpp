@@ -65,49 +65,53 @@ struct VMGCOpView {
 enum OrigGroup { GC_OP = 0, Z_OP = 1, SHENA_BASE = 2, SHENA_REF = 3, N_GROUPS = 4 };
 
 // ── vtable patch targets ──────────────────────────────────────────────────────
+// Most VM op classes inherit doit_epilogue from their base (GC_OP, Z_OP,
+// SHENA_BASE, SHENA_REF); the plain HP_SLOT entries below are the classes that
+// override it themselves.
 struct VtableTarget {
-    const char* class_name;
-    const char* method_sym;
+    hp::SlotSpec slot;
     OrigGroup group;
 };
 static constexpr VtableTarget TARGETS[] = {
     // ── G1 ────────────────────────────────────────────────────────────────────
-    {"VM_GC_Operation", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_G1CollectForAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_G1CollectFull", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_G1TryInitiateConcMark", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_GC_HeapInspection", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_GC_Sync_Operation", "__ZN20VM_GC_Sync_Operation13doit_epilogueEv", GC_OP},
-    {"VM_G1PauseConcurrent", "__ZN20VM_G1PauseConcurrent13doit_epilogueEv", GC_OP},
+    {HP_SLOT(VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_G1CollectForAllocation, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_G1CollectFull, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_G1TryInitiateConcMark, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_GC_HeapInspection, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT(VM_GC_Sync_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT(VM_G1PauseConcurrent, doit_epilogue), GC_OP},
     // ── Serial ────────────────────────────────────────────────────────────────
-    {"VM_SerialCollectForAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_SerialGCCollect", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
+    {HP_SLOT_INHERITED(VM_SerialCollectForAllocation, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_SerialGCCollect, VM_GC_Operation, doit_epilogue), GC_OP},
     // ── Parallel ─────────────────────────────────────────────────────────────
-    {"VM_ParallelCollectForAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_ParallelGCCollect", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_CollectForAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
-    {"VM_CollectForMetadataAllocation", "__ZN15VM_GC_Operation13doit_epilogueEv", GC_OP},
+    {HP_SLOT_INHERITED(VM_ParallelCollectForAllocation, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_ParallelGCCollect, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_CollectForAllocation, VM_GC_Operation, doit_epilogue), GC_OP},
+    {HP_SLOT_INHERITED(VM_CollectForMetadataAllocation, VM_GC_Operation, doit_epilogue), GC_OP},
     // ── ZGC ──────────────────────────────────────────────────────────────────
-    {"VM_ZMarkStartYoungAndOld", "__ZN12VM_ZOperation13doit_epilogueEv", Z_OP},
-    {"VM_ZMarkStartYoung", "__ZN12VM_ZOperation13doit_epilogueEv", Z_OP},
-    {"VM_ZMarkEndYoung", "__ZN12VM_ZOperation13doit_epilogueEv", Z_OP},
-    {"VM_ZRelocateStartYoung", "__ZN12VM_ZOperation13doit_epilogueEv", Z_OP},
-    {"VM_ZMarkEndOld", "__ZN12VM_ZOperation13doit_epilogueEv", Z_OP},
-    {"VM_ZRelocateStartOld", "__ZN12VM_ZOperation13doit_epilogueEv", Z_OP},
+    {HP_SLOT_INHERITED(VM_ZMarkStartYoungAndOld, VM_ZOperation, doit_epilogue), Z_OP},
+    {HP_SLOT_INHERITED(VM_ZMarkStartYoung, VM_ZOperation, doit_epilogue), Z_OP},
+    {HP_SLOT_INHERITED(VM_ZMarkEndYoung, VM_ZOperation, doit_epilogue), Z_OP},
+    {HP_SLOT_INHERITED(VM_ZRelocateStartYoung, VM_ZOperation, doit_epilogue), Z_OP},
+    {HP_SLOT_INHERITED(VM_ZMarkEndOld, VM_ZOperation, doit_epilogue), Z_OP},
+    {HP_SLOT_INHERITED(VM_ZRelocateStartOld, VM_ZOperation, doit_epilogue), Z_OP},
     // ── Shenandoah (base) ─────────────────────────────────────────────────────
-    {"VM_ShenandoahOperation", "__ZN22VM_ShenandoahOperation13doit_epilogueEv", SHENA_BASE},
-    {"VM_ShenandoahInitMark", "__ZN22VM_ShenandoahOperation13doit_epilogueEv", SHENA_BASE},
-    {"VM_ShenandoahFinalMarkStartEvac", "__ZN22VM_ShenandoahOperation13doit_epilogueEv",
+    {HP_SLOT(VM_ShenandoahOperation, doit_epilogue), SHENA_BASE},
+    {HP_SLOT_INHERITED(VM_ShenandoahInitMark, VM_ShenandoahOperation, doit_epilogue), SHENA_BASE},
+    {HP_SLOT_INHERITED(VM_ShenandoahFinalMarkStartEvac, VM_ShenandoahOperation, doit_epilogue),
      SHENA_BASE},
-    {"VM_ShenandoahInitUpdateRefs", "__ZN22VM_ShenandoahOperation13doit_epilogueEv", SHENA_BASE},
-    {"VM_ShenandoahFinalUpdateRefs", "__ZN22VM_ShenandoahOperation13doit_epilogueEv", SHENA_BASE},
-    {"VM_ShenandoahFinalRoots", "__ZN22VM_ShenandoahOperation13doit_epilogueEv", SHENA_BASE},
+    {HP_SLOT_INHERITED(VM_ShenandoahInitUpdateRefs, VM_ShenandoahOperation, doit_epilogue),
+     SHENA_BASE},
+    {HP_SLOT_INHERITED(VM_ShenandoahFinalUpdateRefs, VM_ShenandoahOperation, doit_epilogue),
+     SHENA_BASE},
+    {HP_SLOT_INHERITED(VM_ShenandoahFinalRoots, VM_ShenandoahOperation, doit_epilogue), SHENA_BASE},
     // ── Shenandoah (reference) ───────────────────────────────────────────────
-    {"VM_ShenandoahReferenceOperation", "__ZN31VM_ShenandoahReferenceOperation13doit_epilogueEv",
+    {HP_SLOT(VM_ShenandoahReferenceOperation, doit_epilogue), SHENA_REF},
+    {HP_SLOT_INHERITED(VM_ShenandoahDegeneratedGC, VM_ShenandoahReferenceOperation, doit_epilogue),
      SHENA_REF},
-    {"VM_ShenandoahDegeneratedGC", "__ZN31VM_ShenandoahReferenceOperation13doit_epilogueEv",
+    {HP_SLOT_INHERITED(VM_ShenandoahFullGC, VM_ShenandoahReferenceOperation, doit_epilogue),
      SHENA_REF},
-    {"VM_ShenandoahFullGC", "__ZN31VM_ShenandoahReferenceOperation13doit_epilogueEv", SHENA_REF},
 };
 static constexpr int N_TARGETS = (int)(sizeof(TARGETS) / sizeof(TARGETS[0]));
 
@@ -413,8 +417,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return 1;
     }
 
-    g_slot_used = hp::find_vtable_slot(HP_SLOT(G1CollectedHeap, used));
-    g_slot_capacity = hp::find_vtable_slot(HP_SLOT(G1CollectedHeap, capacity));
+    // Zero-arg `const` virtuals, single overload — const anchor pins them.
+    g_slot_used = hp::find_vtable_slot(HP_SLOT_ARGS(G1CollectedHeap, used, const));
+    g_slot_capacity = hp::find_vtable_slot(HP_SLOT_ARGS(G1CollectedHeap, capacity, const));
     if (g_slot_used < 0 || g_slot_capacity < 0) {
         HP_ERR("heap-watermark-hooks: could not resolve used()/capacity() vtable slots — "
                "watermark checks disabled");
@@ -430,9 +435,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     int applied = 0;
     for (int i = 0; i < N_TARGETS; i++) {
         OrigGroup grp = TARGETS[i].group;
-        std::string vtable_sym = hp::make_vtable_sym(TARGETS[i].class_name);
-        if (g_patches[i]._init("libjvm", vtable_sym.c_str(), TARGETS[i].method_sym,
-                               REPLACEMENTS[grp])) {
+        if (g_patches[i]._init(TARGETS[i].slot, REPLACEMENTS[grp])) {
             if (!g_orig[grp]) g_orig[grp] = g_patches[i].orig;
             applied++;
         }

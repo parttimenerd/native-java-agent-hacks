@@ -50,11 +50,13 @@ static bool replacement_is_hidden(void* /*self*/) {
     return true;
 }
 
-// is_hidden_from_external_view is defined on Thread (base class), not JavaThread.
-// Use VtableSlot with the mangled symbol so the scan finds it via address match.
-static const hp::VtableSlot k_is_hidden_slot = {"libjvm", "__ZTV10JavaThread",
-                                                "__ZNK6Thread28is_hidden_from_external_viewEv",
-                                                "Thread::is_hidden_from_external_view()"};
+// is_hidden_from_external_view is defined on Thread (base class), not
+// overridden by JavaThread — scan the JavaThread vtable, match the Thread
+// implementation via demangled name.
+// Thread::is_hidden_from_external_view() const — single zero-arg overload, virtual;
+// const anchor pins it against the libjvm symbols.
+static const hp::SlotSpec k_is_hidden_slot =
+    HP_SLOT_INHERITED_ARGS(JavaThread, Thread, is_hidden_from_external_view, const);
 
 // ---------------------------------------------------------------------------
 // JVMTI helper: resolve jthread → native JavaThread*

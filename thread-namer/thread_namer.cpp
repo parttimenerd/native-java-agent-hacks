@@ -110,7 +110,9 @@ static void patch_thread(JNIEnv* jni, jthread thread, void* native, const char* 
     if (g_patched.count(key)) return;
 
     auto* p = new hp::InstanceVtablePatch();
-    if (!p->apply(native, HP_SLOT(JavaThread, name), (void*)replacement_name)) {
+    // libjvm has JavaThread::name() AND JavaThread::name() const — only the const
+    // overload is virtual (Thread::name() const). Anchor on "const" to pin it.
+    if (!p->apply(native, HP_SLOT_ARGS(JavaThread, name, const), (void*)replacement_name)) {
         delete p;
         HP_ERR("failed to patch thread '%s'", java_name);
         return;

@@ -83,6 +83,8 @@ static void replacement_collect_full_doit(void* /*op*/) {
 }
 
 static void replacement_collect_for_alloc_doit(void* op) {
+    // +0x20 = _word_size (size_t), +0x28 = _result (HeapWord*) — VM_G1CollectFor-
+    // Allocation layout; not in gHotSpotVMStructs, verified on SapMachine 25.
     size_t word_size;
     memcpy(&word_size, (char*)op + 0x20, sizeof(word_size));
     HP_INFO("VM_G1CollectForAllocation::doit() intercepted (word_size=%zu) — skipping GC",
@@ -100,9 +102,14 @@ static void replacement_collect_for_alloc_doit(void* op) {
 // ---------------------------------------------------------------------------
 static bool patch_g1_vtable(void* heap_obj) {
     HP_DBG("G1CollectedHeap @ %p  vptr @ %p", heap_obj, *(void***)heap_obj);
-    if (!g_g1_patch.prepare(heap_obj, HP_SLOT(G1CollectedHeap, collect))) return false;
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, collect), (void*)replacement_collect);
-    g_g1_patch.patch_slot(HP_SLOT(G1CollectedHeap, do_full_collection),
+    // G1CollectedHeap::collect(GCCause::Cause) — single overload, args verified.
+    if (!g_g1_patch.prepare(heap_obj, HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause)))
+        return false;
+    g_g1_patch.patch_slot(HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause),
+                          (void*)replacement_collect);
+    // G1CollectedHeap::do_full_collection(bool) — the only virtual overload
+    // (do_full_collection(bool, bool, unsigned long) is not virtual).
+    g_g1_patch.patch_slot(HP_SLOT_ARGS(G1CollectedHeap, do_full_collection, bool),
                           (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
     HP_INFO("G1CollectedHeap vtable patched");
@@ -134,8 +141,8 @@ static bool patch_all() {
     }
     g_g1_heap = heap_obj;
 
-    g_attempt_at_safepoint = (attempt_at_sp_fn)hp::find_symbol(
-        "libjvm", "__ZN15G1CollectedHeap31attempt_allocation_at_safepointEmb");
+    g_attempt_at_safepoint = (attempt_at_sp_fn)hp::find_fn_by_demangled(
+        HP_FN_ARGS(G1CollectedHeap, attempt_allocation_at_safepoint, unsigned long, bool));
     if (!g_attempt_at_safepoint) HP_ERR("attempt_allocation_at_safepoint not found");
 
     bool ok = true;

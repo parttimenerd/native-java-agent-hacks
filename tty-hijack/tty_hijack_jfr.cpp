@@ -205,6 +205,9 @@ static void hooked_xlog_write(void* self, const void* decorations, const char* m
     if (orig) orig(self, decorations, msg);
 
     if (!msg) return;
+    // LogDecorations layout (logging/logDecorations.hpp, SapMachine 25 aarch64 —
+    // not in gHotSpotVMStructs): +0x20 = LogLevelType level (int, stored as
+    // part of an inline char array / index), +0x28 = _tagset (LogTagSet*)
     const uint8_t* dec = (const uint8_t*)decorations;
     int level_val = (dec ? *(const int*)(dec + 0x20) : 0);
     void* tagset_ptr = (dec ? *(void* const*)(dec + 0x28) : nullptr);
@@ -380,8 +383,12 @@ static bool install() {
         void* stream = *(void**)tty_sym;
         if (stream) {
             void** orig_vptr = *(void***)stream;
-            int write_slot = hp::find_vtable_slot(HP_SLOT(defaultStream, write));
-            if (write_slot >= 0 && g_tty_patch.prepare(stream, HP_SLOT(defaultStream, write))) {
+            // defaultStream::write(char const*, unsigned long) — args verified.
+            int write_slot = hp::find_vtable_slot(
+                HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
+            if (write_slot >= 0 &&
+                g_tty_patch.prepare(
+                    stream, HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
                 g_orig_tty_write = (tty_write_fn_t)orig_vptr[write_slot];
                 g_tty_patch.patch_slot(write_slot, (void*)hooked_tty_write);
                 g_tty_patch.commit(stream);
@@ -392,18 +399,20 @@ static bool install() {
     }
 
     // Hook LogStdoutOutput::write — captures -Xlog:...:stdout output
-    if (g_patch_stdout._init("libjvm", hp::make_vtable_sym("LogStdoutOutput").c_str(),
-                             "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
-                             hooked_xlog_stdout)) {
+    // (implementation inherited from LogFileStreamOutput)
+    if (g_patch_stdout._init(
+            HP_SLOT_INHERITED_ARGS(LogStdoutOutput, LogFileStreamOutput, write, LogDecorations),
+            hooked_xlog_stdout)) {
         g_orig_xlog_stdout = g_patch_stdout.orig;
         HP_INFO("tty-hijack-jfr: LogStdoutOutput::write hooked");
         ok = true;
     }
 
     // Hook LogStderrOutput::write — captures -Xlog:...:stderr output
-    if (g_patch_stderr._init("libjvm", hp::make_vtable_sym("LogStderrOutput").c_str(),
-                             "__ZN19LogFileStreamOutput5writeERK14LogDecorationsPKc",
-                             hooked_xlog_stderr)) {
+    // (implementation inherited from LogFileStreamOutput)
+    if (g_patch_stderr._init(
+            HP_SLOT_INHERITED_ARGS(LogStderrOutput, LogFileStreamOutput, write, LogDecorations),
+            hooked_xlog_stderr)) {
         g_orig_xlog_stderr = g_patch_stderr.orig;
         HP_INFO("tty-hijack-jfr: LogStderrOutput::write hooked");
         ok = true;
