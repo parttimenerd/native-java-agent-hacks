@@ -143,3 +143,87 @@ green after the fold.
 `attach-audit` stays as the observation-only specialist (source attribution +
 VM.record leak stats), `dcmd-policy` is the enforcement arm of the same attach
 surface.
+
+---
+
+## Re-audit — part 3: the current 26 (2026-09-23, post dcmd-policy fold)
+
+Method: for every agent, checked whether another remaining agent covers the
+same job better, then assigned one category: **unfinished** /
+**useful and fun** / **not needed**.
+
+### 3.1 Unfinished (2)
+
+| Agent | State | Recommendation |
+|---|---|---|
+| `class-loader-spy` | No Makefile, patch not applied by default, absent from CI. Per-instance vtable patching is already demoed by `thread-hider` and by `hp::InstanceVtablePatch` itself | **Cut** — finishing it would produce a duplicate demo |
+| `method-call-counter` | No Makefile; ARM64 inline-trampoline infra in place but no target wiring; absent from CI | **Cut or shelve** — it is the only inline-trampoline idea left, but finishing is the largest remaining engineering effort in the repo for a counting demo whose effect `attach-audit`/`dcmd-policy` already show structurally. If kept, it needs an explicit "known good" scope |
+
+### 3.2 Not needed — covered better elsewhere (1)
+
+| Agent | Covered by | Why the coverer is better |
+|---|---|---|
+| `attach-audit` | `dcmd-policy` | After part 2, `dcmd-policy` covers the **same 8 DCmds** (GC.run, GC.heap_dump, Thread.print, Thread.dump_to_file, JFR.start, JFR.configure, JFR.dump, JFR.stop). Its `audit` mode logs before/after with source attribution — attach-audit's entire feature set. Remaining deltas are small: by-source aggregate counters and the native summary shape. Close the gap in `dcmd-policy` (add by-source counters), then cut |
+
+### 3.3 Useful and fun (23) — keep
+
+| Agent | Why it earns its seat |
+|---|---|
+| `gc-toggle` | Flagship: G1 suppression with a runtime Java toggle API |
+| `thread-hider` | Canonical `InstanceVtablePatch` demo; thread invisible to jstack/JMX/JFR |
+| `thread-namer` | Pure fun; guaranteed smile in thread dumps |
+| `tty-hijack` | Simplest truthful `defaultStream::write` demo (raw capture → gzip) |
+| `npe-stub` | Interpreter-level NPE rewrite; documented crash-demo special case |
+| `safepoint-logger` | Best VM-op observer: name + duration per safepoint |
+| `jit-suppressor` | `set_not_compilable` + runtime Java API |
+| `heap-watermark-hooks` | Rich watermark → Java callback API (thresholds, cooldowns) |
+| `allocation-tracker` | Only agent on the G1 fast-allocation seam (`mem_allocate`) |
+| `suspend-immunity` | Unique handshake-guard seam (`SuspendThreadHandshake::do_thread`); bestseller evil trick |
+| `intrinsic-killer` | Vetoes all C2 intrinsics at `is_intrinsic_supported` |
+| `exception-suppressor` | Drops all async exceptions at the handshake choke point |
+| `jit-logger` | Observation-only complement of jit-suppressor (`C2Compiler::compile_method`); different effect, tiny agent |
+| `thread-dump-spy` | Only agent that sees thread dumps from **jstack** (`VM_ThreadDump::doit`), not just the dcmd — dcmd-policy's `thread_dump` rows do not cover jstack |
+| `jfr-throttle-override` | Unique `JfrEventThrottler` seam |
+| `memory-pool-faker` | Unique JMX stat spoof (Eden ÷100), ARM64 sret handled correctly |
+| `system-gc-interceptor` | Java-level `System.gc()` via `Method*` entry surgery — the bookend to dcmd-policy's operator-level `system_gc` row; neither covers the other |
+| `dcmd-policy` | Unified policy/enforcement arm for the whole attach surface (8 commands × 4 policies) |
+| `class-init-tracer` | Canonical JVMTI observation + RegisterNatives bridge demo |
+| `vmstructs-probe` | Tooling behind repo rule 5 (runtime offset discovery) |
+| `structured-jvm-log-bridge` | Structured `-Xlog` parse off the defaultStream seam + Java bridge |
+| `heap-dumper-sanitizer` | Crown jewel: in-stream HPROF sanitization, parallel-dump hardened |
+| `jfr-gz-writer` | dup-fd at the safepoint-write VM op + background gzip |
+
+### 3.4 Known seam-sharers inside "useful and fun" (kept, complementary)
+
+| Pair | Shared seam | Different effect |
+|---|---|---|
+| `tty-hijack` ↔ `structured-jvm-log-bridge` | `defaultStream::write` | raw byte capture+gzip vs structured `-Xlog` parse + Java bridge |
+| `jit-logger` ↔ `jit-suppressor` | C2 compile pipeline | log-every-compile vs mark-non-compilable |
+| `dcmd-policy` ↔ `system-gc-interceptor` | explicit-GC policy | operator-facing dcmd vs Java-level `System.gc()` |
+
+### 3.5 Summary
+
+| Category | Count | Action |
+|---|---|---|
+| Unfinished | 2 | cut both (decision) |
+| Not needed | 1 | close the by-source-counter gap in `dcmd-policy`, then cut `attach-audit` |
+| Useful and fun | 23 | keep |
+
+Executing the above takes the fleet from 26 → 23 agent dirs, with no loss of
+demoed capability (one capability gap to close first: per-source counters in
+`dcmd-policy`).
+
+---
+
+## Execution note part 3 (2026-09-23)
+
+Executed per decision: **attach-audit and class-loader-spy removed.**
+`method-call-counter` stays as the one acknowledged unfinished prototype
+(shelved, not built). Before cutting attach-audit, its one distinguishing
+capability — the per-source aggregate histogram (attach / mbean / internal /
+other) — was added to dcmd-policy (`src_*` fields in `policySummary()` and
+the VMDeath stderr line), so the cut is capability-neutral. References
+scrubbed: root `Makefile` AGENTS list, `tests/test_agents.py` (behavioural
+test + parametrize build list), `tests/run_tests.sh` harness block, root
+`README.md` table row, `POSSIBILITIES.md` cross-refs (re-pointed to
+dcmd-policy). Fleet: 26 → 24 agent dirs (+ hotpatch lib + math-live demo).

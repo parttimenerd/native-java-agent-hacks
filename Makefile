@@ -5,7 +5,7 @@ AGENTS = gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepo
 	experiments/jfr-throttle-override experiments/memory-pool-faker \
 	experiments/system-gc-interceptor experiments/dcmd-policy \
 	experiments/class-init-tracer experiments/vmstructs-probe \
-	experiments/structured-jvm-log-bridge experiments/attach-audit \
+	experiments/structured-jvm-log-bridge \
 	experiments/heap-dumper-sanitizer \
 	experiments/jfr-gz-writer
 

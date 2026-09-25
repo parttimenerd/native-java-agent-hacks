@@ -147,7 +147,6 @@ AGENTS = [
     "experiments/class-init-tracer",
     "experiments/vmstructs-probe",
     "experiments/structured-jvm-log-bridge",
-    "experiments/attach-audit",
     "experiments/heap-dumper-sanitizer",
     "experiments/jfr-throttle-override",
     "experiments/jfr-gz-writer",
@@ -312,34 +311,11 @@ def test_dcmd_policy_enforces_all_modes():
     assert "system_gc=2/1" in out and "allowed=3 blocked=3" in out, \
         f"Expected scenario-main counters:\n{out}"
     # scenario jfr: first JFR.start allowed, repeat blocked; the refused
-    # Thread.print policy also blocks JFR's internal periodic thread-dump dcmd
+    # Thread.print policy also blocks JFR's internal periodic thread-dump dcmd —
+    # visible in the per-source histogram folded in from attach-audit
     assert "jfr_start=1/1" in out, f"Expected scenario-jfr counters:\n{out}"
-
-
-# ── experiments/attach-audit ───────────────────────────────────────────────────
-
-def test_attach_audit():
-    out, code = run(["make", "-C", f"{REPO}/experiments/attach-audit", "test"],
-                    timeout=120)
-    assert code == 0, f"attach-audit demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "ATTACH-AUDIT total=5" in out, f"Expected audit summary total:\n{out}"
-    assert "threadPrint=3" in out, f"Expected exact observed threadPrint count:\n{out}"
-    assert "internal=2" in out, f"Expected exact observed internal count:\n{out}"
-    assert "attach=3" in out, f"Expected three attach-originated commands:\n{out}"
-    assert "jfrStart=1" in out and "jfrStop=1" in out, \
-        f"Expected JFR start/stop counters:\n{out}"
-    assert "[attach-audit] seq=1 cmd=Thread.print source=AttachAPI(2) phase=before" in out, \
-        f"Expected Thread.print attach audit line:\n{out}"
-    assert "[attach-audit] seq=2 cmd=JFR.start source=AttachAPI(2) phase=before" in out, \
-        f"Expected JFR.start attach audit line:\n{out}"
-    assert "[attach-audit] seq=5 cmd=JFR.stop source=AttachAPI(2) phase=after" in out, \
-        f"Expected JFR.stop completion audit line:\n{out}"
-    assert "source=Internal(1)" in out, \
-        f"Expected observed internal follow-on DCmd activity:\n{out}"
-    assert "JFR file exists=true" in out, f"Expected JFR artifact confirmation:\n{out}"
-    assert "JFR file size=" in out and "JFR file size=0" not in out, \
-        f"Expected non-empty JFR artifact:\n{out}"
+    assert re.search(r"src_internal=[1-9]", out), \
+        f"Expected internal-source dcmd calls in by-source histogram:\n{out}"
 
 
 # ── experiments/jfr-gz-writer ─────────────────────────────────────────────────

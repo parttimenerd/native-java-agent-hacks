@@ -26,7 +26,7 @@
 | `JavaThread` | 🎓 Educational | ⭐⭐⭐⭐ | — | `name()` ← thread-namer; `is_hidden()` ← thread-hider |
 | `defaultStream` | 🎉 Fun | ⭐⭐⭐ | — | `write()` ← tty-hijack |
 | `YoungGCTracer` | 🎓 Educational | ⭐⭐⭐ | — | GC event reporting; intercept JFR/JMX GC metrics |
-| `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Intercepts `jcmd Thread.print` ← attach-audit (audits `Thread.print`) |
+| `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Intercepts `jcmd Thread.print` ← dcmd-policy (audits/refuses `Thread.print`) |
 | `VM_ThreadDump` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Intercepts all `ThreadMXBean.dumpAllThreads()` and `jcmd Thread.print` at VM-op level |
 | `G1EdenPool` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Fakes Eden space memory stats reported via JMX |
 | `JfrEventThrottler` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Controls JFR adaptive sampling window parameters per event type |
@@ -238,7 +238,7 @@ Demo done.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `ThreadDumpDCmd::execute(DCmdSource, JavaThread*)` | Builds `VM_PrintThreads` + `VM_FindDeadlocks` ops over the reply stream and executes both. | Intercept every thread dump request (all sources: AttachAPI/MBean/internal); audit + annotate requests; inject fake stack frames; add/remove threads from output; redact sensitive names. **← covered by `experiments/attach-audit/`** (audits `Thread.print` with request source attribution, dump unchanged) | ⭐⭐⭐⭐ | medium |
+| 2 | `ThreadDumpDCmd::execute(DCmdSource, JavaThread*)` | Builds `VM_PrintThreads` + `VM_FindDeadlocks` ops over the reply stream and executes both. | Intercept every thread dump request (all sources: AttachAPI/MBean/internal); audit + annotate requests; inject fake stack frames; add/remove threads from output; redact sensitive names. **← covered by `experiments/dcmd-policy/`** (`thread_dump=` policy: audit with source attribution, refuse, or rate-limit) | ⭐⭐⭐⭐ | medium |
 
 **Fun angle:** inject a fake thread named `"definitely not a backdoor"` with a fabricated stack trace into every jstack output.
 **Useful angle:** filter out internal framework threads from production thread dumps so operators see only application threads.
@@ -448,7 +448,7 @@ observability / control angles**.
 - reject world-readable output locations
 - auto-prefix filenames with timestamp / pid / service name
 
-**Why it fits this repo:** modeled on the attach-audit pattern (attach-audit’s X-macro command
+**Why it fits this repo:** modeled on the dcmd-policy pattern (the X-macro command
 table), but for the file-producing thread-dump path. No
 bytecode changes, no JVMTI debugger APIs, no Java allocation in the hot path.
 
@@ -512,7 +512,7 @@ to proceed.
 multiple callers that converge on the same VM operation, not just one command
 surface. It is a better "protect the JVM from dump spam" choke point.
 
-**Why interesting:** pairs nicely with `attach-audit`:
+**Why interesting:** pairs nicely with `dcmd-policy`:
 - dcmd hook = who requested the dump
 - VM-op hook = whether the expensive safepoint operation is allowed
 

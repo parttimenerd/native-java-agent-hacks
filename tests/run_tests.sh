@@ -143,11 +143,6 @@ run_check "heap-dumper-sanitizer: dump_field_value seam zeroes field payloads wh
     "HEAP-DUMPER-SANITIZER calls=" \
     make -C "$REPO/experiments/heap-dumper-sanitizer" test
 
-# ── experiments/attach-audit ───────────────────────────────────────────────────
-echo "[experiments/attach-audit]"
-run_check "attach-audit: selected attach/jcmd dcmds audited without changing behavior" \
-    "ATTACH-AUDIT total=5" \
-    make -C "$REPO/experiments/attach-audit" test
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
