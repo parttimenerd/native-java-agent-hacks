@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -43,6 +44,11 @@ static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static std::atomic<uint64_t> g_zeroed_arrays{0};
 static std::atomic<uint64_t> g_zeroed_bytes{0};
+static std::atomic<uint64_t> g_blocked_requests{0};
+static std::atomic<bool> g_cleanup_done{false};
+static std::atomic<int> g_preflight_session_depth{0};
+static std::atomic<bool> g_flush_sanitizer_active{false};
+static std::atomic<bool> g_dump_session_active{false};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HPROF stream state machine
@@ -116,33 +122,50 @@ struct HprofState {
 };
 
 // Per-DumpWriter state: each DumpWriter has its own sequential HPROF stream.
+// Multi-worker heap dumps (jcmd GC.heap_dump -parallel=N on JDK >= 19 run
+// Descriptors) create one DumpWriter per dump worker plus the metadata
+// writer, all writing concurrently, so the table must hold metadata + the
+// largest plausible worker count. Pre-allocated: the flush replacement must
+// not malloc. Overflow is fail-closed (see replacement_flush).
+static constexpr size_t kDwStateCap = 128;
 struct DwState {
     void* dw = nullptr;
     HprofState hs = {};
 };
-static DwState g_dw_states[8];
+static DwState g_dw_states[kDwStateCap];
+static size_t g_dw_writers_seen = 0;                // distinct writers this session (under g_mutex)
+static bool g_dw_overflow_logged = false;           // one overflow log per session (under g_mutex)
+static std::atomic<uint64_t> g_degraded_flushes{0}; // whole-buffer zeroed after overflow
 
-static HprofState& get_dw_state(void* dw, uint8_t first_byte) {
-    for (int i = 0; i < 8; i++) {
-        if (g_dw_states[i].dw == dw) return g_dw_states[i].hs;
+// Returns nullptr when the table is full and the writer is unknown; the caller
+// then fails closed instead of parsing this writer with another writer's state.
+// Must be called with g_mutex held.
+static HprofState* get_dw_state(void* dw, uint8_t first_byte) {
+    for (size_t i = 0; i < kDwStateCap; i++) {
+        if (g_dw_states[i].dw == dw) return &g_dw_states[i].hs;
+    }
+    for (size_t i = 0; i < kDwStateCap; i++) {
         if (g_dw_states[i].dw == nullptr) {
             g_dw_states[i].dw = dw;
             g_dw_states[i].hs = HprofState{};
+            g_dw_writers_seen++;
             // Worker DumpWriters write HPROF segments directly (no file header).
             if (first_byte != 0x4a) {
                 g_dw_states[i].hs.state = PS::TOP_TAG;
             }
-            return g_dw_states[i].hs;
+            return &g_dw_states[i].hs;
         }
     }
-    return g_dw_states[0].hs;
+    return nullptr;
 }
 
 static void reset_dw_states() {
-    for (int i = 0; i < 8; i++) {
+    for (size_t i = 0; i < kDwStateCap; i++) {
         g_dw_states[i].dw = nullptr;
         g_dw_states[i].hs = HprofState{};
     }
+    g_dw_writers_seen = 0;
+    g_dw_overflow_logged = false;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -232,6 +255,11 @@ typedef void (*flush_fn_t)(void*);
 static flush_fn_t g_orig_flush = nullptr;
 
 static void JNICALL replacement_flush(void* self) {
+    if (!g_flush_sanitizer_active.load(std::memory_order_acquire)) {
+        g_orig_flush(self);
+        return;
+    }
+
     char* buf = *(char**)((char*)self + 0x08);
     size_t* pos_ptr = (size_t*)((char*)self + 0x18);
     size_t len = *pos_ptr;
@@ -242,7 +270,26 @@ static void JNICALL replacement_flush(void* self) {
     }
 
     pthread_mutex_lock(&g_mutex);
-    HprofState& s = get_dw_state(self, (uint8_t)buf[0]);
+    HprofState* sp = get_dw_state(self, (uint8_t)buf[0]);
+    if (sp == nullptr) {
+        // Fail closed: more than kDwStateCap distinct DumpWriters in one dump
+        // session means we cannot track this writer's stream position, and an
+        // untracked parser could leak prim-array bytes. Zero the entire flush
+        // instead — the dump becomes structurally unusable, but no element
+        // data escapes. Logged once per session.
+        g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
+        if (!g_dw_overflow_logged) {
+            g_dw_overflow_logged = true;
+            HP_ERR("heap-dumper-sanitizer: too many DumpWriters in one session (> %zu); "
+                   "failing closed by zeroing untracked flushes",
+                   kDwStateCap);
+        }
+        memset(buf, 0, len);
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
+    HprofState& s = *sp;
     capture_dump_path_if_metadata(self, (uint8_t)buf[0]);
 
     uint8_t* p = (uint8_t*)buf;
@@ -650,30 +697,197 @@ static void JNICALL replacement_flush(void* self) {
 typedef void (*doit_fn_t)(void*);
 static doit_fn_t g_orig_doit = nullptr;
 
-static void JNICALL replacement_doit(void* vmhd) {
+using execute_fn_t = void (*)(void*, int, void*);
+static execute_fn_t g_orig_execute = nullptr;
+
+using hotspot_dumpheap0_fn_t = void (*)(JNIEnv*, jobject, jstring, jboolean);
+static hotspot_dumpheap0_fn_t g_orig_hotspot_dumpheap0 = nullptr;
+static std::atomic<bool> g_mx_dumpheap_patch_installed{false};
+static void** g_jmm_dumpheap0_slot = nullptr;
+static constexpr size_t JMM_DUMPHEAP0_SLOT_INDEX = 30;
+
+static void reset_dump_session() {
     reset_dw_states();
     g_zeroed_arrays.store(0, std::memory_order_relaxed);
     g_zeroed_bytes.store(0, std::memory_order_relaxed);
     g_dump_path[0] = '\0';
+    g_flush_sanitizer_active.store(false, std::memory_order_relaxed);
+}
 
-    // Patch DumpWriter::flush (standalone, dynamic — installed only during doit).
-    // DumpWriter::flush() — single zero-arg overload, verified against libjvm symbols.
-    bool patched = g_flush_patch._init(HP_SLOT(DumpWriter, flush), (flush_fn_t)replacement_flush);
-    if (!patched)
-        HP_ERR("heap-dumper-sanitizer: VtablePatch on DumpWriter::flush failed");
-    else
-        g_orig_flush = g_flush_patch.orig;
+static bool should_force_flush_patch_failure() {
+    const char* env = getenv("HEAP_DUMPER_SANITIZER_TEST_FAIL_FLUSH_PATCH");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
 
-    if (g_orig_doit) g_orig_doit(vmhd);
-
-    if (patched) {
-        g_flush_patch.revert();
-        g_orig_flush = nullptr;
-        HP_INFO("heap-dumper-sanitizer: zeroed %llu prim arrays, %llu bytes",
-                (unsigned long long)g_zeroed_arrays.load(std::memory_order_relaxed),
-                (unsigned long long)g_zeroed_bytes.load(std::memory_order_relaxed));
-        splice_marker_into_file(g_dump_path);
+static bool install_flush_patch() {
+    g_orig_flush = nullptr;
+    if (should_force_flush_patch_failure()) {
+        HP_INFO("heap-dumper-sanitizer: forcing DumpWriter::flush patch failure for test");
+        return false;
     }
+
+    bool patched = g_flush_patch._init(HP_SLOT(DumpWriter, flush), (flush_fn_t)replacement_flush);
+    if (!patched) {
+        HP_ERR("heap-dumper-sanitizer: VtablePatch on DumpWriter::flush failed");
+        return false;
+    }
+
+    g_orig_flush = g_flush_patch.orig;
+    return true;
+}
+
+static void finish_sanitized_dump() {
+    g_flush_patch.revert();
+    g_flush_sanitizer_active.store(false, std::memory_order_release);
+    g_orig_flush = nullptr;
+    // g_dump_path and g_dw_writers_seen are written under g_mutex by flush
+    // callbacks on dump worker threads; acquire the same mutex here so the
+    // session results are visible on this thread.
+    char path[4096];
+    size_t writers_seen;
+    pthread_mutex_lock(&g_mutex);
+    strncpy(path, g_dump_path, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    writers_seen = g_dw_writers_seen;
+    pthread_mutex_unlock(&g_mutex);
+    HP_INFO("heap-dumper-sanitizer: zeroed %llu prim arrays, %llu bytes",
+            (unsigned long long)g_zeroed_arrays.load(std::memory_order_relaxed),
+            (unsigned long long)g_zeroed_bytes.load(std::memory_order_relaxed));
+    HP_INFO("heap-dumper-sanitizer: session complete, writers=%zu degradedFlushes=%llu",
+            writers_seen, (unsigned long long)g_degraded_flushes.load(std::memory_order_relaxed));
+    splice_marker_into_file(path);
+}
+
+static void block_unsanitized_dump(const char* reason) {
+    g_blocked_requests.fetch_add(1, std::memory_order_relaxed);
+    HP_ERR("heap-dumper-sanitizer: refusing heap dump because %s", reason);
+}
+
+static void revert_flush_patch_if_active() {
+    g_flush_sanitizer_active.store(false, std::memory_order_release);
+    if (!g_orig_flush) return;
+    g_flush_patch.revert();
+    g_orig_flush = nullptr;
+}
+
+static void revert_mx_dumpheap_patch_if_active() {
+    if (!g_mx_dumpheap_patch_installed.exchange(false, std::memory_order_acq_rel)) return;
+    if (g_jmm_dumpheap0_slot != nullptr && g_orig_hotspot_dumpheap0 != nullptr &&
+        hp::make_writable(g_jmm_dumpheap0_slot, sizeof(void*))) {
+        *g_jmm_dumpheap0_slot = (void*)g_orig_hotspot_dumpheap0;
+#ifdef __APPLE__
+        hp::restore_protection(g_jmm_dumpheap0_slot, sizeof(void*), VM_PROT_READ);
+#else
+        hp::restore_protection(g_jmm_dumpheap0_slot, sizeof(void*), PROT_READ);
+#endif
+    }
+    g_jmm_dumpheap0_slot = nullptr;
+    g_orig_hotspot_dumpheap0 = nullptr;
+}
+
+static bool run_sanitized_dump(void (*invoke)(void*), void* arg) {
+    bool expected = false;
+    if (!g_dump_session_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        block_unsanitized_dump("another heap dump session is already active");
+        return false;
+    }
+
+    reset_dump_session();
+
+    if (!install_flush_patch()) {
+        block_unsanitized_dump("DumpWriter::flush could not be sanitized");
+        g_dump_session_active.store(false, std::memory_order_release);
+        return false;
+    }
+
+    g_flush_sanitizer_active.store(true, std::memory_order_release);
+    invoke(arg);
+    finish_sanitized_dump();
+    g_dump_session_active.store(false, std::memory_order_release);
+    return true;
+}
+
+static void JNICALL replacement_doit(void* vmhd) {
+    if (!g_orig_doit) return;
+    if (g_preflight_session_depth.load(std::memory_order_acquire) > 0) {
+        g_flush_sanitizer_active.store(true, std::memory_order_release);
+        g_orig_doit(vmhd);
+        g_flush_sanitizer_active.store(false, std::memory_order_release);
+        return;
+    }
+    (void)run_sanitized_dump(g_orig_doit, vmhd);
+}
+
+struct ExecuteCallArgs {
+    void* self;
+    int source;
+    void* thread;
+};
+
+static void invoke_execute(void* arg) {
+    auto* args = static_cast<ExecuteCallArgs*>(arg);
+    g_preflight_session_depth.fetch_add(1, std::memory_order_acq_rel);
+    g_orig_execute(args->self, args->source, args->thread);
+    g_preflight_session_depth.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+static void replacement_execute(void* self, int source, void* thread) {
+    if (!g_orig_execute) return;
+    ExecuteCallArgs args{self, source, thread};
+    (void)run_sanitized_dump(invoke_execute, &args);
+}
+
+struct DumpHeapCallArgs {
+    JNIEnv* env;
+    jobject self;
+    jstring outputfile;
+    jboolean live;
+};
+
+static void invoke_dumpheap0(void* arg) {
+    auto* args = static_cast<DumpHeapCallArgs*>(arg);
+    g_preflight_session_depth.fetch_add(1, std::memory_order_acq_rel);
+    g_orig_hotspot_dumpheap0(args->env, args->self, args->outputfile, args->live);
+    g_preflight_session_depth.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+static void replacement_dumpheap0(JNIEnv* env, jobject self, jstring outputfile, jboolean live) {
+    if (!g_orig_hotspot_dumpheap0) return;
+
+    DumpHeapCallArgs args{env, self, outputfile, live};
+    if (run_sanitized_dump(invoke_dumpheap0, &args)) {
+        return;
+    }
+
+    jclass io_exception = env->FindClass("java/io/IOException");
+    if (io_exception != nullptr) {
+        env->ThrowNew(io_exception, "heap-dumper-sanitizer refused heap dump because "
+                                    "DumpWriter::flush could not be sanitized");
+    }
+}
+
+static void try_install_mx_dumpheap_patch() {
+    if (g_mx_dumpheap_patch_installed.load(std::memory_order_acquire)) return;
+    void* sym = hp::find_symbol("libmanagement_ext", "jmm_interface_management_ext");
+    if (!sym) return;
+
+    auto** jmm_interface_ptr = (void**)sym;
+    if (*jmm_interface_ptr == nullptr) return;
+
+    void** table = (void**)*jmm_interface_ptr;
+    void** slot = table + JMM_DUMPHEAP0_SLOT_INDEX;
+    if (!hp::make_writable(slot, sizeof(void*))) return;
+
+    g_orig_hotspot_dumpheap0 = (hotspot_dumpheap0_fn_t)*slot;
+    *slot = (void*)replacement_dumpheap0;
+#ifdef __APPLE__
+    hp::restore_protection(slot, sizeof(void*), VM_PROT_READ);
+#else
+    hp::restore_protection(slot, sizeof(void*), PROT_READ);
+#endif
+    g_jmm_dumpheap0_slot = slot;
+    g_mx_dumpheap_patch_installed.store(true, std::memory_order_release);
+    HP_INFO("heap-dumper-sanitizer: patched JMM DumpHeap0 slot via management extension table");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -686,10 +900,25 @@ static jlong JNICALL n_zeroed_arrays(JNIEnv*, jclass) {
 static jlong JNICALL n_zeroed_bytes(JNIEnv*, jclass) {
     return (jlong)g_zeroed_bytes.load(std::memory_order_relaxed);
 }
+static jlong JNICALL n_blocked_requests(JNIEnv*, jclass) {
+    return (jlong)g_blocked_requests.load(std::memory_order_relaxed);
+}
+static jlong JNICALL n_writers_seen(JNIEnv*, jclass) {
+    pthread_mutex_lock(&g_mutex);
+    jlong v = (jlong)g_dw_writers_seen;
+    pthread_mutex_unlock(&g_mutex);
+    return v;
+}
+static jlong JNICALL n_degraded_flushes(JNIEnv*, jclass) {
+    return (jlong)g_degraded_flushes.load(std::memory_order_relaxed);
+}
 
 static const JNINativeMethod kNatives[] = {
     {const_cast<char*>("zeroedArrays"), const_cast<char*>("()J"), (void*)n_zeroed_arrays},
     {const_cast<char*>("zeroedBytes"), const_cast<char*>("()J"), (void*)n_zeroed_bytes},
+    {const_cast<char*>("blockedRequests"), const_cast<char*>("()J"), (void*)n_blocked_requests},
+    {const_cast<char*>("writersSeen"), const_cast<char*>("()J"), (void*)n_writers_seen},
+    {const_cast<char*>("degradedFlushes"), const_cast<char*>("()J"), (void*)n_degraded_flushes},
 };
 
 static hp::NativeRegistrar g_natives("LDemo;", kNatives,
@@ -697,11 +926,27 @@ static hp::NativeRegistrar g_natives("LDemo;", kNatives,
 
 static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
     g_natives.on_class_prepare(jvmti, jni, klass);
+
+    char* sig = nullptr;
+    if (jvmti->GetClassSignature(klass, &sig, nullptr) == JVMTI_ERROR_NONE && sig != nullptr) {
+        bool is_hotspot_diag =
+            strcmp(sig, "Lcom/sun/management/internal/HotSpotDiagnostic;") == 0 ||
+            strcmp(sig, "Lsun/management/HotSpotDiagnostic;") == 0;
+        if (is_hotspot_diag) try_install_mx_dumpheap_patch();
+        jvmti->Deallocate((unsigned char*)sig);
+    }
+}
+
+static void cleanup_agent(const char* reason) {
+    if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
+    revert_flush_patch_if_active();
+    revert_mx_dumpheap_patch_if_active();
+    g_ctx.revert_all();
+    HP_INFO("heap-dumper-sanitizer: reverted on %s", reason);
 }
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_ctx.revert_all();
-    HP_INFO("heap-dumper-sanitizer: reverted on VMDeath");
+    cleanup_agent("VMDeath");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -709,11 +954,22 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
+    g_zeroed_arrays.store(0, std::memory_order_relaxed);
+    g_zeroed_bytes.store(0, std::memory_order_relaxed);
+    g_blocked_requests.store(0, std::memory_order_relaxed);
+    g_degraded_flushes.store(0, std::memory_order_relaxed);
+    g_cleanup_done.store(false, std::memory_order_relaxed);
+    g_preflight_session_depth.store(0, std::memory_order_relaxed);
+    g_flush_sanitizer_active.store(false, std::memory_order_relaxed);
+    g_dump_session_active.store(false, std::memory_order_relaxed);
+    g_mx_dumpheap_patch_installed.store(false, std::memory_order_relaxed);
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
+    auto& exec_patch = g_ctx.patch_vtable(HEAPDUMP_DCMD_EXECUTE, (execute_fn_t)replacement_execute);
     auto& p = g_ctx.patch_vtable(VM_HEAP_DUMPER_DOIT, (doit_fn_t)replacement_doit);
     if (!g_ctx.ok()) return JNI_ERR;
+    g_orig_execute = exec_patch.orig;
     g_orig_doit = p.orig;
 
     jvmtiEventCallbacks cbs{};
@@ -729,5 +985,5 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 }
 
 extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
-    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
+    cleanup_agent("Agent_OnUnload");
 }

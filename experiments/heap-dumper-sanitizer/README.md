@@ -1,7 +1,8 @@
 # heap-dumper-sanitizer
 
-JVMTI agent that intercepts the HPROF byte stream during a `jcmd GC.heap_dump`
-and zeros every primitive array element before the data reaches disk (or the
+JVMTI agent that preflights both `jcmd GC.heap_dump` and
+`HotSpotDiagnosticMXBean.dumpHeap()`, intercepts the HPROF byte stream, and
+zeros every primitive array element before the data reaches disk (or the
 compressor) — without modifying the live Java heap and without patching
 assembly instructions.
 
@@ -17,12 +18,19 @@ is not a production redaction tool.
 
 ## What it does
 
+- Intercepts `HeapDumpDCmd::execute()` first so operator-triggered dumps are
+  refused before any output file is created unless sanitization is ready.
+- Patches the management extension's `DumpHeap0` JMM function-pointer slot so
+  `HotSpotDiagnosticMXBean.dumpHeap()` is also refused before file creation if
+  sanitization cannot be guaranteed.
 - Intercepts `VM_HeapDumper::doit()` (the VM safepoint operation that drives
-  the entire heap dump) to install and remove the write-level hook.
+  the entire heap dump) as a backstop for non-`jcmd` entry paths.
 - Patches `DumpWriter::flush` (slot 3 of `__ZTV10DumpWriter`) globally while
   the dump runs.  Every byte that any `DumpWriter` instance flushes to its
   output (whether to a plain `FileWriter` or through `GZipCompressor`) passes
   through the replacement function first.
+- Enforces a single active heap-dump session at a time inside the target JVM so
+  mixed entry paths cannot race the shared `DumpWriter::flush` hook.
 - Runs a per-`DumpWriter` HPROF stream state machine that tracks the current
   position in the HPROF byte stream and zeroes the element-data bytes of every
   `PRIM_ARRAY_DUMP` (tag `0x23`) sub-record before forwarding the buffer to
@@ -35,11 +43,15 @@ buffer, not in the live object graph.
 
 ```
 jcmd GC.heap_dump
-    └─► VM_HeapDumper::doit()    ← VtablePatch (slot 0) — outer hook
-            │
-            │  (for the duration of doit())
-            ▼
-        DumpWriter::flush()      ← VtablePatch (slot 3) — byte-stream hook
+  └─► HeapDumpDCmd::execute()  ← VtablePatch (slot 2) — fail-closed preflight
+      │
+      │  (if DumpWriter::flush patch installs cleanly)
+      ▼
+    VM_HeapDumper::doit()    ← VtablePatch (slot 0) — backstop hook
+      │
+      │  (for the duration of the dump)
+      ▼
+    DumpWriter::flush()      ← VtablePatch (slot 3) — byte-stream hook
             │
             ▼
         HPROF state machine — per-DumpWriter, byte-exact parser
@@ -55,6 +67,16 @@ jcmd GC.heap_dump
             ▼
         post-dump file splice — 0xDE HPROF-REDACT marker
         inserted at byte 31 (right after HPROF file header)
+
+    HotSpotDiagnosticMXBean.dumpHeap()
+      └─► libmanagement_ext: jmm_interface_management_ext->DumpHeap0
+          ← patched JMM function-pointer slot — fail-closed preflight
+          │
+          ▼
+        HeapDumper::dump(...)
+          │
+          ▼
+        VM_HeapDumper::doit() / DumpWriter::flush()  ← same sanitizer path
 ```
 
 ### Why `DumpWriter::flush` rather than `FileWriter::write_buf`
@@ -83,12 +105,46 @@ From SapMachine 25 aarch64 disassembly:
 
 The replacement reads `_buf` and `_pos` directly to find the raw bytes to scan.
 
+### Fail-closed behavior
+
+If the `DumpWriter::flush` patch cannot be installed, the agent refuses the
+heap dump rather than allowing the JVM to write an unsanitized HPROF.
+
+- For `jcmd GC.heap_dump`, the refusal happens in `HeapDumpDCmd::execute()` so
+  the requested output path is never created.
+- For `HotSpotDiagnosticMXBean.dumpHeap()`, the refusal happens in the
+  management extension's `DumpHeap0` dispatch slot before the JVM opens the
+  output file.
+
+OpenJDK details behind this split:
+
+- `GC.heap_dump` is a diagnostic command handled by `HeapDumpDCmd::execute()`.
+- `HotSpotDiagnosticMXBean.dumpHeap()` bypasses that dcmd path and calls the
+  JMM entry `jmm_DumpHeap0`, which then calls `HeapDumper::dump(...)`
+  directly.
+
 ### Parallel dumper
 
-The JVM's parallel heap dumper creates multiple `DumpWriter` instances that
-flush their own buffers independently.  This agent maintains separate
-`HprofState` per `DumpWriter` pointer (up to 8 instances; 2–3 observed in
-practice).
+`jcmd GC.heap_dump -parallel=N` (JDK 19+) is the true multi-worker path:
+`VM_HeapDumper` partitions the heap across N dump workers, each with its own
+`DumpWriter` writing a private `.p<i>` segment file concurrently, plus the
+metadata `DumpWriter` writing the file header into the final output.  After
+the dump, `DumpMerger` concatenates the per-worker files into the final
+HPROF.  Sanitization happens in-process per buffer flush, so merged output is
+always fully sanitized.
+
+This agent maintains a separate `HprofState` per `DumpWriter` pointer, under
+a single mutex, in a pre-allocated table of 128 slots (metadata writer +
+workers).  With `-parallel=4` on a ~300 MB heap, 5 distinct writers are
+observed (1 metadata + 4 workers) with `degradedFlushes=0`; each session logs
+`... session complete, writers=N degradedFlushes=M`.
+
+If more than 128 distinct `DumpWriter` addresses appear in one session, the
+agent **fails closed**: it cannot track the stream position of an unknown
+writer, and an untracked parser could leak prim-array bytes, so the whole
+flush buffer is zeroed and `degradedFlushes` is incremented.  The resulting
+dump is structurally unusable, which is the point — garbage is detected
+downstream, a silent leak is not.
 
 The metadata `DumpWriter` stream starts with the HPROF file header magic
 (`JAVA PROFILE 1.0.2\0`, first byte `0x4a` = `'J'`).  Worker `DumpWriter`
@@ -158,6 +214,38 @@ GZ-HEAP-DUMPER-SANITIZER zeroedArrays=9439 zeroedBytes=8718512
     gzExists=true decompressedSize=12689059 replyLooksReal=true
     gzArraySecretPresent=false gzOwnerPresent=true gzAliasPresent=true
 GZ-DEMO-PASS
+
+MXBEAN-HEAP-DUMPER-SANITIZER zeroedArrays=9590 zeroedBytes=21386338
+  requestedExists=true requestedSize=25480752
+  arraySecretPresent=false ownerPresent=true
+MXBEAN-DEMO-PASS
+
+FAIL-CLOSED-SCENARIO jcmdExit=0 requestedExists=false requestedSize=-1
+  blockedRequests=1 zeroedArrays=0 zeroedBytes=0 claimedCreated=false
+FAIL-CLOSED-PASS
+
+MXBEAN-FAIL-CLOSED-SCENARIO threw=true requestedExists=false requestedSize=-1
+  blockedRequests=1 zeroedArrays=0 zeroedBytes=0
+  failure=IOException: heap-dumper-sanitizer refused heap dump because
+  DumpWriter::flush could not be sanitized
+MXBEAN-FAIL-CLOSED-PASS
+
+OVERLAP-SCENARIO successCount=1 failureCount=1 attachRejected=true
+  allSuccessesSanitized=true childSanitizedCount=1
+  serializedOutcomeOkay=true
+OVERLAP-PASS
+
+MIXED-OVERLAP-SCENARIO mxSuccess=true jcmdSuccess=false
+  jcmdAttachRejected=false jcmdBlockedWithoutFile=true
+  mxSanitized=true jcmdSanitized=true childSanitizedCount=1
+  expectedSessions=1 serializedOutcomeOkay=true
+MIXED-OVERLAP-PASS
+
+PARALLEL-SCENARIO jcmdExit=0 exists=true size=306001990
+  replyLooksReal=true secretPresent=false markerPresent=true
+  stringsPresent=true writers=5 degradedFlushes=0
+  childZeroedArrays=9203 multiWorker=true
+PARALLEL-DEMO-PASS
 ```
 
 Key flags:
@@ -166,6 +254,24 @@ Key flags:
 - `markerPresent=true` — the `0xDE HPROF-REDACT\x01\x00` record is present in
   the plain dump, detectable by hprof-analyzer
 - `ownerPresent=true`, `aliasPresent=true` — string/object content survives
+- `blockedRequests=1` in the forced-failure scenario — the agent refused a heap
+  dump when sanitization could not be guaranteed, and no output file was left
+  behind
+- `MXBEAN-DEMO-PASS` — the direct management API (`HotSpotDiagnosticMXBean`)
+  reaches the same sanitized HPROF outcome
+- `MXBEAN-FAIL-CLOSED-PASS` — the direct management API also fails closed when
+  the flush hook cannot be installed
+- `OVERLAP-PASS` — concurrent `jcmd` launches either serialize into sanitized
+  dump sessions or lose at the attach layer; no unsanitized winning dump was
+  observed
+- `MIXED-OVERLAP-PASS` — concurrent `jcmd` + `HotSpotDiagnosticMXBean` requests
+  are forced into a single active dump session; the losing `jcmd` may report
+  success text without creating a dump file, but no unsanitized file is
+  produced and the winning dump remains sanitized
+- `PARALLEL-DEMO-PASS` — `GC.heap_dump -parallel=4` runs the real JDK 25
+  multi-worker path (metadata writer + dump workers, merged by `DumpMerger`);
+  the agent tracked 5 concurrent `DumpWriter` streams, zeroed every prim
+  array, and left strings/class names intact
 - `tokenPresent=false` — the `long` field token happens to not appear because
   its bit pattern does not occur as a run of bytes in the output (scalar fields
   are preserved but split across smaller output regions in this JVM build)
@@ -234,6 +340,11 @@ SapMachine 25, aarch64 macOS Sequoia.
 - Scalar fields are not zeroed — only `PRIM_ARRAY_DUMP` element bytes.
 - Slot numbers and struct offsets are verified on SapMachine 25 aarch64; they
   may differ on other JVM builds.
-- Not thread-safe across concurrent heap dumps (the `VtablePatch` on
-  `DumpWriter::flush` is applied/reverted around a single `doit()` call;
-  a concurrent dump would see the patch unexpectedly).
+- Concurrent external dump requests are not assumed to run truly in parallel.
+  On this JVM, concurrent `jcmd GC.heap_dump` launches were observed to produce
+  either one attach-layer rejection or serialized successful dump sessions.
+  The sanitizer regression test enforces that every successful outcome remains
+  sanitized.
+- The agent now refuses a second in-process heap dump while one sanitized
+  session is already active. This prevents mixed `jcmd` / MXBean races from
+  reaching HotSpot merge code with a partially initialized sanitizer session.
