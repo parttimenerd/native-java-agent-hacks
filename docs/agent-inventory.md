@@ -118,3 +118,28 @@ pending a finish-or-cut decision. The guard → `dcmd-policy` unification and
 the `heap-watermark-cmd` → `heap-watermark-hooks` fold kept the hooks-native
 command-fire feature as an acknowledged small capability gap (documented in
 the fold table above).
+
+---
+
+## Audit executed — part 2: guard-family fold (2026-09-22)
+
+The dcmd guard family (`heap-dump-policy-guard`, `thread-dump-to-file-guard`,
+`jfr-start-policy-guard`, `explicit-gc-rate-limiter`) has been collapsed into a
+single unified agent: **`experiments/dcmd-policy/`**.
+
+- One X-macro command table over 6 DCmds (`system_gc`, `heap_dump`,
+  `thread_dump`, `thread_dump_to_file`, `jfr_start`, `jfr_dump`).
+- Per-command policies via agent options: `allow`, `audit`, `refuse`,
+  `rate-limit:<ms>` — e.g.
+  `system_gc=rate-limit:60000,heap_dump=refuse`.
+- Only configured commands are patched (least invasive by default).
+- Per-command `allowed`/`blocked` atomic counters, exposed to Java via a
+  native `policySummary()`; all patches reverted on VMDeath/
+  `Agent_OnUnload`.
+
+Repo is now 26 agent dirs. `make check` and `pytest tests/test_agents.py`
+green after the fold.
+
+`attach-audit` stays as the observation-only specialist (source attribution +
+VM.record leak stats), `dcmd-policy` is the enforcement arm of the same attach
+surface.

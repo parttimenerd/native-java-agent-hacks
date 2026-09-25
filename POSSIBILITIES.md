@@ -37,7 +37,7 @@
 | `outputStream` | 🎉 Fun | ⭐⭐⭐ | — | Base of all JVM output; patch to redirect/suppress logs |
 | `G1FullGCTracer` | 🤯 Crazy | ⭐⭐ | — | Full GC event data; feed garbage metrics to JFR |
 | `ThreadDumpToFileDCmd` | 🎉 Fun | ⭐⭐⭐ | — | `jcmd Thread.dump_to_file` — redirect output |
-| `SystemGCDCmd` | 🤯 Crazy | ⭐⭐⭐ | ✅ | `execute()` ← explicit-gc-rate-limiter (rate-limits `jcmd GC.run`) |
+| `SystemGCDCmd` | 🤯 Crazy | ⭐⭐⭐ | ✅ | `execute()` ← dcmd-policy (`system_gc=rate-limit(ms)`) |
 | `CompileQueueDCmd` | 🎓 Educational | ⭐⭐ | — | Dump the JIT compile queue on demand |
 | `UnsafeAccessErrorHandshake` | 🤯 Crazy | ⭐⭐⭐ | — | Suppress SIGSEGV delivery to threads |
 | `VM_HeapDumper` | 🎉 Fun | ⭐⭐⭐ | — | VM-op that actually writes HPROF; `doit()` intercepts content |
@@ -205,12 +205,12 @@ These patches produce entertaining or surprising observable effects.
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
 | 1 | `DCmdWithParser::parse(CmdLine*, char, JavaThread*)` | Parses the command-line arguments (filename, `-gz`, `-all`, `-parallel`). | Silently rewrite the requested filename before parsing completes — redirect all dumps to a fixed path. | ⭐⭐⭐ | medium |
-| 2 | `HeapDumpDCmd::execute(DCmdSource, JavaThread*)` | Constructs a `HeapDumper`, optionally triggers GC, then writes the HPROF file. This is the entire execution body of the command. | Suppress the dump entirely; write a fake HPROF; redirect to a different path; add encryption. **← implemented in `experiments/heap-dump-policy-guard/` (drop-policy) and `experiments/heap-dumper-sanitizer/` (content-level)** | ⭐⭐⭐⭐ | medium |
+| 2 | `HeapDumpDCmd::execute(DCmdSource, JavaThread*)` | Constructs a `HeapDumper`, optionally triggers GC, then writes the HPROF file. This is the entire execution body of the command. | Suppress the dump entirely; write a fake HPROF; redirect to a different path; add encryption. **← implemented in `experiments/dcmd-policy/` (`heap_dump=refuse`) and `experiments/heap-dumper-sanitizer/` (content-level)** | ⭐⭐⭐⭐ | medium |
 
 **Fun angle:** replace `execute()` with one that writes a valid HPROF containing only one fake object — watching a memory analyser open a 31-byte heap dump is worth it.
 **Useful angle:** intercept heap dumps in production to add pre/post hooks: notify a monitoring system, enforce path policies, or compress-and-ship to S3 before the file is closed.
 
-#### Demo output (from the archived `heap-dump-hijack` prototype, now superseded by `heap-dump-policy-guard`)
+#### Demo output (from the archived `heap-dump-hijack` prototype, now superseded by `dcmd-policy`)
 ```
 === heap-dump-hijack: HeapDumpDCmd::execute vtable patch ===
 [hotpatch] VtablePatch: applied __ZTV12HeapDumpDCmd slot 2 → 0x104634870 (was 0x10a885cf4)
@@ -265,7 +265,7 @@ Demo done.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `SystemGCDCmd::execute(DCmdSource, JavaThread*)` | Calls the heap's `collect()` method with `_dcmd_gc_run` cause. | Block operator-triggered GC; rate-limit GC calls; log GC requests with caller PID. **← implemented in `experiments/explicit-gc-rate-limiter/`** (cooldown window: first `jcmd GC.run` runs, repeats inside the window are dropped) | ⭐⭐⭐ | safe |
+| 2 | `SystemGCDCmd::execute(DCmdSource, JavaThread*)` | Calls the heap's `collect()` method with `_dcmd_gc_run` cause. | Block operator-triggered GC; rate-limit GC calls; log GC requests with caller PID. **← implemented in `experiments/dcmd-policy/`** (cooldown window: first `jcmd GC.run` runs, repeats inside the window are dropped) | ⭐⭐⭐ | safe |
 
 **Fun angle:** replace `execute()` with one that prints `"GC disabled by policy"` — operators run `jcmd GC.run` and the JVM confidently refuses.
 **Useful angle:** add a rate limiter so `jcmd GC.run` can only be called once per minute — prevents GC storms in production.
@@ -459,7 +459,7 @@ does appear, `jcmd` still reports success.
 
 ### 2. `HeapDumpDCmd::execute` — heap-dump policy guard
 
-**Technique:** same choke point as `experiments/heap-dump-policy-guard`, but instead of always
+**Technique:** same choke point as `dcmd-policy`'s `heap_dump` policy, but instead of always
 faking output, call the original only when the request satisfies a policy.
 
 **Fun angle:** only allow heap dumps whose filename contains a secret word like
@@ -480,7 +480,7 @@ path produces a real `.hprof`.
 
 ### 3. `SystemGCDCmd::execute` — token-bucket explicit-GC limiter
 
-**Technique:** extend `experiments/explicit-gc-rate-limiter` with a token bucket
+**Technique:** extend `experiments/dcmd-policy`'s `rate-limit` mode with a token bucket
 (rate), per-source identity, and selective forward-to-original behavior.
 
 **Fun angle:** the first `jcmd GC.run` works, the next ten say success but do
@@ -649,7 +649,7 @@ from the list above are:
    easy to test end-to-end with file assertions.
 2. **heap-dump policy guard** — a practical hardening variant of an existing
    prank demo.
-3. **explicit-GC rate limiter** — implemented as `experiments/explicit-gc-rate-limiter`;
+3. **explicit-GC rate limiter** — implemented as `experiments/dcmd-policy` (`system_gc=rate-limit`);
    extend with token bucket + per-source identity.
 4. **Method* wrapper for `System.gc()`** — opens the sanctioned static-method
    technique track for the repo.
