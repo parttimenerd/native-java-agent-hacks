@@ -69,9 +69,6 @@ jobs:
       - name: Test npe-stub (safe modes only)
         run: make -C npe-stub test
 
-      - name: Build gc-disabler
-        run: make -C gc-disabler all
-
       - name: Build safepoint-logger
         run: make -C safepoint-logger all
 
@@ -98,30 +95,6 @@ jobs:
 
       - name: Test allocation-tracker
         run: make -C allocation-tracker test
-
-      - name: Build capacity-monitor
-        run: make -C capacity-monitor all
-
-      - name: Test capacity-monitor
-        run: make -C capacity-monitor test
-
-      - name: Build output-capturer
-        run: make -C output-capturer all
-
-      - name: Test output-capturer
-        run: make -C output-capturer test
-
-      - name: Build thread-activity-logger
-        run: make -C thread-activity-logger all
-
-      - name: Test thread-activity-logger
-        run: make -C thread-activity-logger test
-
-      - name: Build vm-operation-logger
-        run: make -C vm-operation-logger all
-
-      - name: Test vm-operation-logger
-        run: make -C vm-operation-logger test
 
       - name: Run make check (all agents)
         run: make check

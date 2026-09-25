@@ -1,7 +1,7 @@
 # gc-toggle
 
 JVMTI agent that lets you suppress and re-enable G1GC pauses at runtime from
-Java code. A toggleable version of `gc-disabler/` with a Java API.
+Java code, via a runtime Java API.
 
 ## What it does
 
@@ -23,7 +23,7 @@ afterwards to let the accumulated garbage be collected.
 
 ## Technique
 
-Same vtable surgery as `gc-disabler/` but with an atomic flag:
+Vtable surgery gated by an atomic flag:
 
 | Object | Patch type | Slots patched |
 |---|---|---|
@@ -42,11 +42,11 @@ disabled they skip the GC work and return immediately (or call
 The `GcToggle` native methods simply read/write `g_gc_disabled` and return the
 previous value.
 
-### Why more vtable slots than gc-disabler?
+### Why multiple vtable slots?
 
-`gc-disabler` suppresses only the allocation-triggered path and explicit full
-GCs. `gc-toggle` also suppresses concurrent marking and its associated pauses,
-giving complete suppression of the entire GC pipeline.
+Suppressing only the allocation-triggered path is not enough: `gc-toggle`
+suppresses concurrent marking and its associated pauses too, giving complete
+suppression of the entire GC pipeline while enabled.
 
 ## Build
 

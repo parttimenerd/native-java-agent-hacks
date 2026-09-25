@@ -1,14 +1,13 @@
-AGENTS = gc-toggle thread-hider thread-namer tty-hijack npe-stub gc-disabler hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
-	allocation-tracker capacity-monitor output-capturer thread-activity-logger vm-operation-logger \
-	experiments/suspend-immunity experiments/intrinsic-killer experiments/thread-dump-annotator experiments/system-gc-guard \
-	experiments/exception-suppressor experiments/jit-logger experiments/thread-dump-spy experiments/heap-watermark-cmd \
-	experiments/jfr-throttle-override experiments/heap-dump-hijack experiments/memory-pool-faker \
-	experiments/thread-dump-to-file-guard experiments/heap-dump-policy-guard experiments/heap-dump-redactor \
-	experiments/gc-cause-logger experiments/oom-notifier experiments/redefine-watcher \
+AGENTS = gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
+	allocation-tracker \
+	experiments/suspend-immunity experiments/intrinsic-killer \
+	experiments/exception-suppressor experiments/jit-logger experiments/thread-dump-spy \
+	experiments/jfr-throttle-override experiments/memory-pool-faker \
+	experiments/thread-dump-to-file-guard experiments/heap-dump-policy-guard \
 	experiments/explicit-gc-rate-limiter experiments/system-gc-interceptor \
-	experiments/gc-phase-tracer experiments/class-init-tracer experiments/vmstructs-probe \
+	experiments/class-init-tracer experiments/vmstructs-probe \
 	experiments/structured-jvm-log-bridge experiments/attach-audit \
-	experiments/heap-dumper-seam-probe experiments/heap-dumper-sanitizer \
+	experiments/heap-dumper-sanitizer \
 	experiments/jfr-start-policy-guard \
 	experiments/jfr-gz-writer
 
@@ -41,7 +40,7 @@ clean:
 	done
 
 # Convenience: build + test a single agent
-gc-toggle thread-hider thread-namer tty-hijack npe-stub gc-disabler hotpatch safepoint-logger jit-suppressor heap-watermark-hooks:
+gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks:
 	$(MAKE) -C $@ all
 	$(MAKE) -C $@ test
 

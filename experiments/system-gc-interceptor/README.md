@@ -52,5 +52,6 @@ make -C experiments/system-gc-interceptor check   # PASS: system-gc-interceptor
 - Interpreter-only: the demo forces `-Xint` because compiled call sites may
   bypass `_from_interpreted_entry` / `_i2i_entry`
 - This intercepts Java API calls only; `jcmd GC.run` remains a separate dcmd
-  path handled by `experiments/system-gc-guard`
+  path (see `experiments/explicit-gc-rate-limiter` for the corresponding
+  operator-path policy agent)
 - The replacement stub is currently implemented only for aarch64 macOS
