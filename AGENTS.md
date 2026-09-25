@@ -68,8 +68,7 @@ the same cleanup path there when an agent is removed or unloaded. Inside the
 cleanup path, call `.revert()` on every `VtablePatch` and `InstanceVtablePatch`,
 free any allocated vtable copies, and clear every `Method*` entry-point swap.
 The JVM must be in an unmodified state when `VMDeath` returns and when the
-agent is unloaded. `gc-disabler` is a documented exception (its design is
-load-and-forget; see its README).
+agent is unloaded.
 
 ### 7. No deliberate heap corruption
 
@@ -137,7 +136,6 @@ buffers, `snprintf` into stack buffers) in hot-path replacements.
   `tests/run_tests.sh`
 - CI runs `pytest tests/test_agents.py -v` — all tests must pass
 - `npe-stub` mode 2 is exempt from runtime testing (crash demo)
-- `gc-disabler` smoke test is build-only in CI (requires large heap)
 
 ---
 

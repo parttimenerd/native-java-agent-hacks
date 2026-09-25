@@ -137,38 +137,27 @@ AGENTS = [
     "thread-namer",
     "tty-hijack",
     "npe-stub",
-    "gc-disabler",
     "hotpatch",
     "safepoint-logger",
     "jit-suppressor",
     "experiments/suspend-immunity",
     "experiments/intrinsic-killer",
-    "experiments/thread-dump-annotator",
-    "experiments/system-gc-guard",
     "experiments/thread-dump-to-file-guard",
     "experiments/heap-dump-policy-guard",
-    "experiments/heap-dump-redactor",
-    "experiments/gc-cause-logger",
-    "experiments/oom-notifier",
-    "experiments/redefine-watcher",
     "experiments/explicit-gc-rate-limiter",
     "experiments/system-gc-interceptor",
-    "experiments/gc-phase-tracer",
     "experiments/class-init-tracer",
     "experiments/vmstructs-probe",
     "experiments/structured-jvm-log-bridge",
     "experiments/attach-audit",
     "experiments/jfr-start-policy-guard",
     "experiments/heap-dumper-sanitizer",
-    "experiments/heap-dumper-seam-probe",
-    "experiments/heap-dump-hijack",
     "experiments/jfr-throttle-override",
     "experiments/jfr-gz-writer",
     "experiments/jit-logger",
     "experiments/memory-pool-faker",
     "experiments/thread-dump-spy",
     "experiments/exception-suppressor",
-    "experiments/heap-watermark-cmd",
 ]
 
 
@@ -232,16 +221,6 @@ def test_system_gc_interceptor():
         f"Expected interception counter output:\n{out}"
 
 
-# ── experiments/gc-phase-tracer ────────────────────────────────────────────────
-
-def test_gc_phase_tracer():
-    out, code = run(["make", "-C", f"{REPO}/experiments/gc-phase-tracer", "test"],
-                    timeout=120)
-    assert code == 0, f"gc-phase-tracer demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "GC-PHASE-TRACER" in out, f"Expected GC tracer summary:\n{out}"
-
-
 # ── experiments/intrinsic-killer ───────────────────────────────────────────────
 
 def test_intrinsic_killer():
@@ -256,36 +235,6 @@ def test_intrinsic_killer():
     nsperop = float(m.group(1).replace(",", "."))
     assert nsperop > 5.0, f"Expected sqrt > 5 ns/op with intrinsics vetoed, got {nsperop}:\n{out}"
     assert "bit-identical" in out, f"Expected bit-identical sqrt check:\n{out}"
-
-
-# ── experiments/thread-dump-annotator ──────────────────────────────────────────
-
-def test_thread_dump_annotator():
-    out, code = run(["make", "-C", f"{REPO}/experiments/thread-dump-annotator", "test"],
-                    timeout=120)
-    assert code == 0, f"thread-dump-annotator demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "thread dump requested seq=1 source=AttachAPI" in out, \
-        f"Expected AttachAPI audit line:\n{out}"
-    assert "ctx=checkout-service" in out, \
-        f"Expected ctx option in audit line:\n{out}"
-    assert "stock thread entries present: true" in out, \
-        f"Expected stock dump intact:\n{out}"
-
-
-# ── experiments/system-gc-guard ────────────────────────────────────────────────
-
-def test_system_gc_guard():
-    out, code = run(["make", "-C", f"{REPO}/experiments/system-gc-guard", "test"],
-                    timeout=120)
-    assert code == 0, f"system-gc-guard demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "blocked explicit GC seq=1 source=AttachAPI" in out, \
-        f"Expected blocked-GC audit line:\n{out}"
-
-
-    assert "zero collections ran" in out, \
-        f"Expected no-GC observation:\n{out}"
 
 
 # ── experiments/thread-dump-to-file-guard ──────────────────────────────────────
@@ -308,36 +257,6 @@ def test_heap_dump_policy_guard():
     assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
     assert "blocked GC.heap_dump seq=1 source=AttachAPI" in out, \
         f"Expected block evidence:\n{out}"
-
-
-# ── experiments/heap-dump-redactor ─────────────────────────────────────────────
-
-def test_heap_dump_redactor():
-    out, code = run(["make", "-C", f"{REPO}/experiments/heap-dump-redactor", "test"],
-                    timeout=120)
-    assert code == 0, f"heap-dump-redactor demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "HEAP-DUMP-REDACTOR redacted=1 requestedExists=false redactedExists=true hasMagic=true hasNote=true" in out, \
-        f"Expected sanitized placeholder summary:\n{out}"
-    assert "redacted GC.heap_dump seq=1 source=AttachAPI" in out, \
-        f"Expected redaction audit line:\n{out}"
-
-
-# ── experiments/heap-dumper-seam-probe ─────────────────────────────────────────
-
-def test_heap_dumper_seam_probe():
-    out, code = run(["make", "-C", f"{REPO}/experiments/heap-dumper-seam-probe", "test"],
-                    timeout=120)
-    assert code == 0, f"heap-dumper-seam-probe demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "HEAP-DUMPER-SEAM-PROBE calls=1 exists=true" in out, \
-        f"Expected lower seam summary:\n{out}"
-    assert "[heap-dumper-seam-probe] VM_HeapDumper::doit seq=1 phase=before" in out, \
-        f"Expected VM_HeapDumper before marker:\n{out}"
-    assert "[heap-dumper-seam-probe] VM_HeapDumper::doit seq=1 phase=after" in out, \
-        f"Expected VM_HeapDumper after marker:\n{out}"
-    assert "Heap dump file created" in out, \
-        f"Expected real HPROF creation to continue through forwarding seam:\n{out}"
 
 
 # ── experiments/heap-dumper-sanitizer ─────────────────────────────────────────
@@ -472,39 +391,6 @@ def test_jfr_gz_writer():
         f"Expected JFR FLR magic inside the gz:\n{out}"
 
 
-# ── experiments/gc-cause-logger ────────────────────────────────────────────────
-
-def test_gc_cause_logger():
-    out, code = run(["make", "-C", f"{REPO}/experiments/gc-cause-logger", "test"],
-                    timeout=120)
-    assert code == 0, f"gc-cause-logger demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "GC-SUMMARY" in out, f"Expected GC summary output:\n{out}"
-    assert "totalCount=" in out, f"Expected aggregate count in summary:\n{out}"
-
-
-# ── experiments/oom-notifier ───────────────────────────────────────────────────
-
-def test_oom_notifier():
-    out, code = run(["make", "-C", f"{REPO}/experiments/oom-notifier", "test"],
-                    timeout=120)
-    assert code == 0, f"oom-notifier demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "OOM-NOTIFIER count=" in out, f"Expected OOM counter output:\n{out}"
-
-
-# ── experiments/redefine-watcher ───────────────────────────────────────────────
-
-def test_redefine_watcher():
-    out, code = run(["make", "-C", f"{REPO}/experiments/redefine-watcher", "test"],
-                    timeout=120)
-    assert code == 0, f"redefine-watcher demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "WATCHER-SUMMARY" in out, f"Expected watcher summary output:\n{out}"
-    assert "policy=no-redefine" in out, f"Expected policy sentinel text:\n{out}"
-
-
-
 # ── thread-hider ──────────────────────────────────────────────────────────────
 
 def test_thread_hider_hides_main():
@@ -576,15 +462,6 @@ def test_gc_toggle_enable_disable():
     assert code == 0, f"gc-toggle exited {code}:\n{out}"
     assert "GC re-enabled" in out, f"Expected 'GC re-enabled' in output:\n{out}"
 
-
-# ── gc-disabler ───────────────────────────────────────────────────────────────
-
-def test_gc_disabler_builds():
-    """gc-disabler requires a large heap for its smoke test; just verify it builds."""
-    out, code = run(["make", "-C", f"{REPO}/gc-disabler", "all"])
-    assert code == 0, f"gc-disabler build failed:\n{out}"
-    assert os.path.exists(f"{REPO}/gc-disabler/libgc_disabler.dylib"), \
-        "libgc_disabler.dylib not found after build"
 
 # ── safepoint-logger ──────────────────────────────────────────────────────────
 
@@ -721,34 +598,6 @@ def test_allocation_tracker_prints_stats():
     assert "allocation_tracker statistics:" in out, f"Missing stats dump:\n{out}"
     assert "PASS: allocation-tracker demo completed" in out, out
 
-
-def test_output_capturer_counts_writes():
-    out, code = _run_agent_demo("output-capturer", "Demo")
-    assert code == 0, f"demo exited {code}:\n{out}"
-    assert "output_capturer: loaded" in out, f"Missing load log:\n{out}"
-    assert re.search(r"output_capturer: \d+ write calls, \d+ bytes total", out), \
-        f"Missing write counters:\n{out}"
-    assert "PASS: output-capturer demo completed" in out, out
-
-
-def test_thread_activity_logger_tracks_lifecycle():
-    out, code = _run_agent_demo("thread-activity-logger", "Demo")
-    assert code == 0, f"demo exited {code}:\n{out}"
-    assert "loaded and tracking thread lifecycle" in out, f"Missing load log:\n{out}"
-    assert re.search(r"thread_activity_logger: thread started '", out), \
-        f"Expected at least one thread-start log:\n{out}"
-    assert "PASS: thread-activity-logger demo completed" in out, out
-
-
-def test_vm_operation_logger_logs_histogram():
-    out, code = _run_agent_demo("vm-operation-logger", "Demo")
-    assert code == 0, f"demo exited {code}:\n{out}"
-    assert "patched VM_Operation::name()" in out, f"Missing patch log:\n{out}"
-    assert "VM operations executed" in out, f"Missing op count:\n{out}"
-    assert "breakdown by type:" in out, f"Missing histogram:\n{out}"
-    assert "PASS: vm-operation-logger demo completed" in out, out
-
-
 def test_explicit_gc_rate_limiter_blocks_rapid_jcmds():
     """Demo fires several `jcmd GC.run` within the cooldown — some must be blocked."""
     out, code = _run_agent_demo("experiments/explicit-gc-rate-limiter", "Demo",
@@ -760,19 +609,6 @@ def test_explicit_gc_rate_limiter_blocks_rapid_jcmds():
     assert int(m.group(2)) >= 1, f"Expected at least one blocked GC:\n{out}"
     assert re.search(r"patch reverted on VMDeath \(allowed=\d+ blocked=\d+\)", out), \
         f"Missing VMDeath revert log:\n{out}"
-
-
-def test_heap_dump_hijack_suppresses_real_dump():
-    out, code = _run_agent_demo("experiments/heap-dump-hijack", "Demo")
-    assert code == 0, f"demo exited {code}:\n{out}"
-    assert "HeapDumpDCmd::execute patched" in out, f"Missing patch log:\n{out}"
-    assert re.search(r"intercepted GC\.heap_dump request #\d+", out), \
-        f"Expected at least one interception:\n{out}"
-    assert "wrote fake HPROF header" in out, f"Fake dump not written:\n{out}"
-    assert re.search(r"\d+ dump\(s\) intercepted; patch reverted", out), \
-        f"Missing VMDeath summary:\n{out}"
-    assert "Demo done." in out, out
-
 
 def test_jfr_throttle_override_patches_and_reverts():
     out, code = _run_agent_demo("experiments/jfr-throttle-override", "Demo")
@@ -842,49 +678,3 @@ def test_exception_suppressor_suppresses_async_exception():
     ], timeout=90)
     assert code == 0, f"demo exited {code}:\n{out}"
     assert "DEMO-PASS" in out, f"Suppression failed:\n{out}"
-
-
-def test_capacity_monitor_samples_capacity():
-    out, code = _run_agent_demo("capacity-monitor", "Demo")
-    assert code == 0, f"demo exited {code}:\n{out}"
-    assert "capacity_monitor: patched G1CollectedHeap::capacity()" in out, \
-        f"Missing patch log:\n{out}"
-    m = re.search(r"cleanup complete \((\d+) capacity queries", out)
-    assert m and int(m.group(1)) >= 1, f"Missing query counter:\n{out}"
-    assert re.search(r"last capacity=[1-9]\d*", out), f"Missing final capacity:\n{out}"
-
-
-def _run_watermark_cmd(opts, timeout=120):
-    d = "experiments/heap-watermark-cmd"
-    return run([
-        "java",
-        f"-agentpath:{REPO}/{d}/libheap_watermark_cmd.{lib_ext()}={opts}",
-        "-XX:+UseG1GC", "-Xmx64m",
-        "-cp", f"{REPO}/{d}", "Demo",
-    ], timeout=timeout)
-
-
-def test_heap_watermark_cmd_fires_command():
-    """watermark=40 under -Xmx64m: command must execute and echo ALERT."""
-    out, code = _run_watermark_cmd(
-        "watermark=40,verbose,cooldown=5,cmd=echo ALERT: heap at %u%% used pid=%p")
-    assert code == 0, f"demo exited {code}:\n{out}"
-    assert re.search(r"patched \d+ vtables", out), f"Missing patch count:\n{out}"
-    assert "FIRING #1" in out, f"Watermark never fired:\n{out}"
-    assert "running: echo ALERT" in out, f"Command not launched:\n{out}"
-    m = re.search(r"ALERT: heap at (\d+)% used pid=(\d+)", out)
-    assert m and int(m.group(1)) > 0 and int(m.group(2)) > 0, \
-        f"Expected substituted 'ALERT: heap at N% used pid=P' (%% must collapse to %):\n{out}"
-    assert "Demo done." in out, out
-
-
-def test_heap_watermark_cmd_fullgc_path():
-    """watermark=1,fullgc=1: full-GC decision path must be exercised."""
-    out, code = _run_watermark_cmd(
-        "watermark=1,fullgc=1,cooldown=5,verbose,"
-        "cmd=echo ALERT: still high after full GC: %u%%")
-    assert code == 0, f"demo exited {code}:\n{out}"
-    assert "after full GC:" in out, f"fullgc decision path not exercised:\n{out}"
-    assert "FIRING #1" in out, f"Watermark never fired:\n{out}"
-    assert "ALERT: still high" in out, f"Command output missing:\n{out}"
-    assert "Demo done." in out, out

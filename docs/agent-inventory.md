@@ -96,3 +96,25 @@ claimed seams against the source where overlap was suspected.
 
 Removing the 15 "not needed" agents (+ deciding the 2 prototypes) shrinks the
 fleet from 44 → 27–29 agents, with zero loss of demoed capability.
+
+---
+
+## Execution note (2026-09-23)
+
+The prune above was executed in full: the 15 "not needed" agents were deleted
+(`git rm -r`). References were scrubbed from the root `Makefile` AGENTS list
+(44 → 29 buildable agents), `tests/test_agents.py` (56 → 40 behavioural tests),
+`tests/run_tests.sh` (9 harness blocks removed), `.github/workflows/ci.yml`
+(10 build/test steps removed), the root `README.md` agent table (11 rows),
+`POSSIBILITIES.md` (superseding pointers updated to `attach-audit`,
+`explicit-gc-rate-limiter`, `heap-dump-policy-guard`, `safepoint-logger`),
+`gc-toggle/README.md` and `system-gc-interceptor/README.md` cross-refs, and
+`AGENTS.md` (the `gc-disabler` load-and-forget exception under rule 6 and the
+build-only-in-CI note under testing are gone — every remaining agent now
+cleans up on `VMDeath` / `Agent_OnUnload` without exceptions).
+
+The two prototype dirs (`class-loader-spy`, `method-call-counter`) remain,
+pending a finish-or-cut decision. The guard → `dcmd-policy` unification and
+the `heap-watermark-cmd` → `heap-watermark-hooks` fold kept the hooks-native
+command-fire feature as an acknowledged small capability gap (documented in
+the fold table above).

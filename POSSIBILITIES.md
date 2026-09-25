@@ -21,12 +21,12 @@
 | `C2Compiler` | 🎓 Educational | ⭐⭐⭐⭐⭐ | ✅ | Single choke-point for all tier-4 JIT compilation decisions |
 | `HeapDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Intercepts every `jcmd GC.heap_dump` request |
 | `AsyncExceptionHandshake` | 🤯 Crazy | ⭐⭐⭐⭐ | ✅ | Suppresses async exception delivery (ThreadDeath, OOM) |
-| `VM_Operation` | 🎓 Educational | ⭐⭐⭐⭐ | — | Base of all safepoint ops; `name()` ← vm-operation-logger |
+| `VM_Operation` | 🎓 Educational | ⭐⭐⭐⭐ | — | Base of all safepoint ops; timing + names observed by safepoint-logger |
 | `G1CollectedHeap` | 🎉 Fun | ⭐⭐⭐⭐⭐ | — | `collect()` ← gc-toggle; `used()`/`capacity()` ← monitors |
 | `JavaThread` | 🎓 Educational | ⭐⭐⭐⭐ | — | `name()` ← thread-namer; `is_hidden()` ← thread-hider |
 | `defaultStream` | 🎉 Fun | ⭐⭐⭐ | — | `write()` ← tty-hijack |
 | `YoungGCTracer` | 🎓 Educational | ⭐⭐⭐ | — | GC event reporting; intercept JFR/JMX GC metrics |
-| `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Intercepts `jcmd Thread.print` ← thread-dump-annotator |
+| `ThreadDumpDCmd` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Intercepts `jcmd Thread.print` ← attach-audit (audits `Thread.print`) |
 | `VM_ThreadDump` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Intercepts all `ThreadMXBean.dumpAllThreads()` and `jcmd Thread.print` at VM-op level |
 | `G1EdenPool` | 🎉 Fun | ⭐⭐⭐⭐ | ✅ | Fakes Eden space memory stats reported via JMX |
 | `JfrEventThrottler` | 🎓 Educational | ⭐⭐⭐⭐ | ✅ | Controls JFR adaptive sampling window parameters per event type |
@@ -37,7 +37,7 @@
 | `outputStream` | 🎉 Fun | ⭐⭐⭐ | — | Base of all JVM output; patch to redirect/suppress logs |
 | `G1FullGCTracer` | 🤯 Crazy | ⭐⭐ | — | Full GC event data; feed garbage metrics to JFR |
 | `ThreadDumpToFileDCmd` | 🎉 Fun | ⭐⭐⭐ | — | `jcmd Thread.dump_to_file` — redirect output |
-| `SystemGCDCmd` | 🤯 Crazy | ⭐⭐⭐ | ✅ | `execute()` ← system-gc-guard (blocks `jcmd GC.run`) |
+| `SystemGCDCmd` | 🤯 Crazy | ⭐⭐⭐ | ✅ | `execute()` ← explicit-gc-rate-limiter (rate-limits `jcmd GC.run`) |
 | `CompileQueueDCmd` | 🎓 Educational | ⭐⭐ | — | Dump the JIT compile queue on demand |
 | `UnsafeAccessErrorHandshake` | 🤯 Crazy | ⭐⭐⭐ | — | Suppress SIGSEGV delivery to threads |
 | `VM_HeapDumper` | 🎉 Fun | ⭐⭐⭐ | — | VM-op that actually writes HPROF; `doit()` intercepts content |
@@ -92,7 +92,7 @@ Done — check [jit-logger] lines above for compilations
 | 1 | `VM_Operation::doit_prologue()` | Called on the requesting thread *before* the VMThread takes control. If it returns `false`, the operation is cancelled before any safepoint. | Cancel any VM operation class-wide before it begins. Log op submission with caller context. | ⭐⭐⭐⭐ | safe |
 | 2 | `VM_Operation::doit_epilogue()` | Called after the operation completes; used for cleanup and notifying waiting threads. | Measure op latency (paired with prologue timestamp). | ⭐⭐⭐ | safe |
 | 6 | `VM_Operation::evaluate_at_safepoint() const` | Returns `true` for almost all ops. The few that return `false` run outside a safepoint. | Force all ops to run outside safepoints — causes immediate JVM instability but demonstrates what safepoints actually protect. | ⭐ | crash |
-| 8 | `VM_Operation::name() const` | Returns the op's human-readable name. Logged by the VMThread and used in crash reports. **← already used by vm-operation-logger** | Change how ops appear in JFR, crash reports, and `jcmd`. | ⭐⭐⭐⭐⭐ | safe |
+| 8 | `VM_Operation::name() const` | Returns the op's human-readable name. Logged by the VMThread and used in crash reports. **← observed by safepoint-logger (per-op name + duration)** | Change how ops appear in JFR, crash reports, and `jcmd`. | ⭐⭐⭐⭐⭐ | safe |
 | 9 | `VM_Operation::cause() const` | Returns the `GCCause::Cause` enum value for GC operations; used by GC metrics and JFR events. | Spy on why GC was triggered without instrumenting application code. | ⭐⭐⭐ | safe |
 
 **Fun angle:** patch `name()` on `VM_G1CollectForAllocation` to return `"FakeGC"` — every monitoring tool, JFR recording, and crash report will show a GC type that doesn't exist.
@@ -205,12 +205,12 @@ These patches produce entertaining or surprising observable effects.
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
 | 1 | `DCmdWithParser::parse(CmdLine*, char, JavaThread*)` | Parses the command-line arguments (filename, `-gz`, `-all`, `-parallel`). | Silently rewrite the requested filename before parsing completes — redirect all dumps to a fixed path. | ⭐⭐⭐ | medium |
-| 2 | `HeapDumpDCmd::execute(DCmdSource, JavaThread*)` | Constructs a `HeapDumper`, optionally triggers GC, then writes the HPROF file. This is the entire execution body of the command. | Suppress the dump entirely; write a fake HPROF; redirect to a different path; add encryption. **← implemented in `experiments/heap-dump-hijack/`** | ⭐⭐⭐⭐ | medium |
+| 2 | `HeapDumpDCmd::execute(DCmdSource, JavaThread*)` | Constructs a `HeapDumper`, optionally triggers GC, then writes the HPROF file. This is the entire execution body of the command. | Suppress the dump entirely; write a fake HPROF; redirect to a different path; add encryption. **← implemented in `experiments/heap-dump-policy-guard/` (drop-policy) and `experiments/heap-dumper-sanitizer/` (content-level)** | ⭐⭐⭐⭐ | medium |
 
 **Fun angle:** replace `execute()` with one that writes a valid HPROF containing only one fake object — watching a memory analyser open a 31-byte heap dump is worth it.
 **Useful angle:** intercept heap dumps in production to add pre/post hooks: notify a monitoring system, enforce path policies, or compress-and-ship to S3 before the file is closed.
 
-#### Demo output (`make test` in `experiments/heap-dump-hijack/`)
+#### Demo output (from the archived `heap-dump-hijack` prototype, now superseded by `heap-dump-policy-guard`)
 ```
 === heap-dump-hijack: HeapDumpDCmd::execute vtable patch ===
 [hotpatch] VtablePatch: applied __ZTV12HeapDumpDCmd slot 2 → 0x104634870 (was 0x10a885cf4)
@@ -238,7 +238,7 @@ Demo done.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `ThreadDumpDCmd::execute(DCmdSource, JavaThread*)` | Builds `VM_PrintThreads` + `VM_FindDeadlocks` ops over the reply stream and executes both. | Intercept every thread dump request (all sources: AttachAPI/MBean/internal); audit + annotate requests; inject fake stack frames; add/remove threads from output; redact sensitive names. **← implemented in `experiments/thread-dump-annotator/`** (request-source + ctx audit annotations, bytecode of the dump unchanged) | ⭐⭐⭐⭐ | medium |
+| 2 | `ThreadDumpDCmd::execute(DCmdSource, JavaThread*)` | Builds `VM_PrintThreads` + `VM_FindDeadlocks` ops over the reply stream and executes both. | Intercept every thread dump request (all sources: AttachAPI/MBean/internal); audit + annotate requests; inject fake stack frames; add/remove threads from output; redact sensitive names. **← covered by `experiments/attach-audit/`** (audits `Thread.print` with request source attribution, dump unchanged) | ⭐⭐⭐⭐ | medium |
 
 **Fun angle:** inject a fake thread named `"definitely not a backdoor"` with a fabricated stack trace into every jstack output.
 **Useful angle:** filter out internal framework threads from production thread dumps so operators see only application threads.
@@ -265,7 +265,7 @@ Demo done.
 
 | Slot | Method | What it does in the JVM | What patching achieves | Usefulness | Risk |
 |------|--------|------------------------|------------------------|------------|------|
-| 2 | `SystemGCDCmd::execute(DCmdSource, JavaThread*)` | Calls the heap's `collect()` method with `_dcmd_gc_run` cause. | Block operator-triggered GC; rate-limit GC calls; log GC requests with caller PID. **← implemented in `experiments/system-gc-guard/`** (log + drop; jcmd replies "Command executed successfully" while zero collections run) | ⭐⭐⭐ | safe |
+| 2 | `SystemGCDCmd::execute(DCmdSource, JavaThread*)` | Calls the heap's `collect()` method with `_dcmd_gc_run` cause. | Block operator-triggered GC; rate-limit GC calls; log GC requests with caller PID. **← implemented in `experiments/explicit-gc-rate-limiter/`** (cooldown window: first `jcmd GC.run` runs, repeats inside the window are dropped) | ⭐⭐⭐ | safe |
 
 **Fun angle:** replace `execute()` with one that prints `"GC disabled by policy"` — operators run `jcmd GC.run` and the JVM confidently refuses.
 **Useful angle:** add a rate limiter so `jcmd GC.run` can only be called once per minute — prevents GC storms in production.
@@ -385,7 +385,7 @@ NOTE: Patch is active — any AsyncExceptionHandshake.do_thread() call is interc
 | Rank | Class | Method | Tried | Why |
 |------|-------|--------|-------|-----|
 | 1 | `C2Compiler` | `compile_method()` slot 4 | ✅ | Single choke-point for 100% of tier-4 JIT decisions; zero-overhead compilation tracing |
-| 2 | `VM_Operation` | `name()` slot 8 | — | Traces every safepoint op class-wide; already used by vm-operation-logger |
+| 2 | `VM_Operation` | `name()` slot 8 | — | Traces every safepoint op class-wide; observed by safepoint-logger |
 | 3 | `YoungGCTracer` | `report_gc_end_impl()` slot 1 | — | Full GC sub-phase timing data; build a live GC latency histogram |
 | 4 | `JavaThread` | `print_on()` slot 26 | — | Enrich thread dumps with application context without touching application code |
 | 5 | `HeapDumpDCmd` | `execute()` slot 2 | ✅ | Pre/post hooks on heap dumps; enforce path/encryption policies in production |
@@ -448,8 +448,8 @@ observability / control angles**.
 - reject world-readable output locations
 - auto-prefix filenames with timestamp / pid / service name
 
-**Why it fits this repo:** exactly like `system-gc-guard` and
-`thread-dump-annotator`, but for the file-producing thread-dump path. No
+**Why it fits this repo:** modeled on the attach-audit pattern (attach-audit’s X-macro command
+table), but for the file-producing thread-dump path. No
 bytecode changes, no JVMTI debugger APIs, no Java allocation in the hot path.
 
 **Good demo assertion:** requested filename does not appear, policy filename
@@ -459,7 +459,7 @@ does appear, `jcmd` still reports success.
 
 ### 2. `HeapDumpDCmd::execute` — heap-dump policy guard
 
-**Technique:** same choke point as `heap-dump-hijack`, but instead of always
+**Technique:** same choke point as `experiments/heap-dump-policy-guard`, but instead of always
 faking output, call the original only when the request satisfies a policy.
 
 **Fun angle:** only allow heap dumps whose filename contains a secret word like
@@ -480,8 +480,8 @@ path produces a real `.hprof`.
 
 ### 3. `SystemGCDCmd::execute` — token-bucket explicit-GC limiter
 
-**Technique:** extend the existing `system-gc-guard` replacement with atomic
-time-window state and selective forward-to-original behavior.
+**Technique:** extend `experiments/explicit-gc-rate-limiter` with a token bucket
+(rate), per-source identity, and selective forward-to-original behavior.
 
 **Fun angle:** the first `jcmd GC.run` works, the next ten say success but do
 nothing — operators think the JVM is obeying while it politely ignores them.
@@ -512,7 +512,7 @@ to proceed.
 multiple callers that converge on the same VM operation, not just one command
 surface. It is a better "protect the JVM from dump spam" choke point.
 
-**Why interesting:** pairs nicely with `thread-dump-annotator`:
+**Why interesting:** pairs nicely with `attach-audit`:
 - dcmd hook = who requested the dump
 - VM-op hook = whether the expensive safepoint operation is allowed
 
@@ -649,8 +649,8 @@ from the list above are:
    easy to test end-to-end with file assertions.
 2. **heap-dump policy guard** — a practical hardening variant of an existing
    prank demo.
-3. **explicit-GC rate limiter** — tiny delta from `system-gc-guard`, but much
-   more realistic operational value.
+3. **explicit-GC rate limiter** — implemented as `experiments/explicit-gc-rate-limiter`;
+   extend with token bucket + per-source identity.
 4. **Method* wrapper for `System.gc()`** — opens the sanctioned static-method
    technique track for the repo.
 5. **compile firewall** — compelling complement to `jit-logger` and
