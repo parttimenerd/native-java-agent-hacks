@@ -13,7 +13,7 @@ GcToggle.class: GcToggle.java
 
 test: $(TARGET) GcToggle.class
 	@echo "=== gc-toggle smoke test ==="
-	java -Xmx512m -Xms64m \
+	java -Xmx2g -Xms64m \
 	     -Xlog:gc*:stdout:time \
 	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -cp . \

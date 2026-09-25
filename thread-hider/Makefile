@@ -19,8 +19,15 @@ hide-main: $(TARGET) ThreadHider.class
 	@echo "=== Auto-hide main thread via agent option ==="
 	java -agentpath:$(CURDIR)/$(TARGET)=main -cp . ThreadHider 2>&1
 
-check: test
-	@echo "PASS: thread-hider"
+check: $(TARGET) ThreadHider.class
+	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/$(TARGET) -cp . ThreadHider 2>&1); \
+	printf '%s\n' "$$output" | grep -q 'isHidden() = true' \
+	  && printf '%s\n' "$$output" | grep -q 'main thread in getAllStackTraces: false' \
+	  && printf '%s\n' "$$output" | grep -q 'main thread in getAllStackTraces: true' \
+	  && printf '%s\n' "$$output" | grep -q '=== Done ===' \
+	  && printf '%s\n' "$$output" | grep -q 'VMDeath — all vtables restored' \
+	  && echo "PASS: thread-hider" \
+	  || { printf '%s\n' "$$output"; echo "FAIL: thread-hider"; exit 1; }
 
 clean:
 	rm -f $(TARGET) ThreadHider.class

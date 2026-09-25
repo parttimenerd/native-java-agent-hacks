@@ -20,8 +20,15 @@ test: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
 	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -cp . JitSuppressorDemo 2>&1
 
-check: test
-	@echo "PASS: jit-suppressor"
+check: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
+	@set -o pipefail; output=$$(java -XX:+PrintCompilation \
+	     -agentpath:$(CURDIR)/$(TARGET) -cp . JitSuppressorDemo 2>&1); \
+	printf '%s\n' "$$output" | grep -q 'suppressed: true' \
+	  && printf '%s\n' "$$output" | grep -q 're-allowed: true' \
+	  && printf '%s\n' "$$output" | grep -q 'JitSuppressorDemo done' \
+	  && printf '%s\n' "$$output" | grep -qE 'VM shutting down \([1-9][0-9]* method\(s\) marked not-compilable\)' \
+	  && echo "PASS: jit-suppressor" \
+	  || { printf '%s\n' "$$output"; echo "FAIL: jit-suppressor"; exit 1; }
 
 clean:
 	rm -f $(TARGET) JitSuppressor.class JitSuppressorDemo.class

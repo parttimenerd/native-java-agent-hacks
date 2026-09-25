@@ -189,12 +189,17 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /*threa
 }
 
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
-    std::lock_guard<std::mutex> lk(g_lock);
-    for (auto& [key, p] : g_patched) {
-        p->revert();
-        delete p;
+    size_t restored = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        for (auto& [key, p] : g_patched) {
+            p->revert();
+            delete p;
+            ++restored;
+        }
+        g_patched.clear();
     }
-    g_patched.clear();
+    HP_INFO("thread-namer: %zu instance vtable(s) restored on VMDeath", restored);
 }
 
 // ---------------------------------------------------------------------------

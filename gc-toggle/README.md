@@ -57,7 +57,7 @@ make        # builds libgc_toggle.dylib + GcToggle.class
 ## Run
 
 ```sh
-java -Xmx512m -Xms64m \
+java -Xmx2g -Xms64m \
      -Xlog:gc*:stdout:time \
      -agentpath:$PWD/libgc_toggle.dylib \
      -cp . GcToggle
@@ -70,13 +70,16 @@ GC disabled: false
 GC disabled: true
 Allocated 100 MB, GC disabled: true
 Allocated 200 MB, GC disabled: true
-...
-OOM after NNN MB (expected — GC suppressed)
+Allocated 300 MB, GC disabled: true
+GC attempts suppressed while disabled: N (forwarded: 0 — correct)
 GC re-enabled. Running GC now...
-Done. GC ran successfully.
+Done. GC ran successfully. (N GC attempt(s) forwarded after re-enable)
 ```
 
-No `[gc]` log lines should appear while GC is disabled.
+No `[gc]` log lines should appear while GC is disabled. The demo self-verifies
+via the agent's `suppressedCount()`/`forwardedCount()` counters: it fails with
+`DEMO-FAIL` if any GC is forwarded while disabled, if nothing was suppressed,
+or if `System.gc()` is still swallowed after `enable()`.
 
 ## Test
 
@@ -84,7 +87,8 @@ No `[gc]` log lines should appear while GC is disabled.
 make test
 ```
 
-Runs the demo, verifies zero GC log lines during the suppression window.
+Runs the demo; the demo itself asserts the suppress-then-restore semantics and
+exits non-zero on any violation.
 
 ## Benchmark
 

@@ -374,17 +374,20 @@ def test_thread_namer_produces_names():
 
 # ── tty-hijack ────────────────────────────────────────────────────────────────
 
-def test_tty_hijack_writes_gz():
-    # Use -version to exit quickly so VMDeath fires and flushes the gz file
-    run([
+def test_tty_hijack_writes_gz(tmp_path):
+    # A workload class, not `-version`: the capture must be non-empty, so the
+    # gz must actually exist after this specific run — no stale artifacts.
+    import gzip
+    out, code = run([
         "java",
-        f"-agentpath:{REPO}/tty-hijack/libtty_hijack.dylib=quiet",
+        f"-agentpath:{agent('tty-hijack')}=quiet",
         "-XX:+PrintCompilation", "-Xlog:disable",
-        "-version",
-    ])
-    gz_files = glob.glob(f"{REPO}/tty_hijack_*.log.gz") or glob.glob(f"{REPO}/tty-hijack/tty_hijack_*.log.gz")
-    assert gz_files, "Expected at least one tty_hijack_*.log.gz file"
-    assert os.path.getsize(gz_files[-1]) > 0, "gz file is empty"
+        "-cp", f"{REPO}/tty-hijack", "Test",
+    ], cwd=tmp_path, timeout=60)
+    assert code == 0, f"tty-hijack run exited {code}:\n{out}"
+    gz_files = list(tmp_path.glob("tty_hijack_*.log.gz"))
+    assert gz_files, f"Expected tty_hijack_*.log.gz in cwd:\n{out}"
+    assert os.path.getsize(gz_files[0]) > 0, "gz file is empty"
 
 
 # ── npe-stub ──────────────────────────────────────────────────────────────────
@@ -405,7 +408,7 @@ def test_npe_mode1_builds():
 
 def test_gc_toggle_enable_disable():
     out, code = run([
-        "java", "-Xmx512m", "-Xms64m",
+        "java", "-Xmx2g", "-Xms64m",
         "-Xlog:gc*:stdout:time",
         f"-agentpath:{REPO}/gc-toggle/libgc_toggle.dylib",
         "-cp", f"{REPO}/gc-toggle", "GcToggle",
@@ -624,3 +627,216 @@ def test_exception_suppressor_suppresses_async_exception():
     ], timeout=90)
     assert code == 0, f"demo exited {code}:\n{out}"
     assert "DEMO-PASS" in out, f"Suppression failed:\n{out}"
+    # All 5 injected exception types must be intercepted, and the patch reverted.
+    assert "5 exception(s) suppressed; patch reverted" in out, out
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Hardening suite — rule-6 runtime proof, option modes, negative baselines,
+# value-level assertions.
+# ════════════════════════════════════════════════════════════════════════════
+
+# ── Universal: every dispatch-patching agent visibly reverts on VMDeath ─────
+# Exempt: vmstructs-probe (pure introspection, installs nothing),
+#         jit-suppressor (sets per-method bits only — sees a separate test),
+#         npe-stub mode 2 (documented crash demo).
+
+REVERT_CASES = [
+    ("gc-toggle",                          r"gc-toggle: [1-9]\d* patches reverted"),
+    ("thread-hider",                       r"VMDeath — all vtables restored"),
+    ("thread-namer",                       r"thread-namer: [1-9]\d* instance vtable\(s\) restored on VMDeath"),
+    # tty-hijack runs its make test with =quiet (marker suppressed) — its
+    # revert proof lives in test_tty_hijack_gz_contains_real_tty_output.
+    ("safepoint-logger",                   r"safepoint-logger: patches reverted"),
+    ("method-call-counter",                r"method-call-counter: reverted [1-9]\d* Method\* patch"),
+    ("allocation-tracker",                 r"allocation-tracker: [12] patches reverted"),
+    ("heap-watermark-hooks",               r"heap-watermark-hooks: [1-9]\d* GC checks, [1-9]\d* hook firings"),
+    ("experiments/suspend-immunity",       r"suspend-immunity: patch reverted on VMDeath"),
+    ("experiments/intrinsic-killer",       r"intrinsic-killer: patch reverted on VMDeath \([1-9]\d* intrinsics denied"),
+    ("experiments/dcmd-policy",            r"dcmd-policy: reverted all patches on VMDeath"),
+    ("experiments/system-gc-interceptor",  r"system-gc-interceptor: reverted patches on VMDeath \(system=[1-9]"),
+    ("experiments/structured-jvm-log-bridge", r"structured-jvm-log-bridge: reverted on VMDeath \(seen=[1-9]"),
+    ("experiments/heap-dumper-sanitizer",  r"heap-dumper-sanitizer: reverted on VMDeath"),
+    ("experiments/jfr-throttle-override",  r"jfr-throttle-override: [1-9]\d* window boundaries intercepted; patch reverted"),
+    ("experiments/jfr-gz-writer",          r"VtablePatch: reverted"),
+    ("experiments/jit-logger",             r"jit-logger: [1-9]\d* compilations observed; patch reverted"),
+    ("experiments/memory-pool-faker",      r"memory-pool-faker: [1-9]\d* get_memory_usage calls intercepted; patch reverted"),
+    ("experiments/thread-dump-spy",        r"thread-dump-spy: [1-9]\d* thread dump\(s\) observed; patch reverted"),
+    ("experiments/exception-suppressor",   r"exception-suppressor: [1-9]\d* exception\(s\) suppressed; patch reverted"),
+]
+
+
+@pytest.mark.parametrize("agent_dir, marker", REVERT_CASES)
+def test_every_patch_agent_reverts_on_vmdeath(agent_dir, marker):
+    """make test must exit 0 AND print the agent's VMDeath revert marker with
+    non-zero activity — proof the JVM is left unmodified (rule 6)."""
+    out, code = run(["make", "-C", f"{REPO}/{agent_dir}", "test"], timeout=420)
+    assert code == 0, f"{agent_dir} make test failed:\n{out}"
+    assert re.search(marker, out), \
+        f"{agent_dir}: missing non-zero VMDeath revert marker /{marker}/:\n{out}"
+
+
+# ── gc-toggle: prove GC is really blocked while disabled ─────────────────────
+
+def test_gc_toggle_blocks_all_gc_while_disabled():
+    out, code = run([
+        "java", "-Xmx2g", "-Xms64m",
+        "-Xlog:gc*:stdout:level,tags",
+        f"-agentpath:{agent('gc-toggle')}",
+        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+    ], timeout=90)
+    assert code == 0, f"gc-toggle exited {code}:\n{out}"
+    assert out.index("GC disabled: true") < out.index("GC re-enabled"), out
+    disabled = out[out.index("GC disabled: true"):out.index("GC re-enabled")]
+    assert "[gc" not in disabled.lower(), \
+        f"GC ran while supposedly disabled:\n{disabled}"
+    after = out[out.index("GC re-enabled"):]
+    assert "[gc" in after.lower(), f"No GC observed after re-enable:\n{after}"
+    assert "Done. GC ran successfully." in out, out
+
+
+# ── tty-hijack: validate captured payload, not just the file ─────────────────
+
+def test_tty_hijack_gz_contains_real_tty_output(tmp_path):
+    import gzip
+    # A real workload (Test) — `java -version` exits too early and the capture
+    # would be empty, which is exactly what this test must not accept.
+    # Not quiet here: this also proves the VMDeath revert marker (tty-hijack's
+    # own `make test` runs with =quiet, so the marker only shows unquieted).
+    out, code = run([
+        "java",
+        f"-agentpath:{agent('tty-hijack')}",
+        "-XX:+PrintCompilation", "-Xlog:disable",
+        "-cp", f"{REPO}/tty-hijack", "Test",
+    ], cwd=tmp_path, timeout=60)
+    gz_files = list(tmp_path.glob("tty_hijack_*.log.gz"))
+    assert gz_files, f"No tty_hijack_*.log.gz written to cwd:\n{out}"
+    data = gzip.decompress(gz_files[0].read_bytes())
+    assert len(data) > 0, "captured tty buffer is empty"
+    assert b"::" in data, \
+        f"gzip does not look like captured compiler output: {data[:200]!r}"
+    assert "tty-hijack: patch reverted on VMDeath" in out, \
+        f"Missing VMDeath revert marker:\n{out}"
+
+
+# ── npe-stub ─────────────────────────────────────────────────────────────────
+
+def test_npe_stub_mode0_loads_gracefully():
+    """Mode 0 either rewrites the NPE stub (JVM-version dependent) or disables
+    itself gracefully; either way the JVM must survive and the app must run."""
+    out, code = run([
+        "java", f"-agentpath:{REPO}/npe-stub/libnpe_hijack_mode0.{lib_ext()}",
+        "-cp", f"{REPO}/npe-stub", "TestNPE", "0",
+    ], timeout=60)
+    assert code == 0, f"mode 0 run exited {code}:\n{out}"
+    patched = "MODE 0:" in out or "stub patched" in out
+    disabled = "not found" in out or "disabling" in out
+    assert patched or disabled, f"Agent neither patched nor cleanly disabled:\n{out}"
+    assert "Caught" in out, f"App did not run to its catch block:\n{out}"
+
+
+# ── thread-namer: name shape + uniqueness ────────────────────────────────────
+
+def test_thread_namer_produces_distinct_adjective_noun_names():
+    out, code = run([
+        "java", f"-agentpath:{agent('thread-namer')}",
+        "-cp", f"{REPO}/thread-namer", "ThreadNamer",
+    ], timeout=90)
+    assert code == 0, f"thread-namer exited {code}:\n{out}"
+    names = set(re.findall(r"→ ([a-z]+-[a-z]+)\s*$", out, re.M))
+    assert len(names) >= 4, \
+        f"Expected >= 4 distinct adjective-noun thread names, got {names}:\n{out}"
+
+
+# ── allocation-tracker: option modes + non-G1 resilience ─────────────────────
+
+def test_allocation_tracker_quiet_mode_suppresses_agent_output():
+    out, code = _run_agent_demo("allocation-tracker", "Demo", agent_opts="=quiet")
+    assert code == 0, f"quiet run exited {code}:\n{out}"
+    assert "[hotpatch]" not in out, f"quiet mode leaked agent log lines:\n{out}"
+    # The Java-side PASS line is independent of agent verbosity
+    assert "PASS: allocation-tracker demo completed" in out, out
+
+
+def test_allocation_tracker_survives_serial_gc():
+    """With a non-G1 collector the G1 hooks never fire, but the agent must not
+    crash the JVM and the demo must still complete."""
+    out, code = _run_agent_demo(
+        "allocation-tracker", "Demo", extra_java=["-Xmx128m", "-XX:+UseSerialGC"])
+    assert code == 0, f"SerialGC run exited {code}:\n{out}"
+    assert "PASS: allocation-tracker demo completed" in out, out
+
+
+# ── exception-suppressor: negative baseline (proves the positive isn't vacuous)
+
+def test_exception_suppressor_injector_only_fails():
+    d = "experiments/exception-suppressor"
+    out, code = run([
+        "java", f"-agentpath:{REPO}/{d}/libinjector.{lib_ext()}",
+        "-cp", f"{REPO}/{d}", "Demo",
+    ], timeout=90)
+    assert code != 0, f"injector-only run unexpectedly succeeded:\n{out}"
+    # The intro text mentions DEMO-PASS as guidance; no standalone PASS line.
+    assert not re.search(r"^DEMO-PASS$", out, re.M), out
+    assert "DEMO-FAIL" in out, f"Expected DEMO-FAIL:\n{out}"
+
+
+# ── safepoint-logger: line format ────────────────────────────────────────────
+
+def test_safepoint_logger_line_format_and_revert():
+    out, code = run([
+        "java", "-Xmx128m", "-Xms32m",
+        f"-agentpath:{agent('safepoint-logger')}",
+        "-cp", f"{REPO}/safepoint-logger", "SafepointLoggerDemo",
+    ], timeout=90)
+    assert code == 0, f"safepoint-logger exited {code}:\n{out}"
+    lines = re.findall(r"^\[safepoint\] \S+ \d+\.\d+ms thread=.*$", out, re.M)
+    assert len(lines) >= 3, \
+        f"Expected >= 3 well-formed [safepoint] lines, got {len(lines)}:\n{out}"
+
+
+# ── memory-pool-faker: exact 100x deflation of the observed value ────────────
+
+def test_memory_pool_faker_deflates_by_exactly_100x():
+    out, code = _run_agent_demo(
+        "experiments/memory-pool-faker", "Demo",
+        extra_java=["-XX:+UseG1GC", "-Xmx256m"])
+    assert code == 0, f"demo exited {code}:\n{out}"
+    real = re.search(r"real: init=\d+ used=\d+ committed=(\d+)", out)
+    assert real, f"No real-committed log line:\n{out}"
+    row = re.search(r"^G1 Eden Space\s+\d+\s+(\d+)\s+(\d+)\s*$", out, re.M)
+    assert row, f"No 'G1 Eden Space' JMX row:\n{out}"
+    used_kb, committed_kb = int(row.group(1)), int(row.group(2))
+    faked_committed = committed_kb * 1024
+    real_committed = int(real.group(1))
+    # faked value must be real/100 (allow one KiB of rounding wiggle)
+    assert abs(faked_committed * 100 - real_committed) < 100 * 1024, \
+        f"faked committed {faked_committed} != real/100 ({real_committed}):\n{out}"
+    assert used_kb <= committed_kb, f"used {used_kb} > committed {committed_kb}:\n{out}"
+
+
+# ── structured-jvm-log-bridge: counter consistency ───────────────────────────
+
+def test_structured_jvm_log_bridge_counters():
+    out, code = run(["make", "-C", f"{REPO}/experiments/structured-jvm-log-bridge", "test"],
+                    timeout=180)
+    assert code == 0, f"demo failed:\n{out}"
+    m = re.search(r"seen=([1-9]\d*) emitted=([1-9]\d*) dropped=(\d+)", out)
+    assert m, f"Missing counter line:\n{out}"
+    seen, emitted, dropped = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    assert emitted <= seen, f"emitted {emitted} > seen {seen}:\n{out}"
+    assert dropped == 0, f"dropped {dropped} != 0:\n{out}"
+
+
+# ── jit-suppressor: shutdown accounting ──────────────────────────────────────
+
+def test_jit_suppressor_counts_suppressions_at_shutdown():
+    out, code = run([
+        "java", "-XX:+PrintCompilation",
+        f"-agentpath:{agent('jit-suppressor')}",
+        "-cp", f"{REPO}/jit-suppressor", "JitSuppressorDemo",
+    ], timeout=90)
+    assert code == 0, f"demo exited {code}:\n{out}"
+    assert re.search(
+        r"VM shutting down \([1-9]\d* method\(s\) marked not-compilable\)", out), \
+        f"Missing non-zero shutdown counter:\n{out}"

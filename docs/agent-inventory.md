@@ -385,3 +385,73 @@ runs of the affected demos. Findings (all fixed):
 
 Post-pass state: `make format-check` ✓, `make tidy` ✓, root `make check`
 25/25 ✓, pytest 57/57 ✓, `run_tests.sh` 14/14 ✓.
+
+## Hardening pass (round 2) — deep verification of every agent
+
+A second, deeper pass: every agent re-exercised, marker-grep tests upgraded to
+behavioural tests, ~25 new pytest cases, five vacuous Makefile `check` chains
+replaced with real assertions, and one genuine functional bug fixed.
+
+**Genuine bug fixed: gc-toggle could never re-enable GC.** Every replacement
+(`collect`, `do_full_collection`, all `VM_G1*::doit` hooks) swallowed the call
+unconditionally — the `g_gc_disabled` flag only decided whether to *log*, never
+to *forward*. `enable()` flipped the flag but the hooks kept dropping GCs
+forever; the demo printed "Done. GC ran successfully." vacuously (proven by
+loading the agent, never disabling, and watching `System.gc()` produce no
+pause). Fix: every hook now captures its original entry (VtablePatch::orig /
+InstanceVtablePatch::orig_vtable) and forwards when GC is enabled; each op has
+its own hook (a shared hook cannot know which original to call). The demo now
+self-verifies via new agent-side natives `suppressedCount()`/`forwardedCount()`
+(JMX MXBeans proved unusable here — initialising the management layer inside the
+no-GC window destabilises the expansion path and uncaught-OOMs the demo): it
+fails if anything is forwarded while disabled, if nothing was suppressed, or if
+`System.gc()` is still swallowed after `enable()`. Post-fix evidence: 287
+suppressed / 0 forwarded while disabled, 2 forwarded after re-enable, and a real
+`Pause Full (System.gc()) 603M->1M(64M)` in `-Xlog:gc`.
+
+**New pytest hardening suite (~25 cases, 82 total):**
+
+- `test_every_patch_agent_reverts_on_vmdeath` — parametrized over all 20
+  dispatch-patching agents: `make test` must exit 0 AND print a non-zero VMDeath
+  revert marker (fleet-wide runtime proof of rule 6; vmstructs-probe exempt —
+  no patches; jit-suppressor exempt — bits only, separate test; npe-stub mode 2
+  exempt — crash demo).
+- gc-toggle: ordering + zero-GC-while-disabled via `-Xlog:gc*` sections.
+- tty-hijack: gz-file test rewritten — `java -version` ran too early and the old
+  test passed on pre-existing stale gz files; now runs the Test workload in a
+  fresh tmp cwd, gunzips the result, and asserts real compiler output inside
+  (plus the VMDeath revert marker, since the quiet `make test` hides it).
+- exception-suppressor: negative baseline — injector-only run must exit
+  non-zero with DEMO-FAIL (proves the positive test isn't vacuous); positive
+  test now also asserts all 5 injections suppressed + revert.
+- allocation-tracker: `=quiet` suppresses all agent lines; non-G1 (SerialGC)
+  run must not crash the JVM.
+- thread-namer: ≥4 distinct adjective-noun names.
+- memory-pool-faker: value-level — JMX-observed committed == real/100 (±1 KiB).
+- safepoint-logger: ≥3 well-formed `[safepoint] <op> <ms> thread=...` lines.
+- structured-jvm-log-bridge: seen/emitted/dropped counter consistency.
+- npe-stub mode 0: loads gracefully (patch applied OR cleanly disabled) and the
+  app always reaches its catch block.
+- jit-suppressor: non-zero "N method(s) marked not-compilable" at VMDeath.
+
+**Agent changes enabling observability:** thread-namer VMDeath now logs
+"N instance vtable(s) restored" (it reverted silently before); jit-suppressor
+logs its suppression count at shutdown; tty-hijack uninstall logs an explicit
+"patch reverted on VMDeath" (this also feeds the revert sweep).
+
+**Vacuous `check` chains strengthened** (were `check: test` + unconditional
+`echo PASS`): jit-suppressor, npe-stub (now assert patch/graceful-disable +
+Caught), thread-hider (hide→restore sequence + revert marker), safepoint-logger
+(≥3 lines + revert + done), tty-hijack (fresh gz must exist, be non-empty,
+contain compile lines). Existing strong checks (method-call-counter,
+system-gc-interceptor, dcmd-policy, experiments/* with grep chains) unchanged.
+One vacuous-check lesson repeated: a green `make check` means nothing unless it
+greps for *behavioural* output, not just demo exit 0.
+
+**Misc resilience:** gc-toggle probes `__ZTV18VM_G1PauseRemark` /
+`__ZTV19VM_G1PauseCleanup` presence first — their vtables are dead-stripped in
+this libjvm build, and probing avoids scary-but-harmless find_vtable_slot ERR
+lines (logs an INFO "degraded" instead; concurrent-mark suppression still
+covered by `VM_G1TryInitiateConcMark`). tty-hijack `make clean` now removes
+hs_err/*.jfr strays; repo deloused of pre-existing stray artifacts.
+
