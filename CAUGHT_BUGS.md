@@ -1,5 +1,508 @@
 # CAUGHT_BUGS
 
+## 2026-09-26 (round 11) — heap-dumper-sanitizer: completion now keyed to the HPROF end record (DumpMerger runs after doit()); marker/sweep no longer destroy jmap/OOM dumps; gzip handling sniffs content, not file names
+
+**Class:** "the VM op returned ⇒ the file is complete" assumption; format detection by file suffix; second-phase bytes fed to the wrong parser; per-session vs cumulative counter drift; incomplete strict whitelists.
+
+Round 11 hardened `heap-dumper-sanitizer`'s completion model after a full-file
+structural re-validation campaign ("test honestly, not just quickly"):
+
+- **Marker splice / sweep raced the merge phase and corrupted every
+  jmap-attach and OOM dump.** `HeapDumper::dump()` runs
+  `DumpMerger::do_merge()` **after** `VM_HeapDumper::doit()` returns, on the
+  caller's thread; the previous design finished the session at `doit()`
+  return, so the 23-byte 0xDE marker was spliced into a file that still had
+  only header+metadata, and the merge then appended all heap segments behind
+  it. Every record shifted by 23 bytes → parser-visible misalignment → the
+  dump was unopenable. Worse, the *previous round's own* OOM artifact
+  (507 MB) was already corrupted and nobody noticed: the old leak check was a
+  64 KiB-run regex that says nothing about structure. Caught by a new strict
+  Python HPROF validator (full sub-record walk, zero-PA accounting, EOF
+  exactness) which the campaign now requires on every dump. Fix: sessions
+  complete when the flush hook sees the `HPROF_HEAP_DUMP_END` (0x2C) record
+  drain from the main writer (equivalently the final 9-byte end flush) —
+  i.e. after the merge — for all four entry wrappers (dcmd execute, JMM
+  `DumpHeap0`, jmap attach, OOM/GC-triggered doit-only paths).
+- **gz detection keyed off the file *suffix***: `jcmd GC.heap_dump -gz=6
+  <name-without-.gz>` writes a perfectly valid gzip stream into an arbitrary
+  name; the verification sweep re-parsed deflate bytes as HPROF and
+  `pwrite`-zeroed hallucinated "prim arrays", and the marker splice inserted
+  23 bytes into the middle of the gzip stream — the dump was destroyed.
+  Fix: content sniff (`JAVA PROFILE 1.0.2` vs `1F 8B`) for both sweep and
+  splice; validated by decompressing-and-validating gz dumps with arbitrary
+  names.
+- **gz merge phase fed gzip member bytes to the HPROF parser** (`DumpMerger`
+  copies compressed chunk files through the main writer with the compressor
+  off). The lenient parser could hallucinate `PRIM_ARRAY_DUMP` records inside
+  deflate data and zero compressed payload bytes in-buffer. Never observed in
+  practice, but purely luck — fixed by freezing a stream's parser state when
+  a flush starts with `1F 8B` (the main writer never splits mid-record, so a
+  flush-start `1F 8B` unambiguously means merged gzip bytes) and completing on
+  the exact 9-byte end record instead.
+- **The strict-mode layout-discovery tag whitelist lacked 0x2C**
+  (`HEAP_DUMP_END`): a dump small enough to land its entire stream in the
+  first flush (sub-1 MiB total) would fail the trial parse and flip the JVM
+  into the blinding (fail-closed) state. Completed the whitelist for JDK 25's
+  full top-level tag set.
+- **JNI counters claimed per-session values but the demo checks assumed
+  cumulative ones** (flaky under GC), and the merge phase double-counted
+  bytes it had already zeroed. Counters are now cumulative process-wide
+  totals and count only blocks that actually contained non-zero data.
+- Double-loading the agent (`-agentpath` twice) is now documented to fail
+  startup deliberately (the second instance cannot find its vtable slots and
+  rolls back), rather than half-patching.
+
+---
+
+## 2026-09-26 (round 10) — heap-dumper-sanitizer: hard-coded DumpWriter offsets replaced by runtime layout discovery; fault in "did _pos reset?" confirmation accepted dead fields; embedded-writer path held deep; post-dump verification sweep added
+
+**Class:** JVM-internal struct observation without a provenance anchor (AGENTS.md rule 5 spirit), confirming-by-induction on value equality, and "the same class everywhere" assumption broken by SapMachine's OOM writer embedding.
+
+Round 10 rebuilt the agent's struct knowledge from scratch. Neither `DumpWriter`
+nor `fileWriter` is present in `gHotSpotVMStructs` (verified against
+`src/hotspot/share/runtime/vmStructs.cpp` @ jdk-25+36), so offsets must be
+discovered from live values. Three real bugs were surfaced while doing so:
+
+1. **gz-mode buffer ambiguity** — JDK 25's `DumpWriter` carries *three* large
+   malloc'd buffers (`_buffer`, plus `_out_buffer`/`_tmp_buffer` for the
+   `GZipCompressor` staging at `deflateBound(1M)+1024` and the deflate work
+   buffer). A "the object's only big malloc pointer" scan therefore hits 3
+   candidates in gz mode and previously failed closed → whole-dump blinding.
+   Fixed by content validation: the same HPROF scanner dry-runs the flush
+   payload in **strict mode** (file-header magic, top-level tag whitelist,
+   valid prim-array element types) for every (buffer, pos) candidate pair —
+   zlib staging bytes never survive that, so exactly one buffer family
+   remains.
+
+2. **Dead-field `_pos` confirmation race** — when the strict survivors left
+   several `size_t` pos-shaped fields (`_pos`/`_size` tie on a full 1 MB flush;
+   junk like `_out_pos`/`_tmp_size` for plain writers), the "the real `_pos`
+   is 0 after the original flush" check trivially accepted any field that is
+   ~always 0 (e.g. `_tmp_size`), which then reported `len==0` for every flush
+   — silently passing prim-array bytes through unsanitized. Observed live
+   under `-parallel=16` and `-gz=6 -parallel=8` stress as residual `0x41`
+   runs in the dump (5/hundreds of bytes-6-figure runs over 400 MB). Fixed by:
+   the structural shape rule (real `_pos` is exactly `_size`twin`+8`, a
+   clockable anchor dead fields lack), the capacity filter (candidate value
+   ≤ usable size of the matching buffer), and the reset check demoted to an
+   assertion that fails closed (L_BOGUS → every buffer blinded wholesale) if
+   the shape-rule pick is ever contradicted.
+
+3. **OOM-triggered dump path discovery** — `HeapDumpOnOutOfMemoryError` uses
+   the dump writer embedded inside `DumperController` on SapMachine 25, and
+   its path string sat ~0x140 bytes from `self` (inline `char path[]`),
+   beyond the 192-byte scan bound — so the marker splice and verification
+   sweep were silently skipped for OOM dumps. Fixed with a wide, probed,
+   `access(F_OK)`-validated scan covering both pointer-indirect and inline
+   string shapes.
+
+Also added: `verify_and_repair_dump`, a post-dump re-parse of the finished
+file with the shared `HprofState` machine that rewrites residual prim-array
+element runs via `pwrite`. Signature: log `verification sweep clean` with 0
+repairs; anything else is a bug in the in-stream parser, but the dump is
+byte-exact regardless (skipped for gz/zip outputs). Stress coverage: jcmd
+`GC.heap_dump -parallel=N` × N∈{1,2,3,4,6,8,12,16} × 3 runs each with 400 MB
+of `0x41` arrays → 27/27 zero leaks; gz `-parallel=8` × 3 (previously
+leaked) → clean; OOM-triggered 507 MB dump → sweep clean + splice present.
+
+## 2026-09-25 (round 9) — method-call-counter: unserialized ClassPrepare patch path (slot-table race); safepoint-logger: malloc'd TLS on the VM-op hot path (rule 8) + raw AddCapabilities (rule 10); jfr-throttle-override: unbounded fprintf from the JFR window hot path (rule 8)
+
+**Class:** concurrency (slot-table claim), re-entrant allocator on a JVM-internal hook, checked-glue bypass, hot-path logging volume.
+
+Round 9 audited every agent **one by one** with mechanism-specific stress
+(not the generic battery): toggle churn under allocation pressure for
+gc-toggle (11M allocs / 377k suppressed ops, clean), 16 truly parallel class
+loaders for method-call-counter (16 distinct stubs, exact counts — clean, but
+the code had no protection for it), GuardMalloc churn for thread-hider /
+thread-namer (48 dead-thread patches abandoned, zero bad reverts), HPROF
+dump verification for heap-dumper-sanitizer (4 sessions, zero leaked
+payloads, marker spliced), chunk rotation + PPL fallback for jfr-gz-writer,
+option/HTTP fuzz for vmstructs-probe / math-live, 8-scenario edge battery ×5
+and `-XX:-UseCompactObjectHeaders` fail-closed check for npe-stub.
+
+Fixes:
+
+1. **method-call-counter** — `patch_method()` and the `g_targets[]`/`g_slots[]`
+   claim ran unsynchronized from `apply_targets_for_class()`. JVMTI delivers
+   `ClassPrepare` concurrently on different class-loader threads, and the
+   VMInit `GetLoadedClasses` sweep can overlap both; two racing patches could
+   claim the same `Slot` or double-patch one `Method*` (the second would
+   capture the first's stub as its "original", chaining stubs and
+   double-counting, and corrupting the revert chain). The repository's
+   16-way parallel-loader harness passed 5/5 (JVMTI appears to coalesce the
+   delivery in practice), but nothing in the contract guarantees that, so a
+   load-path-only `std::mutex` now serializes the whole done-check + patch
+   sequence. Never taken from a hot replacement — rule 8 untouched.
+
+2. **safepoint-logger** — `replacement_prologue` (runs on the VMThread inside
+   `doit_prologue`, JVM locks held for GC ops) lazily `malloc`'d a
+   `pthread_setspecific` context — a textbook rule-8 violation. Replaced the
+   whole `pthread_key_create`/`pthread_setspecific` machinery with a plain
+   `thread_local OpCtx` (TLS base-pointer load only, no allocator). Also
+   converted the raw `jvmti->AddCapabilities` call to the checked
+   `hp::add_capabilities()` wrapper (rule 10); the fallback-to-JVMTI-events
+   semantics are unchanged.
+
+3. **jfr-throttle-override** — `replacement_next_window_params` `HP_INFO`-
+   logged **every** adaptive-sampling window rotation. The agent pins windows
+   to 1 ms, i.e. up to 1000 fprintf's per second from a JFR-internal thread.
+   Now logs the first 3 windows + every 65536th. Behaviour verified unchanged
+   (`make check`, 3 pytest cases, 10 s run: 14 windows intercepted).
+
+Not-a-bug confirmations (round 9): math-live `arg:999` collapses to the
+NORMAL stub (no OOB), ~8 malformed/oversized HTTP bodies fail closed;
+npe-stub under `-XX:-UseCompactObjectHeaders` captures zero klass-bits and
+the fail-closed guard leaves 50k/50k NPEs untranslated with no crash;
+jfr-gz-writer's `JfrChunkWriter::close` InlinePatch legitimately fails on
+macOS arm64 (PPL) and the safepoint-op hooks cover the loss;
+vmstructs-probe survives 300-token and empty filters; the math-live REPL
+exiting on stdin EOF reverts all Method* stubs via VMDeath.
+
+## 2026-09-25 (round 8) — structured-jvm-log-bridge / tty-hijack-ws / tty-hijack-jfr: heap allocation + arbitrary mutexes on the tty-write hot path (rule-8 violations); jfr variant: potential OOB read past LogTag::_name
+
+**Class:** AGENTS.md rule-8 violation — re-entrant allocator/locks from a JVM-internal hot hook, plus an unchecked index read.
+
+Round 8's robustness battery (per-agent GC matrix, `-Xint`/C1-only, ZGC/Shenandoah,
+GuardMalloc, double `-agentpath`, option fuzz — 272 runs) found no crashes, but a
+targeted audit of every *replacement* installed into a JVM-internal dispatch slot
+found three agents doing exactly what rule 8 forbids while the caller potentially
+holds the JVM tty lock:
+
+1. **structured-jvm-log-bridge** `hooked_write` built three `std::string`s and
+   moved them into the ring — heap allocation on every tty write.
+2. **tty-hijack-ws** `hooked_write` grew `g_log` via `realloc`, grew a
+   `std::string` line buffer and did WebSocket frame broadcast (send(2),
+   base64 → more allocation) inline from the write hook.
+3. **tty-hijack-jfr** `hooked_tty_write`/`hooked_xlog_write` built
+   `std::string` entries; `tags_from_tagset` also indexed
+   `LogTag::_name[tag_id]` with an **unbounded uint32 from a live JVM struct**,
+   checking for null only *after* the OOB read, and `level_name()` allocated a
+   `std::string` from the xlog hook.
+
+Fixes (all three): entries are fixed-size POD buffers (truncate-on-overflow,
+`copy_field`), drops are counted instead of growing, `tags_from_tagset` clamps
+`tag_id ≤ 512` before the table read and bounds the joined label by the
+destination buffer, and `tty-hijack-ws` gained a pump thread: the hook only
+assembles lines into a fixed POD ring; frame building + `send(2)` happen off
+the tty path (with a bounded 32-line batch — a full 512×1 KiB stack pop would
+have exceeded macOS's 512 KiB default secondary-thread stack).
+
+**Validation:** `make check` for both agents, all three variants clean under
+GuardMalloc (`-XX:-UseCompressedOops -XX:-UseCompressedClassPointers`).
+
+**Battery tripwires that were checked and classified NOT bugs:**
+`gc-toggle` exits 1 on non-G1 GCs (G1-only by design, patches simply never hit);
+`intrinsic-killer` fails its own demo under `-Xint`/C1-only (vetoing C2
+needs C2); `structured-jvm-log-bridge` is blind under `-Xint` because
+`-XX:+PrintCompilation` emits nothing and `-Xlog:gc:stderr` flows through the
+separate *stderr* defaultStream instance, not `_tty` (the instance patch only
+covers stdout); `heap-dumper-sanitizer` under GuardMalloc fails because its
+demo spawns a **nested JVM** that inherits `DYLD_INSERT_LIBRARIES` but not the
+`-XX:-UseCompressed*` flags (compressed class space won't map under gmalloc);
+double `-agentpath` of the same vtable-patching agent fails **closed**: the
+second `find_vtable_slot` scan can't find the original entry (slot already
+patched) so `Agent_OnLoad` returns `JNI_ERR` and the JVM refuses to start.
+`method-call-counter` (`method=NoSuchClass.foo`, `method=`), `thread-hider`
+(`=main,,unknown-thread`), `dcmd-policy` (`rate-limit:notanumber`),
+`vmstructs-probe` (`=`), `jfr-gz-writer` (`output=/no/such/dir/x.jfr.gz` →
+clean "gzopen failed" error), and `tty-hijack` (`logdir=/no/such/dir`) option
+fuzz all degrade gracefully with no crash.
+
+---
+
+
+## 2026-09-25 (round 7) — thread-hider (+ thread-namer): VMDeath vtable-revert on already-freed JavaThread objects — use-after-free write, SIGSEGV under GuardMalloc
+
+**Class:** JVMTI lifecycle gap — `ThreadEnd` is not a guaranteed delivery.
+
+thread-hider kept `InstanceVtablePatch` entries keyed by native `JavaThread*`
+and relied solely on `VMDeath` to revert. Two layered defects:
+
+1. Threads that exit while the VM is shutting down (or when scheduling is
+   heavily perturbed — e.g. GuardMalloc slows everything) **never post
+   `ThreadEnd`**. Observed deterministically: 5 of 5 churned victims had no
+   `ThreadEnd` under GuardMalloc; even on a normal run, 1–2 of 5 were missed.
+2. Those entries survived to `VMDeath`, where `InstanceVtablePatch::revert()`
+   wrote the original vptr into the **freed** `JavaThread` object. Under
+   macOS GuardMalloc (freed chunks unmapped) this is a deterministic
+   `SIGSEGV` in `revert()` ← `on_vm_death` ← `JvmtiExport::post_vm_death`.
+   thread-namer shared the same pattern (its `VMDeath` "restored N" included
+   possibly-dead entries after missed `ThreadEnd`s); same root defect.
+
+Sub-bugs discovered on the fix path (trap for future agents):
+
+- JVMTI **`GetThreadInfo` returns `JVMTI_ERROR_NONE` for terminated threads**
+  when the Thread oop is still valid (jvmtiEnv.cpp oop-fallback) — useless as
+  a liveness probe. **`Thread.eetop` is likewise not zeroed promptly**, so it
+  still points at the freed JavaThread. The reliable probe is
+  `GetThreadState` (`TERMINATED` state / `THREAD_NOT_ALIVE` error).
+- Skipping the explicit `revert()` is not enough:
+  **`~InstanceVtablePatch()` reverts again via RAII** — the crash just moves
+  from `on_vm_death` into the destructor. Added `InstanceVtablePatch::abandon()`
+  to hotpatch.h: deregisters + disarms the vptr write so only the agent-owned
+  fake vtable copy is freed (the dead object's stale vptr vanishes with it).
+
+**Fix:** both agents now (a) unhide/unpatch on `ThreadEnd` (added the missing
+subscription in thread-hider), (b) hold a JNI global ref per patched thread,
+(c) at `VMDeath` probe liveness with `GetThreadState` — revert live threads,
+`abandon()` dead ones. thread-hider also gained the standard `g_cleaned`
+VMDeath/Agent_OnUnload idempotency guard. GuardMalloc churn runs (3×) exit 0
+with "5 dead-thread patch copie(s) freed"; regression test
+`test_thread_hider_no_use_after_free_at_vmdeath` (macOS, GuardMalloc) added.
+
+## 2026-09-25 (round 7) — gc-toggle / heap-dumper-sanitizer: hard-coded HotSpot struct offsets with zero runtime validation (AGENTS.md rule-5 spirit)
+
+Both agents baked private-field offsets into patched-object writes with no
+first-use verification: gc-toggle wrote `VM_CollectForAllocation::_result`
+through `op+0x28`, heap-dumper-sanitizer parsed/zeroes `DumpWriter._buffer`
+(`+0x08`), `_pos` (`+0x18`) and chased `_writer@+0x28`/`_path@+0x08`. Confirmed
+against SapMachine 25 sources: the offsets are **correct today** (derived from
+`gcVMOperations.hpp` / `heapDumper.cpp` layout), and the fields are provably
+**not exported in `gHotSpotVMStructs`**, so rule-5 runtime discovery is
+impossible — but on any JDK layout shift the agent silently corrupts a live VM
+op / dump-stream buffer instead of backing off.
+
+**Fix (both):** first-use runtime layout probe + fail-safe. gc-toggle validates
+`_word_size@0x20` (0 < ws < 2^33) and `_result@0x28 == null` (ctor-invariant)
+before its first suppressed op, otherwise permanently degrades to forwarding
+the real GC. heap-dumper-sanitizer validates `_size@0x10 == 1 MB`
+(`io_buffer_max_size`, set unconditionally in the `DumpWriter` ctor) and
+`_pos <= _size` before touching buffer contents; on mismatch the sanitizer
+deactivates for the JVM lifetime with a loud error instead of misinterpreting
+foreign memory. Both probes never dereference the probed pointer. Comments now
+record the full header derivation chains. method-call-counter's
+`Method::_flags@0x30`/`0x300` bits were audited and left as-is: disassembly-
+verified, write-then-restore-own-bits-only, and masked-bits validation has no
+reliable runtime signal.
+
+
+## 2026-09-25 (round 6) — heap-watermark-hooks: Java callbacks executed on the VMThread at a safepoint — JVM crashes (SIGILL) as soon as a callback allocates
+
+**Class:** VM-internal hot path doing Java work — a direct AGENTS.md rule-8
+violation that only bites on realistic (allocating) callbacks, so the old
+tests (print-only listeners) never caught it.
+
+The agent patched `VM_*::doit_epilogue` and ran the **entire hook pipeline on
+the VMThread**, inside the safepoint: `CallStaticObjectMethod` (allocates a
+`jintArray`), `wantsFullGc`, and the user listener via `CallStaticVoidMethod`.
+Adversarial probe: a listener allocating 8M small objects killed the JVM with
+**exit 132 / SIGILL, no hs_err**, mid-epilogue; a listener calling
+`System.gc()` or `Thread.sleep` would deadlock or freeze every Java thread
+until it returned. The documented README example (`log("heap " + pct + ...)
+`) allocates strings, so ordinary documented usage was already past the point
+of failure.
+
+**Fix:** the `doit_epilogue` replacement is now async-signal-safe — it reads
+heap usage, publishes a seq-locked single-slot mailbox snapshot, and
+`pthread_cond_signal`s a dedicated worker thread (same pattern as
+jfr-gz-writer). The worker (attached at VMInit via
+`AttachCurrentThreadAsDaemon`) runs `checkWatermarks`/`wantsFullGc`/`fire`
+and the fullGcFirst `JVM_GC` — from a normal attached Java thread where
+allocation and nested GC are legal. Cleanup (VMDeath/unload) now signals and
+joins the worker before reverting patches and deleting the global ref.
+fullGcFirst stays G1-only by design (Serial/Parallel compaction would change
+documented fire semantics, not for safety).
+
+**Verification:** new pytest `test_heap_watermark_allocating_listener_survives`
+(2M allocations inside the listener — passes, exit 0); manual probes: nested
+`System.gc()` in a listener survives; a 2 s blocking listener no longer stalls
+GCs (10 forced GCs finish in 688 ms during the block); all 9 pre-existing
+heap-watermark tests unchanged and green.
+
+---
+
+## 2026-09-25 (round 6) — dcmd-policy: every test run deposited a `hotspot-pid-*.jfr` file into the repo directory
+
+**Class:** test hygiene / artifact pollution.
+
+`Demo` scenario `jfr` ends with `JFR.stop name=dcmdPolicyDemo` — without a
+`filename` parameter, JFR.stop **dumps the recording to
+`hotspot-pid-<pid>-id-<id>-<ts>.jfr` in the CWD**. And even before that,
+`JFR.start` (disk recording, no filename) already pre-creates an empty
+`hotspot-pid-*` placeholder in the CWD. The demo harness works from the repo
+directory, so by round 6 the working tree had silently accumulated **157 stray
+`.jfr` files** (one per test/pytest run), untracked, never cleaned
+(`make clean` had no rule for them).
+
+**Fix:** the demo now passes explicit `/tmp/dcmd-policy-demo-*.jfr` filenames
+to both `JFR.start` and `JFR.stop` and deletes dump files afterwards;
+`make clean` removes any leftover `hotspot-pid-*.jfr`. Confirmed `make test`
+leaves zero files in the agent directory. Policy behaviour itself was
+verified adversarially first and is sound: `jfr_stop=refuse` genuinely blocks
+JFR.stop (recording survives per `JFR.check`), `thread_dump=refuse` returns an
+empty-but-successful jcmd reply, and the MBean request path (`src_mbean`) is
+intercepted and counted correctly.
+
+---
+## 2026-09-25 (round 5) — thread-dump-spy: 2 of 3 claimed trigger paths silently never intercepted
+
+**Class:** the round-4 class, found again in a second agent — quiet
+partial-coverage of concrete vtables while the claim says "all".
+The agent patched only `VM_ThreadDump::doit` and the README/demo asserted
+"jstack, jcmd Thread.print, and ThreadMXBean.dumpAllThreads all monitored".
+Empirical probe (one JVM, four triggers while counting spy events):
+`jcmd Thread.print`, `jcmd Thread.dump_to_file`, `jstack`, SIGQUIT — **zero**
+spy hits. Only `ThreadMXBean.dumpAllThreads` goes through `VM_ThreadDump`.
+Since JDK 24 the dcmd/attach paths execute `VM_PrintThreads` +
+`VM_FindDeadlocks`, each dispatched through its own concrete vtable (verified
+via `otool` on `ThreadDumpDCmd::execute` and the attach `thread_dump` fn, then
+confirmed at runtime). The existing test passed because the demo's MXBean
+dump still fired and `count >= 1` masked the missing coverage.
+**Fix:** patch `doit()` on all three concrete op classes with per-class hooks
+and class-tagged reporting; `make check` and the pytest now require a hit
+from each class. Note: was unfixable-by-assertion before because the weak gap
+("what triggers produce hits?") was never probed.
+
+## 2026-09-25 (round 5) — round-4 safepoint-logger fix itself: 2 of 9 classes actually hooked; 1 class never existed
+
+**Class:** wrong static anchor + dead-stripped symbol, masked by anchor-probe
+ERRs being acceptable. The round-4 fix's static table assigned the
+`VM_GC_Operation` impl anchor to `VM_G1TryInitiateConcMark`/`VM_G1Pause*`,
+which derive straight from `VM_Operation` — their vtables have no
+`VM_GC_Operation::doit_prologue` slot, so 4 of the 9 entries silently skipped.
+`VM_SystemGCOperation` was listed but is dead-stripped out of SapMachine 25
+(System.gc dispatches `VM_G1CollectFull` directly under G1). The load banner
+truthfully said "2 concrete VM op classes" but no test asserted the count.
+Additionally the fix only covered G1: under `-XX:+UseSerialGC` /
+`-XX:+UseParallelGC` the agent logged *zero* named ops (the Serial/Parallel
+op classes weren't in the table); under ZGC only a handful of phases ran VM ops.
+**Fix:** anchor probed per class (`VM_GC_Operation` → `VM_Operation`, probe
+ERRs muted); table extended to Serial (`VM_SerialGCCollect`,
+`VM_SerialCollectForAllocation`), Parallel, generic, and Z safepoint-phase
+ops plus `VM_PrintThreads`/`VM_FindDeadlocks`, dropping dead
+`VM_SystemGCOperation`. 11 concrete classes hooked under default G1; named
+lines now appear under Serial, Parallel (incl. their System.gc ops) and Z
+(`ZMarkFlushOperation`). New pytest matrix test pins named coverage per
+collector.
+
+## 2026-09-25 (round 5) — Makefile test recipes: greps chained with `;`, so intermediate failures were masked
+
+**Class:** too-weak success assertion at the shell level. Ten agent Makefiles
+built the check as `output=$(java ...); printf|head; printf|grep -q PAT1;
+printf|grep -q PAT2; ...` — with `;` separators, every failing intermediate
+grep was discarded and the recipe returned the LAST grep's status. The old
+thread-dump-spy check demonstrably passed while asserting a string
+(`VM_ThreadDump::doit patched at slot 0`) that the agent no longer even
+prints.
+**Fix:** `set -e` prepended to every `pipefail` recipe; the rewritten
+thread-dump-spy check uses an rca() helper that exits non-zero on the first
+miss. Root `make check` now genuinely gates on every intermediate grep.
+
+### Round-5 probes that found NO bug (documenting the boundary)
+
+- **Late attach is not reachable**: `jcmd JVMTI.agent_load` refuses all repo
+  agents with "Agent_OnAttach is not available" — so the
+  wire-everything-into-VMInit pattern (gc-toggle, jit-suppressor) cannot
+  silently go dormant post-startup today. Watch this if Agent_OnAttach is
+  ever added.
+- **GraalVM 25** (`25.0.3-graal`): method-call-counter patches and reverts
+  correctly via `gHotSpotVMStructs` runtime discovery — no offset bug.
+- **Makefile-hardening gotcha found while fixing:** recipes that capture
+  `output=$(java ...)` where the demo *intentionally* exits non-zero must not
+  be hardened with `set -e` — verified none of the affected recipes rely on a
+  failing java exit inside the guarded chain.
+
+
+## 2026-09-25 — safepoint-logger: base-vtable patch silently inert (agent's core feature never fired)
+
+**Class:** architecture-level no-op hidden by a too-weak success assertion.
+The agent patched `doit_prologue`/`doit_epilogue` in the **abstract**
+`VM_Operation` vtable. Virtual dispatch always goes through the *concrete*
+subclass vtable (each holds its own copy of inherited slots), and every op
+family overrides the hooks somewhere in its chain — G1/GC ops via
+`VM_GC_Operation`, `VM_ThreadDump` with its own override. Probed empirically:
+30×`System.gc()`, `jcmd Thread.print`, `jcmd GC.heap_dump` produced **zero**
+named VM-op lines — only the unnamed JVMTI `GC` fallback printed. The old
+tests accepted "any `[safepoint]` line", so the fallback masked the dead
+primary path for the entire life of the agent.
+**Fix:** patch concrete op vtables individually (9 op classes), anchored by
+implementation class (`VM_GC_Operation` for the G1/SystemGC family,
+`VM_Operation` for ThreadDump/HeapDumper), with a reverse map
+(vtable → originals) so replacements call the family-correct original.
+`[safepoint] G1CollectFull` lines now appear. Makefile `check` + pytest
+assertions tightened to require *named* op lines so the fallback can never
+mask an inert hook again.
+
+### Round-4 adversarial results (otherwise)
+- **tty-hijack base + tty-hijack-jfr stacked**: both install
+  `InstanceVtablePatch` on the same `_tty/defaultStream` singleton (JFR
+  variant also patches `LogStdoutOutput`/`LogStderrOutput`) — hooks chain
+  correctly, capture written, SIGQUIT stable, clean shutdown.
+- **math-live control-plane fuzz**: 3 threads × hundreds of concurrent
+  `/control` POSTs (mode flips, random override, malformed bodies) while a
+  workload runs `Math.*` — atomic Metaspace stub swaps are crash-free; the
+  server keeps answering. NOTE: while a "lying" mode is active, JDK
+  internals (`StringConcatFactory`, `SourceLauncher`, lambda metafactory)
+  call `Math.min/max` themselves → the *application* dies with confusing
+  exceptions (`BootstrapMethodError`, NPE in `Throwable.setStackTrace`).
+  That is by-design demo fallout, not an agent bug; hunting guideline:
+  assert **native-level** stability (no `hs_err`, no signal death), never
+  Java-side success under active lying modes.
+- **gc-toggle OOM-forwarding boundary**: `-Xmx96m -Xms16m` `GcToggleOverflow`
+  asserts suppression forwards real GCs when the heap truly fills and the
+  `OutOfMemoryError` surfaces (`suppressed=N forwarded=M oom=true`).
+
+## 2026-09-25 — math-live: double-load server-port race (server thread read shared `g_http_port` global)
+
+**Class:** cross-agent-instance race; nondeterministic lost bind on double
+`-agentpath` load. macOS `dlopen` caches by absolute path, so loading
+math-live twice yields ONE shared image — both `Agent_OnLoad` calls write the
+same `g_http_port` static. The first server thread read that global only when
+it finally ran, so under scheduler pressure load #2's port could overwrite it
+before thread #1's `bind()` → both threads raced for the second port and the
+first port silently never served (flaky: passed in isolation, failed in the
+loaded full suite). Probed via the new
+`test_math_live_double_load_two_ports` and reproduced under full-suite load.
+**Fix:** `math_live_agent.cpp` now passes the port as the server-thread
+argument captured at each `Agent_OnLoad` — no global read in the thread.
+Driven to 10/10 passes under repetition after the fix.
+
+Round-3 adversarial results otherwise: gc-toggle idempotent double-toggle +
+4-thread toggle storm under System.gc() pressure — solid; allocation-tracker
++ gc-toggle in BOTH -agentpath orders (InstanceVtablePatch vs shared
+VtablePatch overlapping the G1 vtable) — no hook shadowing, both count, both
+revert; heap-watermark listener throwing — contained by the Java
+`HeapWatermark.fire()` try/catch (native `ExceptionClear` is the second
+layer), JVM survives; method-call-counter under `-Xint` — exact counts;
+tty-hijack double-loaded — per-instance vtable copies chain correctly, one
+capture, no crash; gc-toggle double-loaded — second VMInit refused by the
+`InstanceVtablePatch::prepare` "patch already prepared" guard, shared state,
+single revert — stable.
+
+## 2026-09-25 — tty-hijack README: `-Xlog:gc` listed as captured, but Unified Logging bypasses `tty`
+
+**Class:** documentation bug discovered by adversarial signal/capture testing.
+The README claimed `-Xlog:gc` lines end up in the gz capture. Empirical check
+(SIGQUIT-fills-buffer → SIGTERM-flush probes, plus PrintCompilation counter-
+probes) showed unified logging writes stdout via `jio_*` and never touches the
+`tty` global, so GC lines silently never appear in the capture. SIGTERM *does*
+fire JVMTI VMDeath on OpenJDK 25 (shutdown-hook path), so signal-shutdown
+capture works as designed; an empty ring buffer intentionally writes no file.
+Fixed the README to state the real contract (PrintCompilation/deopt/SIGQUIT
+thread dumps captured; UL bypasses; SIGKILL/JVM abort uncapturable) and pinned
+the whole lifecycle with `test_tty_hijack_sigterm_captures_and_reverts`
+(SIGQUIT → JVM alive + buffer filled → SIGTERM → rc 143 + gz contains
+"Full thread dump").
+
+Also in this round: confirmed (via new hostile-input tests) that the math-live
+embedded HTTP server survives binary garbage / truncated / oversized / malformed
+requests without taking the JVM down, that a second tty-hijack-ws instance
+survives a port conflict, that all option-parsing agents tolerate bogus option
+strings, that allocation-tracker reverts cleanly under Epsilon GC, and that
+loading the npe-stub mode-1 agent twice is safe (second agent's fail-closed
+guard sees already-translated classes and refuses).
+
+## 2026-09-25 — npe-stub mode 1 wrong narrowKlass mask (deterministic JVM crash)
+
+### Bug: mode 1 klass surgery used 20-bit mask at shift 44 instead of 22 bits at shift 42
+- File: `/Users/i560383_1/code/experiments/native-java-agent-hacks/npe-stub/npe_hijack.cpp`
+- Area: Mode 1 (`NPE_MODE == 1`) — JVMTI `Exception` callback + markWord narrowKlass surgery
+- Symptom: `java -agentpath:libnpe_hijack_mode1.dylib -cp npe-stub TestNPE 1` died deterministically with SIGSEGV (exit 134) in `LinkResolver::runtime_resolve_virtual_method` right after "Mode 1 — intercepting NPE, mutating klass to ISE", instead of the advertised `NPE → IllegalStateException` translation. Not covered by any runtime test; only a build test existed (`test_npe_mode1_builds`), so the defect was invisible to CI. (Found during a third full-agent verification sweep on SapMachine 25 / aarch64 / macOS 26.)
+- Root cause: `KLASS_MASK = 0xFFFFF00000000000` assumed the compact-header narrowKlass field at markWord bits [63:44] (shift 44). Per `markWord.hpp` (JEP 450: `klass:22 | hash:31 | unused_gap:4 | age:4 | self-fwd:1 | lock:2`) the field is 22 bits at shift 42 — bits [63:42]. The wrong mask silently dropped klass-id bits [43:42]; on SapMachine 25 builds where the NPE/ISE narrowKlass ids differ in those bits (`001ea4…` vs `01000c…`), the mutated oop had a garbage klass. It only ever worked on builds where both ids coincidentally agreed in bits [43:42].
+- Fix: `KLASS_MASK = 0xFFFFFC0000000000` (verified: mutation output is now byte-identical to a real ISE prototype header, `0x01000c0000000001`), plus a fail-closed guard: both classes' narrowKlass bits are captured at `VMInit` and `mutate_klass_to_ise` refuses to write on any layout mismatch (repo rule 7 — no corrupt object headers), turning future layout drift into a logged no-op.
+- Regression coverage: `test_npe_stub_mode1_klass_surgery_translates_npe` in `tests/test_agents.py` (exit 0, surgery ran, `Caught IllegalStateException`, no fatal error); `make -C npe-stub check` now runtime-asserts mode 1 in addition to mode 0; `make -C npe-stub test` now runs both safe modes as the README always claimed.
+- Edge sweep addendum (same day, `TestNPEEdge.java` + 8 pytest tests): probed subclasses (fail-closed guard refuses — klass bits differ), 50k JIT-stress (all translated), identity-hash preservation (bits [38:8] untouched), monitor-locked throw (surgery survives unwind on SapMachine 25), multi-threaded throws (16k/16k translated), `-XX:-UseCompactObjectHeaders` (klass bits read as 0 → mode 1 disengages silently, no header writes). One characterized limitation, not a bug: a `try`/`catch` in the *same* frame as the throw dispatches by the original NPE type (the interpreter selects the handler before the JVMTI Exception event posts), so the NPE catch block receives an ISE-typed object — coherent (field-less siblings), no crash; previous README wording claiming the event "fires before any handler is searched" was over-broad and has been corrected.
+
 ## 2026-09-21 — hotpatch `InstanceVtablePatch` lifecycle/state bugs
 
 ### Bug 1: `is_active()` reported prepared patches as active
