@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import sys, os, gzip
 
-gz  = '/tmp/jfr-gz-writer-test.jfr.gz'
-raw = '/tmp/jfr-gz-writer-test.jfr'
+gz  = sys.argv[1] if len(sys.argv) > 1 else '/tmp/jfr-gz-writer-test.jfr.gz'
+raw = sys.argv[2] if len(sys.argv) > 2 else '/tmp/jfr-gz-writer-test.jfr'
 
 raw_exists = os.path.exists(raw) and os.path.getsize(raw) > 512
 gz_exists  = os.path.exists(gz) and os.path.getsize(gz) > 0

@@ -1,8 +1,11 @@
 include ../../common.mk
 
-# Unique per make invocation so pytest and run_tests.sh running concurrently
-# don't interleave into one another's assertion file. Override to debug.
-OUT := $(shell mktemp -u /tmp/heap_dumper_sanitizer_out.XXXXXXXX)
+# Collision-free scratch prefix (see HP_TMP_ROOT in common.mk): pytest and
+# run_tests.sh invoke `make test` concurrently in the gate sweep and used to
+# interleave into the shared fixed /tmp assertion file.
+HP_TMP := $(call HP_TMP_ROOT,heap-dumper-sanitizer)
+# Override to debug: make test OUT=/tmp/hds-out.txt
+OUT := $(HP_TMP).out.txt
 
 TARGETS = libheap_dumper_sanitizer.$(LIB_EXT)
 
@@ -49,4 +52,4 @@ test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
 check: test
 
 clean:
-	rm -f $(TARGETS) Demo.class OverlapTarget.class /tmp/heap_dumper_sanitizer_out*.txt /tmp/heap-dumper-sanitizer-requested-*.hprof /tmp/heap-dumper-sanitizer-gz-*.hprof.gz /tmp/heap-dumper-sanitizer-blocked-*.hprof /tmp/heap-dumper-sanitizer-overlap-*.hprof.gz /tmp/heap-dumper-sanitizer-parallel-*.hprof /tmp/heap-dumper-sanitizer-parallel-child-*.log /tmp/sanitized_heap_vmop.hprof
+	rm -f $(TARGETS) Demo.class OverlapTarget.class /tmp/heap_dumper_sanitizer_out*.txt /tmp/hp-heap-dumper-sanitizer.* /tmp/heap-dumper-sanitizer-requested-*.hprof /tmp/heap-dumper-sanitizer-gz-*.hprof.gz /tmp/heap-dumper-sanitizer-blocked-*.hprof /tmp/heap-dumper-sanitizer-overlap-*.hprof.gz /tmp/heap-dumper-sanitizer-parallel-*.hprof /tmp/heap-dumper-sanitizer-parallel-child-*.log /tmp/sanitized_heap_vmop.hprof

@@ -229,11 +229,10 @@ inline int parse_log_level(const char* options) {
         if (hp::g_log_level >= 3) fprintf(stderr, "[hotpatch] TRACE " fmt "\n", ##__VA_ARGS__);    \
     } while (0)
 
-// IMPORTANT: spdlog uses fmt-style format strings ({}), NOT printf-style (%s/%d/%p).
-// When HP_USE_SPDLOG is defined, all HP_* call sites must use fmt syntax.
-// The fprintf (default) backend uses printf-style — the two are incompatible.
-// Current call sites use printf-style and will NOT interpolate arguments under spdlog.
-// TODO: migrate call sites to fmt-style when HP_USE_SPDLOG becomes the primary build.
+// Under HP_USE_SPDLOG the HP_* macros below route through hp::format_printf,
+// so printf-style verbs (%s/%d/%p) work identically on both backends.
+// fmt-style "{}" is NOT supported — it would print literally.  Always write
+// printf-style format strings at HP_* call sites, on either backend.
 #ifdef HP_USE_SPDLOG
 // Override the fprintf macros with spdlog calls when HP_USE_SPDLOG is defined.
 // spdlog must be on the include path (provided by the CMake build).

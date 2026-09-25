@@ -9,31 +9,41 @@ PASS=0
 FAIL=0
 
 run_check() {
-    local name="$1"; shift
-    local expected="$1"; shift
-    local cmd=("$@")
+    local name="$1" expected="$2"; shift 2
     printf "  %-55s" "$name ... "
-    local out
-    if out=$("${cmd[@]}" 2>&1); then
-        if echo "$out" | grep -q "$expected"; then
+    local out rc=0
+    out=$("$@" 2>&1) || rc=$?
+    # Shell-builtin substring match — no forked `grep` pipeline.  Under the
+    # concurrent gate sweep the fork can fail and look exactly like a failed
+    # expectation match (this caused a 'hotpatch ctest' false FAIL).
+    if [[ $out == *"$expected"* ]]; then
+        if [ "$rc" -eq 0 ]; then
             echo "PASS"
-            PASS=$((PASS+1))
         else
-            echo "FAIL (expected '$expected' not found)"
-            echo "    Output: $(echo "$out" | head -5)"
-            FAIL=$((FAIL+1))
+            echo "PASS (exit=$rc)"
         fi
+        PASS=$((PASS+1))
     else
-        local exit_code=$?
-        if echo "$out" | grep -q "$expected"; then
-            echo "PASS (exit=$exit_code)"
-            PASS=$((PASS+1))
+        dump_failed_output "$name" "$out"
+        if [ "$rc" -eq 0 ]; then
+            echo "FAIL (expected '$expected' not found)"
         else
-            echo "FAIL (command failed, exit=$exit_code, expected '$expected' not found)"
-            echo "    Output: $(echo "$out" | head -5)"
-            FAIL=$((FAIL+1))
+            echo "FAIL (command failed, exit=$rc, expected '$expected' not found)"
         fi
+        FAIL=$((FAIL+1))
     fi
+}
+
+# On failure, keep the FULL captured output (make/ctest runs are megabytes —
+# head/tail snippets hide the actual error, as found debugging the hotpatch
+# gate flake).
+dump_failed_output() {
+    local name="$1" out="$2"
+    local dump
+    dump=$(mktemp -t run_tests_fail)
+    printf '%s\n' "$out" >"$dump"
+    echo "    Output tail: $(printf '%s' "$out" | tail -5)"
+    echo "    Full output: $dump"
 }
 
 echo "=== native-java-agent-hacks integration tests ==="

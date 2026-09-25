@@ -56,15 +56,21 @@ def row(label, plain, csize, compress_ms):
     return (f"  {label:<20}  {csize:>12,}  {fmt_mb(csize):>9}  "
             f"{ratio:>6.1f}%  {saving:>6.1f}% saved  {speed:>10}  {bar}")
 
+# Optional positional arg: directory/file prefix of the bench logs written by
+# the Makefile ($(HP_TMP).bench).  The default matches the pre-scratch-prefix
+# layout so results from older runs stay readable.
+_args = [a for a in sys.argv[1:] if not a.startswith('--')]
+PREFIX = _args[0] if _args else '/tmp/jfr-gz-bench'
+
 # ── load results ─────────────────────────────────────────────────────────────
 
-plain_jfr, _, plain_ms = parse_log('/tmp/jfr-gz-bench-plain.log')
-_, gz9_out,  gz9_ms   = parse_log('/tmp/jfr-gz-bench-gz9.log')
-_, zmax_out, zmax_ms  = parse_log('/tmp/jfr-gz-bench-zstdmax.log')
+plain_jfr, _, plain_ms = parse_log(f'{PREFIX}-plain.log')
+_, gz9_out,  gz9_ms   = parse_log(f'{PREFIX}-gz9.log')
+_, zmax_out, zmax_ms  = parse_log(f'{PREFIX}-zstdmax.log')
 
 # Compression-only time from agent log (subtracts benchmark run time noise).
-gz9_ctime  = parse_agent_compress_time('/tmp/jfr-gz-bench-gz9.log')
-zmax_ctime = parse_agent_compress_time('/tmp/jfr-gz-bench-zstdmax.log')
+gz9_ctime  = parse_agent_compress_time(f'{PREFIX}-gz9.log')
+zmax_ctime = parse_agent_compress_time(f'{PREFIX}-zstdmax.log')
 
 # ── print report ─────────────────────────────────────────────────────────────
 
@@ -79,10 +85,10 @@ print(row("zstd-max", plain_jfr, zmax_out, zmax_ctime))
 print()
 
 if not plain_jfr or not gz9_out or not zmax_out:
-    print("  WARNING: one or more variants missing — check logs in /tmp/jfr-gz-bench-*.log")
-    for label, path in [("plain",    "/tmp/jfr-gz-bench-plain.log"),
-                        ("gz9",      "/tmp/jfr-gz-bench-gz9.log"),
-                        ("zstd-max", "/tmp/jfr-gz-bench-zstdmax.log")]:
+    print(f"  WARNING: one or more variants missing — check logs in {PREFIX}-*.log")
+    for label, path in [("plain",    f"{PREFIX}-plain.log"),
+                        ("gz9",      f"{PREFIX}-gz9.log"),
+                        ("zstd-max", f"{PREFIX}-zstdmax.log")]:
         if not os.path.exists(path):
             print(f"    {label}: log not found")
         else:
