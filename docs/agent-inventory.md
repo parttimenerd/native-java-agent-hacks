@@ -255,9 +255,73 @@ Key findings recorded in the agent README / header comments:
   thresholds (compiled callers still reach the stub via c2i adapters); the NC
   flag bits are reverted with the rest of the patch on VMDeath/OnUnload.
 
-Fleet: 24 → 24 agent dirs; the prototype slot in "Unfinished" is now empty.
 Wired into root `Makefile` AGENTS, `make check`, `tests/test_agents.py`
 (build list + behavioural test with exact-count assertions), `tests/run_tests.sh`,
 root `README.md` table. The `TIDY_EXCLUDE` carve-out (naked asm prototype)
 is gone — the finished agent is plain C++17 with verified instruction encodings.
 
+Fleet: 24 → 24 agent dirs; the prototype slot in "Unfinished" is now empty.
+
+---
+
+## Audit part 5 (2026-09-23): post-growth re-triage — "is anything else redundant?"
+
+Fleet: 24 agent dirs (+ `hotpatch/` lib, + `math-live/` demo app, both exempt
+from triage). Method same as before: every seam re-checked against the current
+README tables and sources; the question asked was sharper than before —
+*does another agent now cover this one and do it better?*
+
+### 5.1 Unfinished (0)
+
+The category is empty for the first time: `method-call-counter` was finished
+(part 4), `class-loader-spy` was cut (part 3).
+
+### 5.2 Not needed — another agent covers it better (1 cut + 2 borderline)
+
+| Agent | Covered by | Why cut |
+|---|---|---|
+| `class-init-tracer` | `method-call-counter` + `vmstructs-probe` | It is the last "pure JVMTI starter" — the same species part 2 cut as `thread-activity-logger`/`gc-cause-logger`/`oom-notifier`/`redefine-watcher` (no internals hacking; redefine-watcher was cut for duplicating its own ClassLoad/ClassPrepare loop). Its two differentiators are now absorbed: (a) canonical `ClassPrepare`→`RegisterNatives`→Java-summary bridge — superseded by `method-call-counter`, which does the identical bridge and is richer and CI-tested; (b) the gentle no-patching observation slot — filled by `vmstructs-probe`. Recommend **cut** (loss: loaded/prepared class counters, pure JVMTI boilerplate that part 2's precedent deemed non-qualifying) |
+| `thread-namer` (borderline, kept) | `thread-hider` | Same single-slot `InstanceVtablePatch` technique 1:1. Kept only for the unique residual insight (jstack reads C++ `JavaThread::name()` while `Thread.getName()` reads the Java field) + the guaranteed smile. If trimming further: fold the insight into thread-hider's README and cut |
+| `structured-jvm-log-bridge` (borderline, kept) | `tty-hijack` (JFR mode) | Both parse structure out of `defaultStream::write`; tty-hijack's JFR variant ships level/area/message as queryable JFR events. Bridge's unique residual: records return *in-process into Java* via callback. Kept as a seam-sharing pair (5.3) |
+
+### 5.3 Useful and fun (21 hard keeps + 2 borderline keeps)
+
+(verified no better coverer exists for each)
+
+| Agent | Why it earns its seat |
+|---|---|
+| `gc-toggle` | G1-suppression flagship; runtime Java toggle API; unique heap-vptr-copy technique |
+| `thread-hider` | Canonical `InstanceVtablePatch` demo; thread invisible to jstack/JMX/JFR |
+| `thread-namer` | *(borderline — see 5.2)* name-vs-field gap insight; pure fun |
+| `tty-hijack` | `defaultStream::write` → gzip, plus the JFR `TtyLog` variant mode |
+| `npe-stub` | Only interpreter-stub swap demo; documented crash-demo special case |
+| `safepoint-logger` | Global VM-op observer (every safepoint name+duration); no other agent covers the whole VM-op set |
+| `jit-suppressor` | `set_not_compilable` + runtime Java API; now load-bearing pattern for method-call-counter |
+| `heap-watermark-hooks` | VM_GC epilogue → Java callback API (thresholds, cooldowns); 28-slot cross-GC coverage |
+| `allocation-tracker` | Sole `mem_allocate` seam; allocation size histogram |
+| `method-call-counter` | per-method exact call counting past JIT thresholds; unique counting-forwarder technique |
+| `suspend-immunity` | `SuspendThreadHandshake` drop; bestseller evil trick |
+| `exception-suppressor` | `AsyncExceptionHandshake` drop — opposite pedagogy of suspend-immunity, different handshake class |
+| `intrinsic-killer` | Sole `C2Compiler::is_intrinsic_supported` veto |
+| `jit-logger` | Sole `C2Compiler::compile_method` observer (smart complement to jit-suppressor: log vs freeze) |
+| `thread-dump-spy` | Sees `VM_ThreadDump` from jstack/JVM-TI too — dcmd-policy's rows only see the dcmd path |
+| `jfr-throttle-override` | Sole `JfrEventThrottler` seam |
+| `jfr-gz-writer` | dup-chunk-fd at safepoint write + background gzip |
+| `memory-pool-faker` | Sole JMX stat spoof (Eden ÷100) |
+| `system-gc-interceptor` | Blocks Java-level `System.gc()`/`Runtime.gc()` — counting forwarder (method-call-counter) cannot block, dcmd-policy cannot see Java-level callers; unique effect |
+| `dcmd-policy` | Unified operator-surface policy (8 dcmds × allow/audit/refuse/rate-limit) |
+| `structured-jvm-log-bridge` | *(borderline — see 5.2)* in-process Java bridge for `_tty` records |
+| `vmstructs-probe` | Tooling behind repo rule 5 (runtime offset discovery) |
+| `heap-dumper-sanitizer` | Crown jewel: in-stream HPROF redaction, parallel-dump hardened |
+
+### 5.4 Summary
+
+| Category | Count | Agents |
+|---|---|---|
+| Unfinished | 0 | — |
+| Not needed (cut recommended) | 1 | class-init-tracer |
+| Borderline (cut only under heavier pressure) | 2 | thread-namer, structured-jvm-log-bridge |
+| Useful and fun | 21 | everything else |
+
+Executing the one clean cut takes the fleet to 23 agent dirs. Doc fix applied in
+the same pass: `allocation-tracker` had no row in the root README table (now added).
