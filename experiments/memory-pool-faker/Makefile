@@ -4,7 +4,7 @@ TARGETS = libmemory_pool_faker.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libmemory_pool_faker.$(LIB_EXT): memory_pool_faker.cpp
+libmemory_pool_faker.$(LIB_EXT): memory_pool_faker.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

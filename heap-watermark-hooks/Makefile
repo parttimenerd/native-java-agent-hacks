@@ -16,7 +16,7 @@ $(API_JAR): pom.xml src/main/java/me/bechberger/agent/HeapWatermark.java
 $(DEMO_CLASS): $(API_JAR) src/main/java/me/bechberger/agent/Demo.java
 	mvn -q compile -DskipTests
 
-libheap_watermark_hooks.dylib: heap_watermark_hooks.cpp
+libheap_watermark_hooks.dylib: heap_watermark_hooks.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

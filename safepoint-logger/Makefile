@@ -4,7 +4,7 @@ TARGET = libsafepoint_logger.dylib
 
 all: $(TARGET) SafepointLoggerDemo.class
 
-$(TARGET): safepoint_logger.cpp ../hotpatch/hotpatch.h
+$(TARGET): safepoint_logger.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

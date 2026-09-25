@@ -35,14 +35,19 @@ static std::atomic<int> g_suppressed{0};
 // Count of threads we've decided to suppress for (demo: suppress all)
 // In a real agent you'd check the thread name or exception type.
 
-static void replacement_do_thread(void* self, Thread* thread) {
-    int n = g_suppressed.fetch_add(1) + 1;
-    HP_INFO("exception-suppressor: intercepted async exception delivery #%d — SUPPRESSED", n);
+static void replacement_do_thread(void* /*self*/, Thread* /*thread*/) {
+    // Runs inside a handshake on an arbitrary Java thread — no logging,
+    // no JVMTI, just the atomic bump (AGENTS.md rule 8).
+    g_suppressed.fetch_add(1);
     // NOT calling g_orig — exception is silently dropped
 }
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_ctx.revert_all();
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
+    g_ctx.shutdown(); // revert + disarm static-dtor path
     HP_INFO("exception-suppressor: %d exception(s) suppressed; patch reverted",
             g_suppressed.load());
 }
@@ -62,6 +67,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
     g_orig = p.orig;
+    (void)g_orig; // never forwarded — the exception is dropped by design
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;

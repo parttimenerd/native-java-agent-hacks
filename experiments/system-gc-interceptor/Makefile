@@ -4,7 +4,7 @@ TARGETS = libsystem_gc_interceptor.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libsystem_gc_interceptor.$(LIB_EXT): system_gc_interceptor.cpp
+libsystem_gc_interceptor.$(LIB_EXT): system_gc_interceptor.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

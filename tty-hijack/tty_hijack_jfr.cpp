@@ -246,7 +246,9 @@ static void hooked_tty_write(void* self, const char* str, size_t len) {
     }
 
     LogEntry e;
-    std::string raw(str ? str : "", len);
+    // str may be null with len>0 — string(const char*, len) would read past
+    // the "" literal; construct the raw copy only from real bytes.
+    std::string raw = (str && len > 0) ? std::string(str, len) : std::string();
     if (!parse_xlog(str, len, e.level, e.area, e.message)) e.message = std::move(raw);
     push_entry(std::move(e));
 }

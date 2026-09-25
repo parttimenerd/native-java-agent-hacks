@@ -13,6 +13,8 @@
 #include "slots.h"
 
 #include <atomic>
+#include <cstdio>
+#include <unistd.h>
 
 using doit_fn_t = void (*)(void* self);
 
@@ -20,15 +22,32 @@ static hp::AgentContext g_ctx("thread-dump-spy");
 static doit_fn_t g_orig = nullptr;
 static std::atomic<int> g_count{0};
 
-static void replacement_doit(void* self) {
-    int n = g_count.fetch_add(1) + 1;
-    HP_INFO("thread-dump-spy: VM_ThreadDump::doit() #%d — thread dump executing at safepoint", n);
-    g_orig(self);
-    HP_INFO("thread-dump-spy: VM_ThreadDump::doit() #%d — snapshot complete", n);
+// Lock-free reporting: doit() runs on the VM thread *at a safepoint* — a
+// stopped Java thread may hold the stdio lock, so fprintf() here can
+// deadlock the VM.  snprintf into a stack buffer + bare write() owns no
+// locks (same idiom as safepoint-logger).
+static void spy_note(int n, const char* phase) {
+    char buf[160];
+    int len =
+        std::snprintf(buf, sizeof(buf),
+                      "thread-dump-spy: VM_ThreadDump::doit() #%d — thread dump %s\n", n, phase);
+    if (len > 0)
+        write(STDERR_FILENO, buf, (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1);
 }
 
+static void replacement_doit(void* self) {
+    int n = g_count.fetch_add(1) + 1;
+    spy_note(n, "executing at safepoint");
+    g_orig(self);
+    spy_note(n, "snapshot complete");
+}
+
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_ctx.revert_all();
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
+    g_ctx.shutdown(); // revert + disarm static-dtor path
     HP_INFO("thread-dump-spy: %d thread dump(s) observed; patch reverted", g_count.load());
 }
 

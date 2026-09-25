@@ -274,7 +274,13 @@ static bool install_patches() {
         auto& patch = g_ctx.patch_vtable<execute_fn_t>(*kCommandBindings[i].slot,
                                                        kCommandBindings[i].replacement);
         if (!g_ctx.ok()) {
-            HP_ERR("dcmd-policy: failed to patch %s", kCommandBindings[i].label);
+            // Patches 0..i-1 are already live.  Agent_OnLoad returns JNI_ERR
+            // on failure, which means no VMDeath callback ever gets
+            // registered — without an explicit rollback the JVM would keep
+            // running with half-patched commands and no cleanup path.
+            HP_ERR("dcmd-policy: failed to patch %s — rolling back earlier patches",
+                   kCommandBindings[i].label);
+            g_ctx.shutdown();
             return false;
         }
         g_orig[i] = patch.orig;
@@ -342,7 +348,7 @@ static void print_summary_stderr() {
 
 static void cleanup_agent(const char* reason) {
     if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
-    g_ctx.revert_all();
+    g_ctx.shutdown();
     print_summary_stderr();
     HP_INFO("dcmd-policy: reverted all patches on %s", reason);
 }

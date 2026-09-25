@@ -74,8 +74,12 @@ replacement_next_window_params(void* self, const JfrSamplerWindowOpaque* expired
 
 // ── agent ─────────────────────────────────────────────────────────────────────
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_ctx.revert_all();
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
+    g_ctx.shutdown();
     HP_INFO("jfr-throttle-override: %lu window boundaries intercepted; patch reverted",
             (unsigned long)g_calls.load());
 }

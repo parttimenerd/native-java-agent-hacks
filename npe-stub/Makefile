@@ -9,27 +9,27 @@ all: $(TARGETS) TestNPE.class
 TestNPE.class: TestNPE.java
 	javac TestNPE.java
 
-libnpe_hijack_mode0.dylib: npe_hijack.cpp
+libnpe_hijack_mode0.dylib: npe_hijack.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) -DNPE_MODE=0 $(LDFLAGS) -o $@ $<
 	@echo "Built: $@ (NPE → ArithmeticException)"
 
-libnpe_hijack_mode1.dylib: npe_hijack.cpp
+libnpe_hijack_mode1.dylib: npe_hijack.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) -DNPE_MODE=1 $(LDFLAGS) -o $@ $<
 	@echo "Built: $@ (NPE → IllegalStateException)"
 
-libnpe_hijack_mode2.dylib: npe_hijack.cpp
+libnpe_hijack_mode2.dylib: npe_hijack.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) -DNPE_MODE=2 $(LDFLAGS) -o $@ $<
 	@echo "Built: $@ (NPE suppressed — crash demo)"
 
-libsp_hijack_mode0.dylib: safepoint_hijack.cpp
+libsp_hijack_mode0.dylib: safepoint_hijack.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) -DSP_MODE=0 $(LDFLAGS) -o $@ $<
 	@echo "Built: $@ (safepoint observe)"
 
-libsp_hijack_mode1.dylib: safepoint_hijack.cpp
+libsp_hijack_mode1.dylib: safepoint_hijack.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) -DSP_MODE=1 $(LDFLAGS) -o $@ $<
 	@echo "Built: $@ (safepoint trigger via VMThread::execute)"
 
-libsp_hijack_mode2.dylib: safepoint_hijack.cpp
+libsp_hijack_mode2.dylib: safepoint_hijack.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) -DSP_MODE=2 $(LDFLAGS) -o $@ $<
 	@echo "Built: $@ (safepoint armed/disarmed swap)"
 

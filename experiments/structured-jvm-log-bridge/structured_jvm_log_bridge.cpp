@@ -96,7 +96,9 @@ static void hooked_write(void* self, const char* str, size_t len) {
         g_structured.fetch_add(1, std::memory_order_relaxed);
     } else {
         g_unstructured.fetch_add(1, std::memory_order_relaxed);
-        entry.message.assign(str ? str : "", len);
+        // Guard: string(const char*, len) would read past the "" literal when
+        // str is null — a literal isn't len bytes wide.
+        if (str && len > 0) entry.message.assign(str, len);
     }
     push_entry(std::move(entry));
     g_orig_write(self, str, len);
@@ -206,7 +208,10 @@ static void uninstall_patch() {
         pthread_join(g_drain_thread, nullptr);
         g_drain_thread = 0;
     }
-    if (g_patch.is_active()) g_patch.revert();
+    // shutdown(), not revert(): g_patch is a file-scope static, so its
+    // destructor fires during CRT teardown after the hotpatch registry may be
+    // destroyed.  shutdown() reverts AND disarms the destructor.
+    if (g_patch.is_active()) g_patch.shutdown();
     g_orig_write = nullptr;
     g_installed.store(false, std::memory_order_release);
 }

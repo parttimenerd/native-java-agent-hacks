@@ -101,7 +101,7 @@ static void shutdown_cleanup(const char* via) {
     HP_INFO("  total allocations: %llu", (unsigned long long)(slow_n + tlab_n));
     HP_INFO("  total bytes tracked: %llu", (unsigned long long)(slow_b + tlab_b));
 
-    g_ctx.revert_all();
+    g_ctx.shutdown();
 }
 
 static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {

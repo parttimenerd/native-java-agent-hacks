@@ -4,7 +4,7 @@ TARGETS = libjit_logger.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libjit_logger.$(LIB_EXT): jit_logger.cpp
+libjit_logger.$(LIB_EXT): jit_logger.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

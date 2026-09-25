@@ -4,7 +4,7 @@ TARGETS = libstructured_jvm_log_bridge.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libstructured_jvm_log_bridge.$(LIB_EXT): structured_jvm_log_bridge.cpp
+libstructured_jvm_log_bridge.$(LIB_EXT): structured_jvm_log_bridge.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

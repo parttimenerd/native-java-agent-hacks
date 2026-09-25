@@ -4,7 +4,7 @@ TARGETS = libintrinsic_killer.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libintrinsic_killer.$(LIB_EXT): intrinsic_killer.cpp
+libintrinsic_killer.$(LIB_EXT): intrinsic_killer.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

@@ -96,7 +96,7 @@ fi
 echo "[gc-toggle]"
 run_check "gc-toggle: GC can be disabled and re-enabled" \
     "GC re-enabled" \
-    java -Xmx512m -Xms64m \
+    java -Xmx2g -Xms64m \
          -Xlog:gc*:stdout:time \
          -agentpath:"$REPO/gc-toggle/libgc_toggle.dylib" \
          -cp "$REPO/gc-toggle" GcToggle

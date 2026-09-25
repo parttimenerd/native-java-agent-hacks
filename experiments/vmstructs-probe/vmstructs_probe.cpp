@@ -3,6 +3,7 @@
 
 #include <jni.h>
 
+#include <algorithm>
 #include <cstring>
 #include <unistd.h>
 
@@ -23,6 +24,15 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
         HP_ERR("vmstructs-probe: failed to load VMStruct metadata");
         return JNI_ERR;
     }
+    // Sanity-check the table geometry: a corrupt gHotSpotVMStructs (wrong
+    // symbol content, hostile build) makes the scan loop below diverge
+    // (stride==0: infinite loop) or read wild memory.
+    if (layout.stride < 32 || layout.stride > 4096 || !layout.entries) {
+        HP_ERR("vmstructs-probe: implausible VMStruct layout "
+               "(entries=%p stride=%zu)",
+               (void*)layout.entries, (size_t)layout.stride);
+        return JNI_ERR;
+    }
 
     const char* filter = options && *options ? options : "HeapDump,DCmd,file,path,output,name";
     HP_INFO("vmstructs-probe: filter=%s", filter);
@@ -36,8 +46,16 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
         tokens[token_count++] = tok;
     }
 
+    // Hard cap on entries scanned — the loop terminates on a null type/field,
+    // so a sane table never comes close; the cap bounds damage if the table
+    // is corrupt and lacks a terminator.
+    static constexpr long kMaxEntries = 2'000'000;
     int matches = 0;
-    for (uintptr_t entry = layout.entries;; entry += layout.stride) {
+    for (uintptr_t entry = layout.entries, i = 0;; entry += layout.stride, ++i) {
+        if (i >= kMaxEntries) {
+            HP_ERR("vmstructs-probe: table exceeded %ld entries — aborting scan", kMaxEntries);
+            break;
+        }
         const char* type = *(const char**)(entry + layout.type_name_off);
         const char* field = *(const char**)(entry + layout.field_name_off);
         if (!type || !field) break;
@@ -55,7 +73,9 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
         char buf[512];
         int len = std::snprintf(buf, sizeof(buf), "VMSTRUCT %s::%s offset=%llu\n", type, field,
                                 (unsigned long long)off);
-        if (len > 0) write(STDERR_FILENO, buf, (size_t)len);
+        // snprintf returns the would-be length — clamp to what was written.
+        size_t n = len > 0 ? std::min((size_t)len, sizeof(buf) - 1) : 0;
+        if (n > 0) write(STDERR_FILENO, buf, n);
         ++matches;
     }
 

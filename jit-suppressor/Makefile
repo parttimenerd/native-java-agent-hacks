@@ -4,7 +4,7 @@ TARGET = libjit_suppressor.dylib
 
 all: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
 
-$(TARGET): jit_suppressor.cpp ../hotpatch/hotpatch.h
+$(TARGET): jit_suppressor.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

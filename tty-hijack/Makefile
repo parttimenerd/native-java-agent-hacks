@@ -8,15 +8,15 @@ EVENTS_JAR = tty-hijack-jfr-events.jar
 
 all: $(TARGET) $(TARGET_WS) $(TARGET_JFR) $(EVENTS_JAR) Test.class
 
-$(TARGET): tty_hijack.cpp ../hotpatch/hotpatch.h
+$(TARGET): tty_hijack.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ tty_hijack.cpp
 	@echo "Built: $@"
 
-$(TARGET_WS): tty_hijack_ws.cpp ../hotpatch/hotpatch.h
+$(TARGET_WS): tty_hijack_ws.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -framework CoreFoundation -o $@ tty_hijack_ws.cpp
 	@echo "Built: $@"
 
-$(TARGET_JFR): tty_hijack_jfr.cpp ../hotpatch/hotpatch.h
+$(TARGET_JFR): tty_hijack_jfr.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ tty_hijack_jfr.cpp
 	@echo "Built: $@"
 

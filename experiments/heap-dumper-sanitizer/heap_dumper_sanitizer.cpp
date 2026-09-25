@@ -941,7 +941,7 @@ static void cleanup_agent(const char* reason) {
     if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
     revert_flush_patch_if_active();
     revert_mx_dumpheap_patch_if_active();
-    g_ctx.revert_all();
+    g_ctx.shutdown();
     HP_INFO("heap-dumper-sanitizer: reverted on %s", reason);
 }
 
@@ -968,9 +968,19 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     auto& exec_patch = g_ctx.patch_vtable(HEAPDUMP_DCMD_EXECUTE, (execute_fn_t)replacement_execute);
     auto& p = g_ctx.patch_vtable(VM_HEAP_DUMPER_DOIT, (doit_fn_t)replacement_doit);
-    if (!g_ctx.ok()) return JNI_ERR;
+    // Assign originals unconditionally — a failed patch leaves orig null, and
+    // a half-installed set must still be safe while we roll back below.
     g_orig_execute = exec_patch.orig;
     g_orig_doit = p.orig;
+    if (!g_ctx.ok()) {
+        // Agent_OnLoad returning JNI_ERR means no VMDeath callback ever gets
+        // registered — the already-applied patch would stay live forever
+        // (replacement_execute calling a null g_orig_execute).  Roll back.
+        HP_ERR("heap-dumper-sanitizer: patch failed (%.*s) — rolling back",
+               (int)g_ctx.error_message().size(), g_ctx.error_message().data());
+        g_ctx.shutdown();
+        return JNI_ERR;
+    }
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;

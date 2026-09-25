@@ -39,32 +39,39 @@
 // Configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
-static constexpr int LOG_INITIAL_KB = 256; // initial buffer size
+// Fixed capture capacity.  The hook runs inside JVM tty writes (hot path,
+// possibly with JVM internals locked), so the buffer must NEVER grow in
+// append() — a realloc there takes the heap lock behind the VM's back
+// (AGENTS.md rule 8).  Overflow is dropped and counted instead.
+static constexpr size_t LOG_BUFFER_BYTES = 1024 * 1024; // 1 MB fixed capture
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Thread-safe grow buffer
+// Fixed-capacity capture buffer
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct LogBuffer {
     char* data = nullptr;
-    size_t size = 0; // bytes used
-    size_t capacity = 0;
+    size_t size = 0;     // bytes used
+    size_t capacity = 0; // fixed after init
+    size_t dropped = 0;  // bytes discarded on overflow / after destroy
 
     bool init(size_t initial) {
         data = (char*)malloc(initial);
         if (!data) return false;
         capacity = initial;
         size = 0;
+        dropped = 0;
         return true;
     }
 
     void append(const char* s, size_t n) {
-        if (size + n > capacity) {
-            size_t new_cap = capacity * 2 + n;
-            char* p = (char*)realloc(data, new_cap);
-            if (!p) return; // drop rather than crash
-            data = p;
-            capacity = new_cap;
+        if (!data) { // post-destroy: drop silently (must stay callable)
+            dropped += n;
+            return;
+        }
+        if (n > capacity - size) {
+            dropped += n; // buffer full — drop, never realloc
+            return;
         }
         memcpy(data + size, s, n);
         size += n;
@@ -89,6 +96,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static LogBuffer g_log;
 static char g_logdir[1024] = ".";
 static bool g_quiet = false;
+static std::atomic<bool> g_cleaned{false};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Hook
@@ -164,19 +172,29 @@ static void flush_log() {
     }
     int written = gzwrite(gz, g_log.data, (unsigned)g_log.size);
     gzclose(gz);
-    HP_INFO("wrote %d bytes (%zu raw) to %s", written, g_log.size, path);
+    if (written != (int)g_log.size)
+        HP_ERR("gzwrite(%s) short write: %d of %zu bytes", path, written, g_log.size);
+    HP_INFO("wrote %d bytes (%zu raw, %zu dropped on overflow) to %s", written, g_log.size,
+            g_log.dropped, path);
 }
 
 static void uninstall() {
-    if (!g_patch.is_active()) return;
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
 
+    // Hold the lock through flush+destroy: a JVM thread mid-write must either
+    // append before the flush (its output lands in the file) or after destroy
+    // (append drops).  Unlocking between revert and flush would silently
+    // truncate the tail of the log.
     pthread_mutex_lock(&g_lock);
-    g_patch.revert();
-    g_orig_write = nullptr;
+    if (g_patch.is_active()) {
+        g_patch.shutdown(); // revert + disarm the static-dtor path
+        g_orig_write = nullptr;
+    }
+    flush_log(); // no-op when the buffer was never allocated content
+    g_log.destroy();
     pthread_mutex_unlock(&g_lock);
 
-    flush_log();
-    g_log.destroy();
     HP_INFO("tty-hijack: patch reverted on VMDeath");
 }
 
@@ -217,7 +235,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
     HP_INFO("logdir='%s'  quiet=%s", g_logdir, g_quiet ? "yes" : "no");
 
-    if (!g_log.init(LOG_INITIAL_KB * 1024)) {
+    if (!g_log.init(LOG_BUFFER_BYTES)) {
         HP_ERR("log buffer alloc failed");
         return JNI_ERR;
     }

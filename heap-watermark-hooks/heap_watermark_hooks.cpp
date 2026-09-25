@@ -458,8 +458,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return 1;
     }
 
-    g_system_gc = (system_gc_fn_t)hp::find_symbol("libjvm", "_JVM_GC");
-    if (!g_system_gc) g_system_gc = (system_gc_fn_t)hp::find_symbol("libjvm", "JVM_GC");
+    g_system_gc = (system_gc_fn_t)hp::find_symbol_quiet("libjvm", "_JVM_GC");
+    if (!g_system_gc) g_system_gc = (system_gc_fn_t)hp::find_symbol_quiet("libjvm", "JVM_GC");
     if (!g_system_gc)
         HP_INFO(
             "heap-watermark-hooks: JVM_GC not found — fullGcFirst hooks will fire without pre-GC");

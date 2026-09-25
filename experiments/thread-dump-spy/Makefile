@@ -4,7 +4,7 @@ TARGETS = libthread_dump_spy.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libthread_dump_spy.$(LIB_EXT): thread_dump_spy.cpp
+libthread_dump_spy.$(LIB_EXT): thread_dump_spy.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

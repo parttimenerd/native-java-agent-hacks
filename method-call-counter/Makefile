@@ -6,7 +6,7 @@ AGENT = -agentpath:$(CURDIR)/libmethod_call_counter.$(LIB_EXT)=method=Demo.work1
 
 all: $(TARGETS) Demo.class
 
-libmethod_call_counter.$(LIB_EXT): method_call_counter.cpp
+libmethod_call_counter.$(LIB_EXT): method_call_counter.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
