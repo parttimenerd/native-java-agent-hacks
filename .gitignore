@@ -21,3 +21,6 @@ hotpatch/build-jdk21/
 hotpatch/build-jdk24/
 __pycache__/
 *.pyc
+
+# hotpatch standalone test harness (built by hotpatch/tests/Makefile)
+hotpatch/tests/hotpatch_standalone_tests

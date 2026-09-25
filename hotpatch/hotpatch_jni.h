@@ -55,6 +55,10 @@ inline const char* jvmti_error_name(jvmtiError e) {
         return "MUST_POSSESS_CAPABILITY";
     case JVMTI_ERROR_NOT_AVAILABLE:
         return "NOT_AVAILABLE";
+    case JVMTI_ERROR_ILLEGAL_ARGUMENT:
+        return "ILLEGAL_ARGUMENT";
+    case JVMTI_ERROR_NULL_POINTER:
+        return "NULL_POINTER";
     case JVMTI_ERROR_WRONG_PHASE:
         return "WRONG_PHASE";
     case JVMTI_ERROR_INTERNAL:
@@ -73,7 +77,12 @@ inline const char* jvmti_error_name(jvmtiError e) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Request JVMTI capabilities (checked).
-inline bool add_capabilities(jvmtiEnv* jvmti, const char* agent, jvmtiCapabilities* caps) {
+[[nodiscard]] inline bool add_capabilities(jvmtiEnv* jvmti, const char* agent,
+                                           jvmtiCapabilities* caps) {
+    if (!jvmti) {
+        HP_ERR("%s: add_capabilities: null jvmtiEnv", agent);
+        return false;
+    }
     jvmtiError err = jvmti->AddCapabilities(caps);
     if (err != JVMTI_ERROR_NONE) {
         HP_ERR("%s: AddCapabilities failed: JVMTI_ERROR_%s (%d)", agent, jvmti_error_name(err),
@@ -84,8 +93,12 @@ inline bool add_capabilities(jvmtiEnv* jvmti, const char* agent, jvmtiCapabiliti
 }
 
 /// Register the event callback table (checked).
-inline bool set_event_callbacks(jvmtiEnv* jvmti, const char* agent,
-                                const jvmtiEventCallbacks& cbs) {
+[[nodiscard]] inline bool set_event_callbacks(jvmtiEnv* jvmti, const char* agent,
+                                              const jvmtiEventCallbacks& cbs) {
+    if (!jvmti) {
+        HP_ERR("%s: set_event_callbacks: null jvmtiEnv", agent);
+        return false;
+    }
     jvmtiError err =
         jvmti->SetEventCallbacks(const_cast<jvmtiEventCallbacks*>(&cbs), (jint)sizeof(cbs));
     if (err != JVMTI_ERROR_NONE) {
@@ -97,8 +110,12 @@ inline bool set_event_callbacks(jvmtiEnv* jvmti, const char* agent,
 }
 
 /// Enable a set of JVMTI events (checked, fails on the first one that errors).
-inline bool enable_events(jvmtiEnv* jvmti, const char* agent,
-                          std::initializer_list<jvmtiEvent> events) {
+[[nodiscard]] inline bool enable_events(jvmtiEnv* jvmti, const char* agent,
+                                        std::initializer_list<jvmtiEvent> events) {
+    if (!jvmti) {
+        HP_ERR("%s: enable_events: null jvmtiEnv", agent);
+        return false;
+    }
     for (jvmtiEvent e : events) {
         jvmtiError err = jvmti->SetEventNotificationMode(JVMTI_ENABLE, e, nullptr);
         if (err != JVMTI_ERROR_NONE) {
@@ -115,8 +132,9 @@ inline bool enable_events(jvmtiEnv* jvmti, const char* agent,
 ///   if (!hp::setup_events(g_jvmti, "my-agent", cbs,
 ///                         {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
 ///       return JNI_ERR;
-inline bool setup_events(jvmtiEnv* jvmti, const char* agent, const jvmtiEventCallbacks& cbs,
-                         std::initializer_list<jvmtiEvent> events) {
+[[nodiscard]] inline bool setup_events(jvmtiEnv* jvmti, const char* agent,
+                                       const jvmtiEventCallbacks& cbs,
+                                       std::initializer_list<jvmtiEvent> events) {
     return set_event_callbacks(jvmti, agent, cbs) && enable_events(jvmti, agent, events);
 }
 
@@ -141,7 +159,12 @@ struct NativeRegistrar {
 
 /// Enable JVMTI ClassPrepare events and store registrar pointer in env-local storage.
 /// `ctx_ptr` is any pointer you want to retrieve in the callback.
-inline bool enable_class_prepare(jvmtiEnv* jvmti, const char* agent, void* ctx_ptr = nullptr) {
+[[nodiscard]] inline bool enable_class_prepare(jvmtiEnv* jvmti, const char* agent,
+                                               void* ctx_ptr = nullptr) {
+    if (!jvmti) {
+        HP_ERR("%s: enable_class_prepare: null jvmtiEnv", agent);
+        return false;
+    }
     if (ctx_ptr) jvmti->SetEnvironmentLocalStorage(ctx_ptr);
     return enable_events(jvmti, agent, {JVMTI_EVENT_CLASS_PREPARE});
 }
