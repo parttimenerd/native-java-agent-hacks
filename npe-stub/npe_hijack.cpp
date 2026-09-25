@@ -105,10 +105,16 @@ static void* g_orig_npe_entry = nullptr;
 
 #if NPE_MODE == 0 || NPE_MODE == 2
 
+// TemplateInterpreter::_throw_NullPointerException_entry:
+HP_MANGLE(interp_npe_entry, "_ZN19TemplateInterpreter33_throw_NullPointerException_entryE");
+// TemplateInterpreter::_throw_ArithmeticException_entry:
+HP_MANGLE(interp_arith_entry, "_ZN19TemplateInterpreter32_throw_ArithmeticException_entryE");
+// TemplateInterpreter::_remove_activation_entry:
+HP_MANGLE(interp_remove_activation_entry, "_ZN19TemplateInterpreter24_remove_activation_entryE");
+
 static bool install_stub_swap() {
     // All three symbols are in __DATA,__common — plain writable memory.
-    const char* npe_sym = "_ZN19TemplateInterpreter33_throw_NullPointerException_entryE";
-    g_npe_entry_slot = (void**)hp::find_symbol("libjvm", npe_sym);
+    g_npe_entry_slot = (void**)hp::find_symbol("libjvm", interp_npe_entry);
     if (!g_npe_entry_slot) {
         fprintf(stderr, "npe_hijack: _throw_NullPointerException_entry not found\n");
         return false;
@@ -118,8 +124,7 @@ static bool install_stub_swap() {
             g_orig_npe_entry);
 
 #if NPE_MODE == 0
-    const char* arith_sym = "_ZN19TemplateInterpreter32_throw_ArithmeticException_entryE";
-    void** arith_slot = (void**)hp::find_symbol("libjvm", arith_sym);
+    void** arith_slot = (void**)hp::find_symbol("libjvm", interp_arith_entry);
     if (!arith_slot) {
         fprintf(stderr, "npe_hijack: _throw_ArithmeticException_entry not found\n");
         return false;
@@ -130,8 +135,7 @@ static bool install_stub_swap() {
     fprintf(stderr, "npe_hijack: MODE 0 installed — interpreter NPE → ArithmeticException\n");
 
 #else // NPE_MODE == 2
-    const char* remove_sym = "_ZN19TemplateInterpreter24_remove_activation_entryE";
-    void** remove_slot = (void**)hp::find_symbol("libjvm", remove_sym);
+    void** remove_slot = (void**)hp::find_symbol("libjvm", interp_remove_activation_entry);
     if (!remove_slot) {
         fprintf(stderr, "npe_hijack: _remove_activation_entry not found\n");
         return false;

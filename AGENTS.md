@@ -91,6 +91,21 @@ inside JVM internals. They must not:
 Use only async-signal-safe operations (atomic reads/writes, pre-allocated
 buffers, `snprintf` into stack buffers) in hot-path replacements.
 
+### 9. Symbol names: named constants, never raw literals
+
+Raw mangled symbol strings (`"__ZN8Universe14_collectedHeapE"`) and raw
+private library symbols (`"_tty"`) must never appear at a call site. Declare
+each symbol once with `HP_MANGLE(ident, "...")` (Itanium-mangled names; the
+macro static-asserts the `_Z`/`__Z` prefix) or `HP_CSYM(ident, "...")` (plain
+C/JNI names), with the demangled meaning in the comment next to the
+declaration, and pass the constant. Symbols used by more than one agent live
+in `namespace hp::syms` in `hotpatch.h`; agent-specific ones go at file scope
+of the agent's `.cpp`. Never "normalize" an existing working literal when
+naming it — `find_symbol` strips exactly one leading underscore from the
+query, so `"__Z…"` and `"_Z…"` are different probes on some platforms.
+A pytest gate (`test_agents.py`) scans for raw symbol literals outside
+`HP_MANGLE`/`HP_CSYM` declarations.
+
 ---
 
 ## Platform and version rules

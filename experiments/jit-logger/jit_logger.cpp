@@ -15,6 +15,11 @@
 #include <atomic>
 #include <string.h>
 
+// 'static outputStream* tty' — internal-linkage mangling; the two underscore
+// forms are different probes (rule 9), so try both.
+HP_MANGLE(tty_static_elf, "_ZL3tty");    // ::tty (internal linkage), ELF form
+HP_MANGLE(tty_static_macho, "__ZL3tty"); // ::tty (internal linkage), Mach-O form
+
 // ── opaque ci types ───────────────────────────────────────────────────────
 struct ciEnv;
 struct ciMethod;
@@ -78,8 +83,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         HP_FN_ARGS(ciMethod, print_short_name, outputStream*));
 
     // tty is a global variable in libjvm: outputStream* tty
-    void** tty_ptr = (void**)hp::find_symbol_quiet("libjvm", "_ZL3tty");
-    if (!tty_ptr) tty_ptr = (void**)hp::find_symbol_quiet("libjvm", "__ZL3tty");
+    void** tty_ptr = (void**)hp::find_symbol_quiet("libjvm", tty_static_elf);
+    if (!tty_ptr) tty_ptr = (void**)hp::find_symbol_quiet("libjvm", tty_static_macho);
     if (tty_ptr) g_tty = *tty_ptr;
 
     if (!g_print_short_name || !g_tty) {

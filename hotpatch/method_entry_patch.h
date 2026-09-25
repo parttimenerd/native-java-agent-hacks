@@ -22,19 +22,31 @@ using resolve_jmethod_id_fn = void* (*)(void* /*jmethodID*/);
 //   Method::resolve_jmethod_id          — unchecked fallback.
 //
 // Each appears twice: once with the macOS/Darwin double-underscore prefix
-// (__ZN...) and once with the Linux single-underscore prefix (_ZN...).
+// (__ZN...) and once with the Linux single-underscore prefix (_ZN...) —
+// the two forms are NOT interchangeable probes (see the HP_MANGLE rule-9
+// note in hotpatch.h), so both are kept.
 //
 // Known gaps:
 //   temurin 21 Linux — neither symbol is exported from libjvm.so.
 //   The function exists in the JDK source but the build strips or hides it.
 //   find_resolve_jmethod_id() returns nullptr on those builds; callers must
 //   treat that as a graceful skip, not a fatal error.
+// Method::checked_resolve_jmethod_id(jmethodID), Mach-O form:
+HP_MANGLE(checked_resolve_jmethod_id_macho,
+          "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID");
+// Method::checked_resolve_jmethod_id(jmethodID), ELF form:
+HP_MANGLE(checked_resolve_jmethod_id_elf, "_ZN6Method26checked_resolve_jmethod_idEP10_jmethodID");
+// Method::resolve_jmethod_id(jmethodID), Mach-O form:
+HP_MANGLE(resolve_jmethod_id_macho, "__ZN6Method19resolve_jmethod_idEP10_jmethodID");
+// Method::resolve_jmethod_id(jmethodID), ELF form:
+HP_MANGLE(resolve_jmethod_id_elf, "_ZN6Method19resolve_jmethod_idEP10_jmethodID");
+
 inline const char* const* resolve_jmethod_id_symbol_candidates(size_t& count) {
     static constexpr const char* kResolverSymbols[] = {
-        "__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID", // macOS
-        "_ZN6Method26checked_resolve_jmethod_idEP10_jmethodID",  // Linux
-        "__ZN6Method19resolve_jmethod_idEP10_jmethodID",         // macOS fallback
-        "_ZN6Method19resolve_jmethod_idEP10_jmethodID",          // Linux fallback
+        checked_resolve_jmethod_id_macho,
+        checked_resolve_jmethod_id_elf,
+        resolve_jmethod_id_macho,
+        resolve_jmethod_id_elf,
     };
     count = sizeof(kResolverSymbols) / sizeof(kResolverSymbols[0]);
     return kResolverSymbols;

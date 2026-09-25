@@ -17,11 +17,11 @@ struct VMStructLayout {
 };
 
 inline bool load_vmstruct_layout(VMStructLayout& out) {
-    void* structs_ptr = find_symbol("libjvm", "_gHotSpotVMStructs");
-    void* stride_ptr = find_symbol("libjvm", "_gHotSpotVMStructEntryArrayStride");
-    void* type_off_p = find_symbol("libjvm", "_gHotSpotVMStructEntryTypeNameOffset");
-    void* fld_off_p = find_symbol("libjvm", "_gHotSpotVMStructEntryFieldNameOffset");
-    void* off_off_p = find_symbol("libjvm", "_gHotSpotVMStructEntryOffsetOffset");
+    void* structs_ptr = find_symbol("libjvm", syms::vmstructs);
+    void* stride_ptr = find_symbol("libjvm", syms::vmstructs_entry_stride);
+    void* type_off_p = find_symbol("libjvm", syms::vmstructs_type_name_offset);
+    void* fld_off_p = find_symbol("libjvm", syms::vmstructs_field_name_offset);
+    void* off_off_p = find_symbol("libjvm", syms::vmstructs_offset_offset);
 
     if (!structs_ptr || !stride_ptr || !type_off_p || !fld_off_p || !off_off_p) {
         HP_ERR("vmstructs: failed to locate gHotSpotVMStructs metadata symbols");

@@ -914,3 +914,74 @@ def test_jit_suppressor_counts_suppressions_at_shutdown():
     assert re.search(
         r"VM shutting down \([1-9]\d* method\(s\) marked not-compilable\)", out), \
         f"Missing non-zero shutdown counter:\n{out}"
+
+
+# ── source hygiene: rule 9 — no raw symbol literals at call sites ─────────────
+
+# Mangled Itanium names and the private C/JNI names the agents look up.
+SYMBOL_LITERAL_RE = re.compile(r'"(_{1,2}Z[A-Za-z0-9_$]+|'
+                               r'_JVM_GC|JVM_GC|_tty|'
+                               r'jmm_[A-Za-z0-9_$]+|_gHotSpot[A-Za-z0-9_$]+)"')
+
+# Allowed: raw literals only inside an HP_MANGLE/HP_CSYM declaration (the
+# literal may sit on a continuation line). Everything else — call sites,
+# candidate tables, comments are fine — must reference the named constant.
+
+
+def strip_trailing_comment(line):
+    """Cut a // or /* comment that starts outside a string literal."""
+    in_str = False
+    esc = False
+    for i, ch in enumerate(line):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "/" and line[i + 1:i + 2] in ("/", "*"):
+            return line[:i]
+    return line
+
+
+def test_no_raw_symbol_literals_outside_hp_declaration_macros():
+    """AGENTS.md rule 9: symbol strings are declared once via HP_MANGLE /
+    HP_CSYM with a demangled comment; call sites pass the named constant.
+    hotpatch/tests and hotpatch_bench define their own fixture classes and
+    may reference their mangled names directly."""
+    offenders = []
+    for d, dirs, files in os.walk(REPO):
+        dirs[:] = [x for x in dirs if x not in (".git", "build", "target")]
+        for f in files:
+            if not f.endswith((".cpp", ".h")):
+                continue
+            p = os.path.join(d, f)
+            rel = os.path.relpath(p, REPO)
+            if rel.startswith("hotpatch/tests/") or rel == "hotpatch/hotpatch_bench.cpp":
+                continue
+            in_sym_macro = False
+            for line_no, line in enumerate(
+                    open(p, encoding="utf-8", errors="replace"), 1):
+                stripped = line.strip()
+                if "HP_MANGLE(" in line or "HP_CSYM(" in line:
+                    in_sym_macro = True
+                if in_sym_macro:
+                    if '");' in line:
+                        in_sym_macro = False
+                    continue
+                if stripped.startswith(("//", "/*", "*")):
+                    continue
+                code = strip_trailing_comment(line)
+                for m in SYMBOL_LITERAL_RE.finditer(code):
+                    # Bare "__ZTV"/"_ZTV" are vtable-mangling prefix fragments
+                    # (make_vtable_sym builder), not resolvable symbols.
+                    if m.group(1) in ("__ZTV", "_ZTV"):
+                        continue
+                    offenders.append(f"{rel}:{line_no}: {stripped}")
+    assert not offenders, \
+        "raw symbol literals at call sites — declare via HP_MANGLE/HP_CSYM:\n" \
+        + "\n".join(offenders)
+

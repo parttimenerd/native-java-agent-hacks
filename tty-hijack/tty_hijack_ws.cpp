@@ -555,7 +555,7 @@ static void hooked_write(void* self, const char* str, size_t len) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static bool install() {
-    void* tty_sym = hp::find_symbol("libjvm", "_tty");
+    void* tty_sym = hp::find_symbol("libjvm", hp::syms::tty);
     if (!tty_sym) {
         HP_ERR("_tty not found");
         return false;
