@@ -29,6 +29,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 #include <jvmti.h>
 #include <jni.h>
 #include <cstdio>
@@ -121,8 +122,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) == JNI_OK && jvmti) {
         jvmtiEventCallbacks cbs{};
         cbs.VMDeath = on_vm_death;
-        jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-        jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+        (void)hp::setup_events(jvmti, "allocation-tracker", cbs, {JVMTI_EVENT_VM_DEATH});
     }
 
     // G1CollectedHeap::mem_allocate(unsigned long, bool*) — slow path

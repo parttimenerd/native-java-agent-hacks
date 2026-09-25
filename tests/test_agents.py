@@ -985,3 +985,54 @@ def test_no_raw_symbol_literals_outside_hp_declaration_macros():
         "raw symbol literals at call sites — declare via HP_MANGLE/HP_CSYM:\n" \
         + "\n".join(offenders)
 
+
+# ── source hygiene: checked JVMTI glue via the hotpatch helpers ───────────────
+
+# Agent sources must route event/callback registration through the checked
+# helpers in hotpatch/hotpatch_jni.h (hp::setup_events / hp::enable_events /
+# hp::set_event_callbacks / hp::add_capabilities) instead of calling the raw
+# JVMTI functions and dropping their return values — an unchecked failure
+# turns the agent into a silent no-op.
+#
+# Exemptions: hotpatch/hotpatch_jni.h defines the wrappers, hotpatch tests and
+# the bench are not agents, and npe-stub/npe_hijack.cpp's mode-1 section
+# intentionally logs the raw JVMTI error codes for its mode decisions.
+EVENT_GLUE_ALLOWLIST = {
+    "hotpatch/hotpatch_jni.h",
+    "npe-stub/npe_hijack.cpp",
+}
+
+EVENT_GLUE_RE = re.compile(r"->(SetEventCallbacks|SetEventNotificationMode)\(")
+# Calls to the JVMTI functions (a->b()) — field accesses like "...->VMDeath"
+# are scoped out by looking behind/beside the arrow, so only real calls with
+# an identifier before the arrow count.
+
+
+def test_event_glue_goes_through_checked_helpers():
+    offenders = []
+    for d, _, files in os.walk(REPO):
+        if "/build" in d:
+            continue
+        for f in files:
+            if not f.endswith((".cpp", ".h")):
+                continue
+            p = os.path.join(d, f)
+            rel = os.path.relpath(p, REPO)
+            if rel in EVENT_GLUE_ALLOWLIST or rel.startswith("hotpatch/tests/"):
+                continue
+            if rel == "hotpatch/hotpatch_bench.cpp":
+                continue
+            for line_no, line in enumerate(
+                    open(p, encoding="utf-8", errors="replace"), 1):
+                stripped = strip_trailing_comment(line).strip()
+                if stripped.startswith(("//", "/*", "*")):
+                    continue
+                for m in EVENT_GLUE_RE.finditer(stripped):
+                    before = stripped[:m.start()].rstrip()
+                    if not re.search(r"[A-Za-z0-9_>)\]]$", before):
+                        continue  # arrow into a macro/template, not a call
+                    offenders.append(f"{rel}:{line_no}: {stripped}")
+    assert not offenders, \
+        "raw JVMTI event glue — use hp::setup_events / hp::enable_events:\n" \
+        + "\n".join(offenders)
+

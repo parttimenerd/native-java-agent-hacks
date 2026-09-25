@@ -43,8 +43,8 @@
  *
  *      jvmtiEventCallbacks cbs{};
  *      cbs.VMDeath = [](jvmtiEnv*, JNIEnv*) { g_ctx.revert_all(); };
- *      jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
- *      jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+ *      if (!hp::setup_events(jvmti, "my-agent", cbs, {JVMTI_EVENT_VM_DEATH}))
+ *          return JNI_ERR;   // checked JVMTI glue, see hotpatch_jni.h
  *      return JNI_OK;
  *  }
  *

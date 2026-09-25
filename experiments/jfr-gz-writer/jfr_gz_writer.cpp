@@ -46,6 +46,7 @@
 #include <jvmti.h>
 #include <jni.h>
 #include "hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 #include "slots.h"
 #include <zlib.h>
 #include <zstd.h>
@@ -902,9 +903,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
-    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::setup_events(jvmti, "jfr-gz-writer", cbs, {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
+        return JNI_ERR;
 
     HP_INFO("jfr-gz-writer: loaded");
     return JNI_OK;

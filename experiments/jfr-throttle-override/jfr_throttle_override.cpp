@@ -10,6 +10,7 @@
 
 #include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 #include <atomic>
@@ -108,8 +109,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
-    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::setup_events(jvmti, "jfr-throttle-override", cbs, {JVMTI_EVENT_VM_DEATH}))
+        return JNI_ERR;
 
     HP_INFO("jfr-throttle-override: JfrEventThrottler::next_window_params "
             "patched at slot %d — all JFR throttling overridden to max rate",

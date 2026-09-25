@@ -22,6 +22,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 #include <jvmti.h>
 #include <cstring>
 #include <ctime>
@@ -187,11 +188,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     cbs.VMDeath = on_vm_death;
     cbs.GarbageCollectionStart = on_gc_start;
     cbs.GarbageCollectionFinish = on_gc_finish;
-    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_START, nullptr);
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_FINISH, nullptr);
+    if (!hp::setup_events(jvmti, "safepoint-logger", cbs,
+                          {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH,
+                           JVMTI_EVENT_GARBAGE_COLLECTION_START,
+                           JVMTI_EVENT_GARBAGE_COLLECTION_FINISH}))
+        return JNI_ERR;
     return JNI_OK;
 }
 

@@ -22,6 +22,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -439,8 +440,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         // runs the same cleanup path as a fallback).
         jvmtiEventCallbacks cbs{};
         cbs.VMDeath = cb_vm_death;
-        jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-        jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+        if (!hp::setup_events(jvmti, "heap-watermark-hooks", cbs, {JVMTI_EVENT_VM_DEATH})) return 1;
     }
 
     g_heap_ptr = (void**)hp::find_symbol("libjvm", hp::syms::universe_collected_heap);

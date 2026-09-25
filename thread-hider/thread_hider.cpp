@@ -29,6 +29,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -214,17 +215,18 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 
     jvmtiCapabilities caps{};
     caps.can_generate_all_class_hook_events = 1;
-    g_jvmti->AddCapabilities(&caps);
+    if (!hp::add_capabilities(g_jvmti, "thread-hider", &caps)) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = on_vm_death;
     cbs.ClassPrepare = on_class_prepare;
     cbs.ThreadStart = on_thread_start;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    if (g_target_thread_name)
-        g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
+    if (!hp::setup_events(g_jvmti, "thread-hider", cbs,
+                          {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+        return JNI_ERR;
+    if (g_target_thread_name &&
+        !hp::enable_events(g_jvmti, "thread-hider", {JVMTI_EVENT_THREAD_START}))
+        return JNI_ERR;
 
     HP_INFO("agent loaded");
     return JNI_OK;

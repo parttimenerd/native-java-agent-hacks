@@ -32,6 +32,7 @@
  */
 
 #include "../../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 #include "hotpatch/jit_memory.h"
 
 #include <jvmti.h>
@@ -765,10 +766,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     cbs.VMInit = on_vm_init;
     cbs.VMDeath = on_vm_death;
     cbs.ClassPrepare = on_class_prepare;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+    if (!hp::setup_events(g_jvmti, "math_live", cbs,
+                          {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+        return JNI_ERR;
 
     // Step 4: Start HTTP server
     g_http_running.store(true);

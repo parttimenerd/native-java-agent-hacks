@@ -13,6 +13,7 @@
  */
 
 #include "hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 #include "hotpatch/aarch64_method_stubs.h"
 #include "hotpatch/jit_memory.h"
 #include "hotpatch/method_entry_patch.h"
@@ -154,10 +155,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     cbs.ClassPrepare = on_class_prepare;
     cbs.VMInit = on_vm_init;
     cbs.VMDeath = on_vm_death;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::setup_events(g_jvmti, "system-gc-interceptor", cbs,
+                          {JVMTI_EVENT_CLASS_PREPARE, JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
+        return 1;
     return 0;
 }
 extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {

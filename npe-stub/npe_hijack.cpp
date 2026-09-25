@@ -70,6 +70,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -311,8 +312,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
     jvmtiError err_cb = g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
     fprintf(stderr, "npe_hijack: SetEventCallbacks = %d\n", err_cb);
 
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::enable_events(g_jvmti, "npe_hijack", {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
+        return JNI_ERR;
 #if NPE_MODE == 1
     {
         jvmtiError err =
