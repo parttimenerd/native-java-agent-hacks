@@ -1,0 +1,98 @@
+# Agent inventory — overlap audit and triage (2026-09-23)
+
+44 agent directories (`experiments/` ×28, repo root ×16), excluding the
+`hotpatch/` shared library, the `math-live/` demo app, `docs/`, `tests/`.
+
+Method: read every README, checked `make check`/pytest presence, verified
+claimed seams against the source where overlap was suspected.
+
+## Categories
+
+- **unfinished** — prototype stubs that don't build/test in CI
+- **useful and fun** — keepers: unique seam or unique effect worth demoing
+- **not needed** — another agent covers the same job and does it better
+
+## 1. Unfinished (2)
+
+| Agent | Evidence | Recommendation |
+|---|---|---|
+| `class-loader-spy` | No Makefile; README: "Early prototype — the patch is not yet applied by default"; absent from root `make check` and pytest | Finish or delete; per-instance patching is already demoed by `InstanceVtablePatch` and `thread-hider` |
+| `method-call-counter` | No Makefile; README: "trampoline infrastructure is in place but the agent does not yet target specific methods"; ARM64-only asm; absent from `make check`/pytest | Finish (only inline-trampoline demo) or delete |
+
+## 2. Useful and fun — keep (27)
+
+| Agent | Why keep |
+|---|---|
+| `allocation-tracker` | Only agent on the G1 fast-allocation seam (`mem_allocate`); size-bucket histogram |
+| `attach-audit` | Generic 8-command DCmd audit (X-macro table); the closest thing to a unified DCmd observer |
+| `class-init-tracer` | Best of the class-load observation starters; canonical RegisterNatives bridge demo |
+| `exception-suppressor` | Broad + dramatic: drops all async exceptions at the handshake choke point |
+| `explicit-gc-rate-limiter` | Most realistic policy demo (cooldown window instead of hard block) |
+| `gc-toggle` | G1-suppression flagship with a runtime Java API |
+| `heap-dump-policy-guard` | Only agent that hard-refuses dump requests |
+| `heap-dumper-sanitizer` | Crown jewel: real in-stream sanitization, parallel-dump hardened |
+| `heap-watermark-hooks` | Rich watermark→Java-callback API (thresholds, cooldowns) |
+| `intrinsic-killer` | Vetoes all C2 intrinsics at `is_intrinsic_supported` |
+| `jfr-gz-writer` | dup fd at safepoint-write VM op + background gzip; non-trivial engineering |
+| `jfr-start-policy-guard` | Only refuser for `JFR.start` |
+| `jfr-throttle-override` | Unique JFR seam (`JfrEventThrottler`) |
+| `jit-logger` | Lightweight C2 compile logger; complements jit-suppressor |
+| `jit-suppressor` | `set_not_compilable` with runtime Java API |
+| `memory-pool-faker` | Unique JMX stat spoof (Eden ÷100); handles ARM64 sret correctly |
+| `npe-stub` | Interpreter-level NPE rewrite; repo-documented special case (mode 2 crash demo) |
+| `safepoint-logger` | Best VM-op observer: name + duration per safepoint |
+| `structured-jvm-log-bridge` | Structured `-Xlog` parsing off `defaultStream::write`, bridged to Java |
+| `suspend-immunity` | Unique handshake-guard seam; bestseller evil trick |
+| `system-gc-interceptor` | Only `Method*` entry-point surgery demo (`System.gc()`), not a vtable patch |
+| `thread-dump-spy` | Only agent that sees thread dumps from **jstack** too (`VM_ThreadDump::doit`) |
+| `thread-dump-to-file-guard` | Only refuser for `Thread.dump_to_file` |
+| `thread-hider` | Makes a thread invisible to jstack/JMX/JFR |
+| `thread-namer` | Pure fun, harmless; guaranteed smile in thread dumps |
+| `tty-hijack` | Captures the JVM's global `tty` to a gzip log |
+| `vmstructs-probe` | Research utility backing rule 5 (runtime offset discovery); keep as tooling |
+
+## 3. Not needed — another agent covers it better (15)
+
+| Agent | Covered by | Why the coverer is better |
+|---|---|---|
+| `gc-disabler` | `gc-toggle` | README itself says gc-toggle is the toggleable version; gc-disabler is identical minus API. Note: AGENTS.md rule 6 names it as the documented load-and-forget exception — removal requires an AGENTS.md edit |
+| `gc-phase-tracer` | `safepoint-logger` | Patches only 2 G1 doit() slots; safepoint-logger already logs those same ops with durations, generically |
+| `vm-operation-logger` | `safepoint-logger` | Same job (log every VM op by name); safepoint-logger adds durations. Name histogram could move over if missed |
+| `output-capturer` | `tty-hijack` + `structured-jvm-log-bridge` | Both capture `defaultStream` content with payload; capturer only counts bytes — trivially addable to either |
+| `heap-dump-hijack` | `heap-dumper-sanitizer` + `heap-dump-policy-guard` | Writes a fake HPROF to a hardcoded path; the sanitizer produces a real sanitized dump and the guard refuses outright — both better answers |
+| `heap-dump-redactor` | `heap-dumper-sanitizer` | Self-described "basic redactor": also writes a placeholder instead of sanitizing. Subsumed |
+| `heap-dumper-seam-probe` | `heap-dumper-sanitizer` | Its entire purpose was proving the `VM_HeapDumper::doit` seam the sanitizer now exercises exhaustively (parallel, gz, MXBean, fail-closed) |
+| `system-gc-guard` | `explicit-gc-rate-limiter` | Same slot, same dispatch; rate-limiter with `cooldown_ms`≈∞ is the guard. Fold as a `mode=` option |
+| `thread-dump-annotator` | `attach-audit` | Identical `ThreadDumpDCmd::execute` seam for source/count audit; attach-audit's table already covers that command. Timing would be a small add there |
+| `thread-activity-logger` | `class-init-tracer` | Pure JVMTI THREAD_START/END demo, no JVM-internals hacking at all; class-init-tracer shows the same callback→RegisterNatives pattern |
+| `gc-cause-logger` | `class-init-tracer` + any patching agent | Starter bridging JMX MXBeans with zero internals patching; its pedagogy is fully covered |
+| `oom-notifier` | — | Starter pedagogy only; equivalent observable via ordinary JVMTI/JMX tooling; nothing depends on it |
+| `redefine-watcher` | `class-init-tracer` | Same ClassLoad/ClassPrepare observation loop with a README that documents a constraint instead of a feature; policy docs belong in AGENTS.md |
+| `heap-watermark-cmd` | `heap-watermark-hooks` | Verified: both patch the same 7 `doit_epilogue()` vtable slots and read identical used/capacity fields. A shell command is just a hook body; fold as a `Runtime.exec` example into hooks |
+| `capacity-monitor` | `heap-watermark-hooks` | One-time curiosity (how often `capacity()` is queried); insight exhausted after one run; hooks reads the same heap geometry meaningfully |
+
+## 4. Overlap clusters worth knowing even among keepers
+
+- **Guard family template**: `heap-dump-policy-guard`, `jfr-start-policy-guard`,
+  `thread-dump-to-file-guard` (plus foldable `system-gc-guard`,
+  `explicit-gc-rate-limiter`) are one template × 5 DCmd slots.
+  `attach-audit`'s X-macro table shows how these could be a single
+  `dcmd-policy` agent with per-command `audit|refuse|rate-limit` config.
+  Kept individually for demo readability, but this is the cleanest
+  codebase-size reduction if wanted.
+- **output seam**: `tty-hijack` and `structured-jvm-log-bridge` both hook
+  `defaultStream::write`; complementary (byte sink vs structured parse).
+- **exception family**: `npe-stub` (interpreter stub) and
+  `exception-suppressor` (async handshake) overlap conceptually but attack
+  genuinely different seams; keep both.
+
+## Summary
+
+| Category | Count |
+|---|---|
+| Unfinished | 2 |
+| Useful and fun | 27 |
+| Not needed | 15 |
+
+Removing the 15 "not needed" agents (+ deciding the 2 prototypes) shrinks the
+fleet from 44 → 27–29 agents, with zero loss of demoed capability.
