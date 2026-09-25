@@ -96,11 +96,17 @@ static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* /*options*/, void*) {
     g_jvm = vm;
-    vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
+        fprintf(stderr, "injector: GetEnv(JVMTI) failed\n");
+        return JNI_ERR;
+    }
 
     jvmtiCapabilities caps{};
     caps.can_signal_thread = 1;
-    g_jvmti->AddCapabilities(&caps);
+    if (g_jvmti->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
+        fprintf(stderr, "injector: can_signal_thread capability refused\n");
+        return JNI_ERR;
+    }
 
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = cb_vm_init;

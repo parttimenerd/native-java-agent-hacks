@@ -323,7 +323,11 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
     }
 }
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
     // Note: no dispatch patches to revert here — the agent only sets
     // per-method not-compilable flags, which die with the JVM itself.
     HP_INFO("jit-suppressor: VM shutting down (%d method(s) marked not-compilable)",

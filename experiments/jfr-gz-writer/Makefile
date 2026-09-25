@@ -10,7 +10,7 @@ all: $(TARGETS) Demo.class Bench.class
 
 ZSTD_PREFIX ?= /opt/homebrew/opt/zstd
 
-libjfr_gz_writer.$(LIB_EXT): jfr_gz_writer.cpp
+libjfr_gz_writer.$(LIB_EXT): jfr_gz_writer.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -lz \
 	  -I$(ZSTD_PREFIX)/include -L$(ZSTD_PREFIX)/lib -lzstd \
 	  -o $@ $<

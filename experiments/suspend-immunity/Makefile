@@ -4,7 +4,7 @@ TARGETS = libsuspend_immunity.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libsuspend_immunity.$(LIB_EXT): suspend_immunity.cpp
+libsuspend_immunity.$(LIB_EXT): suspend_immunity.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

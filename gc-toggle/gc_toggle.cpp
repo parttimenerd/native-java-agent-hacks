@@ -132,18 +132,28 @@ static void replacement_collect_for_alloc_doit(void* op) {
         if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
         return;
     }
-    count_suppressed();
     // +0x20 = _word_size (size_t), +0x28 = _result (HeapWord*) — VM_G1CollectFor-
     // Allocation layout; not in gHotSpotVMStructs, verified on SapMachine 25.
-    size_t word_size;
+    size_t word_size = 0;
     memcpy(&word_size, (char*)op + 0x20, sizeof(word_size));
-    HP_INFO("VM_G1CollectForAllocation::doit() intercepted (word_size=%zu) — skipping GC",
-            word_size);
     void* result = nullptr;
     if (g_g1_heap && g_attempt_at_safepoint && word_size > 0)
         result = g_attempt_at_safepoint(g_g1_heap, word_size, false);
-    HP_INFO("attempt_allocation_at_safepoint(%zu) → %p%s", word_size, result,
-            result ? "" : " (null — heap full, OOM)");
+    if (!result) {
+        // The fallback region allocation failed (heap full or symbols
+        // unresolved) — the JVM must never starve just because suppression is
+        // on, so hand the op to the real collection after all.
+        count_forwarded();
+        HP_INFO("VM_G1CollectForAllocation::doit() fallback alloc failed "
+                "(word_size=%zu) — forwarding to the real GC",
+                word_size);
+        if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
+        return;
+    }
+    count_suppressed();
+    HP_INFO("VM_G1CollectForAllocation::doit() intercepted (word_size=%zu) — "
+            "satisfied with region %p, GC skipped",
+            word_size, result);
     memcpy((char*)op + 0x28, &result, sizeof(result));
 }
 
@@ -186,14 +196,14 @@ static bool patch_vmop_vtables() {
     // VM_G1PauseRemark/Cleanup vtables are dead-stripped in some JDK builds —
     // probe the vtable symbol first so those builds degrade quietly instead of
     // printing find_vtable_slot ERR noise.
-    if (hp::find_symbol("libjvm", "__ZTV18VM_G1PauseRemark")) {
+    if (hp::find_symbol_quiet("libjvm", "__ZTV18VM_G1PauseRemark")) {
         auto& p_remark = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark, doit),
                                             (doit_fn_t)replacement_pause_remark_doit);
         if (p_remark.is_active() && p_remark.orig) g_orig_pause_remark_doit = p_remark.orig;
     } else {
         HP_INFO("VM_G1PauseRemark vtable absent — remark suppression unavailable");
     }
-    if (hp::find_symbol("libjvm", "__ZTV19VM_G1PauseCleanup")) {
+    if (hp::find_symbol_quiet("libjvm", "__ZTV19VM_G1PauseCleanup")) {
         auto& p_cleanup = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup, doit),
                                              (doit_fn_t)replacement_pause_cleanup_doit);
         if (p_cleanup.is_active() && p_cleanup.orig) g_orig_pause_cleanup_doit = p_cleanup.orig;
@@ -275,7 +285,9 @@ static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /
     if (!is_gc_toggle) return;
 
     HP_INFO("GcToggle class loaded — registering native methods");
-    jni->RegisterNatives(klass, kNativeMethods, sizeof(kNativeMethods) / sizeof(kNativeMethods[0]));
+    if (jni->RegisterNatives(klass, kNativeMethods,
+                             (jint)(sizeof(kNativeMethods) / sizeof(kNativeMethods[0]))) < 0)
+        HP_ERR("gc-toggle: RegisterNatives failed — native API unusable");
 }
 
 // ---------------------------------------------------------------------------
@@ -283,11 +295,14 @@ static void JNICALL on_class_prepare(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /
 // ---------------------------------------------------------------------------
 static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/, jthread /*thread*/) {
     HP_INFO("VMInit — patching vtables");
-    patch_all();
-    g_gc_disabled.store(0, std::memory_order_seq_cst);
+    if (!patch_all()) HP_ERR("gc-toggle: one or more patches failed — suppression may be partial");
 }
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
     g_g1_patch.shutdown();
     g_ctx.shutdown();
     HP_INFO("VMDeath — all patches restored");

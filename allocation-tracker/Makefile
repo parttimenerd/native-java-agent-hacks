@@ -3,7 +3,7 @@ include ../common.mk
 TARGETS = liballocation_tracker.dylib
 all: $(TARGETS) Demo.class
 
-liballocation_tracker.dylib: allocation_tracker.cpp
+liballocation_tracker.dylib: allocation_tracker.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 
 Demo.class: Demo.java

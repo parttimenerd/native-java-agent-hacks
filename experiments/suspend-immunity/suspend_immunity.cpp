@@ -154,7 +154,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
             // JDK 28 defines do_thread inline; method symbol may be absent.
             // Last resort: patch slot 0 of the >=26 vtable blindly.
             std::string vtable_sym = hp::make_vtable_sym("SuspendThreadHandshakeClosure");
-            if (hp::find_symbol("libjvm", vtable_sym.c_str())) {
+            if (hp::find_symbol_quiet("libjvm", vtable_sym.c_str())) {
                 HP_INFO("suspend-immunity: >=26 vtable found but method symbol inlined away — "
                         "patching slot 0 blindly");
                 patched = patch_slot0_blind("libjvm", vtable_sym.c_str());

@@ -75,8 +75,12 @@ static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
     g_natives.on_class_prepare(jvmti, jni, klass);
 }
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_ctx.revert_all();
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
+    g_ctx.shutdown();
     HP_INFO("intrinsic-killer: patch reverted on VMDeath (%lu intrinsics denied total)",
             (unsigned long)g_denied.load());
 }

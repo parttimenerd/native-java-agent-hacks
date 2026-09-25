@@ -390,7 +390,15 @@ struct HttpRequest {
             if (colon == std::string::npos) continue;
             std::string key = h.substr(0, colon);
             std::transform(key.begin(), key.end(), key.begin(), ::tolower);
-            std::string val = h.substr(colon + 2);
+            // Skip optional whitespace after ':'.  substr(colon + 2) would throw
+            // std::out_of_range on a bare "Key:" header (remote request lines
+            // arrive from peers we do not control; an uncaught exception means
+            // std::terminate on the HTTP handler thread).
+            size_t vpos = colon + 1;
+            while (vpos < h.size() && (h[vpos] == ' ' || h[vpos] == '\t')) {
+                vpos++;
+            }
+            std::string val = h.substr(vpos);
             if (key == "sec-websocket-key") r.ws_key = val;
             if (key == "upgrade") {
                 std::string v = val;

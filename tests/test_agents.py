@@ -695,6 +695,25 @@ def test_gc_toggle_blocks_all_gc_while_disabled():
     assert "Done. GC ran successfully." in out, out
 
 
+def test_gc_toggle_overflow_falls_back_to_real_gc():
+    """With GC suppressed and the heap full, the fallback region allocation
+    fails — the agent must forward the op to the real collector rather than
+    silently returning null (which would OOM the JVM without any GC attempt
+    ever running)."""
+    out, code = run([
+        "java", "-Xmx96m", "-Xms16m",
+        f"-agentpath:{agent('gc-toggle')}=quiet",
+        "-cp", f"{REPO}/gc-toggle", "GcToggleOverflow",
+    ], timeout=90)
+    assert code == 0, f"overflow demo exited {code}:\n{out}"
+    m = re.search(r"^suppressed=(\d+) forwarded=(\d+) oom=true$", out, re.M)
+    assert m, f"missing counter line:\n{out}"
+    assert int(m.group(1)) >= 1, f"no ops suppressed — hook inactive:\n{out}"
+    assert int(m.group(2)) >= 1, \
+        f"fallback alloc failed but no real GC was forwarded:\n{out}"
+    assert "OVERFLOW-PASS" in out, out
+
+
 # ── tty-hijack: validate captured payload, not just the file ─────────────────
 
 def test_tty_hijack_gz_contains_real_tty_output(tmp_path):
@@ -717,6 +736,61 @@ def test_tty_hijack_gz_contains_real_tty_output(tmp_path):
         f"gzip does not look like captured compiler output: {data[:200]!r}"
     assert "tty-hijack: patch reverted on VMDeath" in out, \
         f"Missing VMDeath revert marker:\n{out}"
+
+
+def test_tty_hijack_ws_malformed_headers_do_not_crash_jvm(tmp_path):
+    """Regression: a header like 'X:' (no space after the colon) made the
+    HTTP parser call substr(colon+2) → std::out_of_range → uncaught →
+    std::terminate on the handler thread → whole JVM aborts.  Remote input
+    must never be able to take down the VM."""
+    import socket
+    import time
+
+    sleeper = tmp_path / "Sleeper.java"
+    sleeper.write_text(
+        "public class Sleeper { public static void main(String[] a)"
+        " throws Exception { Thread.sleep(60000); } }")
+    port = 27655
+    proc = subprocess.Popen([
+        "java",
+        f"-agentpath:{REPO}/tty-hijack/libtty_hijack_ws.{lib_ext()}"
+        f"=port={port},quiet",
+        str(sleeper),
+    ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+       text=True, cwd=tmp_path)
+    try:
+        # Wait for the WS server to start listening.
+        sock = None
+        for _ in range(100):
+            try:
+                sock = socket.create_connection(("127.0.0.1", port), timeout=0.3)
+                break
+            except OSError:
+                assert proc.poll() is None, \
+                    f"JVM exited before accepting connections (rc={proc.returncode})"
+                time.sleep(0.1)
+        assert sock, "tty-hijack-ws server never started listening"
+        # Malformed upgrade request: bare 'X:' header + no-space values.
+        sock.sendall(b"GET / HTTP/1.1\r\nHost:localhost\r\nX:\r\n"
+                     b"Upgrade:websocket\r\nConnection:keep-alive\r\n\r\n")
+        try:
+            sock.recv(4096)
+        except OSError:
+            pass
+        sock.close()
+        time.sleep(0.5)
+        assert proc.poll() is None, \
+            "JVM died handling a malformed header — std::terminate regression"
+        # Second connection still served: the server thread itself survived.
+        sock2 = socket.create_connection(("127.0.0.1", port), timeout=2)
+        sock2.close()
+    finally:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
 
 
 # ── npe-stub ─────────────────────────────────────────────────────────────────

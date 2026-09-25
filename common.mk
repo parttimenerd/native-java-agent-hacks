@@ -5,6 +5,10 @@
 
 REPO_ROOT ?= $(realpath $(dir $(lastword $(MAKEFILE_LIST))))
 
+# Shared-prerequisite sentinel for agent build rules — every agent dylib rule
+# should list $(HOTPATCH_H) so shared-header edits trigger fleet rebuilds.
+HOTPATCH_H := $(REPO_ROOT)/hotpatch/hotpatch.h
+
 JAVA_HOME ?= $(shell java -XshowSettings:all -version 2>&1 | grep 'java.home' | awk '{print $$3}')
 
 UNAME_S := $(shell uname -s)

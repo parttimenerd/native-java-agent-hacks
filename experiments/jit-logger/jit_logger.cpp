@@ -55,8 +55,12 @@ static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target,
 
 // ── agent ─────────────────────────────────────────────────────────────────
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_ctx.revert_all();
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
+    g_ctx.shutdown();
     HP_INFO("jit-logger: %lu compilations observed; patch reverted", (unsigned long)g_count.load());
 }
 
@@ -74,8 +78,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         HP_FN_ARGS(ciMethod, print_short_name, outputStream*));
 
     // tty is a global variable in libjvm: outputStream* tty
-    void** tty_ptr = (void**)hp::find_symbol("libjvm", "_ZL3tty");
-    if (!tty_ptr) tty_ptr = (void**)hp::find_symbol("libjvm", "__ZL3tty");
+    void** tty_ptr = (void**)hp::find_symbol_quiet("libjvm", "_ZL3tty");
+    if (!tty_ptr) tty_ptr = (void**)hp::find_symbol_quiet("libjvm", "__ZL3tty");
     if (tty_ptr) g_tty = *tty_ptr;
 
     if (!g_print_short_name || !g_tty) {

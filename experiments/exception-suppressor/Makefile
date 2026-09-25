@@ -4,11 +4,11 @@ TARGETS = libexception_suppressor.$(LIB_EXT) libinjector.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libexception_suppressor.$(LIB_EXT): exception_suppressor.cpp
+libexception_suppressor.$(LIB_EXT): exception_suppressor.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
-libinjector.$(LIB_EXT): injector.cpp
+libinjector.$(LIB_EXT): injector.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

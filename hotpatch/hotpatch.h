@@ -125,6 +125,10 @@ namespace hp {
 // Per-translation-unit log level.  Set via hp::g_log_level = N or parse_log_level().
 static int g_log_level = 1; // 0=errors 1=info 2=debug
 
+// While true, find_symbol() stays silent about not-found misses (probe mode).
+// Set/restored by find_symbol_quiet(); single-threaded use only.
+static bool g_find_symbol_quiet = false;
+
 /*
  * parse_log_level(options)
  *
@@ -759,6 +763,14 @@ inline void clear_symbol_cache() {
  * Example:
  *   void* heap = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
  */
+/* find_symbol_quiet — probe for a symbol that may legitimately be absent
+ * (e.g. dead-stripped vtables on some JDK builds).  Identical to
+ * find_symbol but suppresses the ERR noise on an expected miss; the caller
+ * must log the verdict itself.  Delegates by temporarily asking find_symbol
+ * to stay quiet through g_find_symbol_quiet (set/restored around the call).
+ * Only call from single-threaded contexts (Agent_OnLoad / VMInit). */
+inline void* find_symbol_quiet(const char* lib_substr, const char* sym_name);
+
 inline void* find_symbol(const char* lib_substr, const char* sym_name) {
     if (!lib_substr || !sym_name) {
         HP_ERR("find_symbol: null argument (lib=%s sym=%s)", lib_substr ? lib_substr : "null",
@@ -983,13 +995,21 @@ found:;
     return result;
 
 not_found:
-    HP_ERR("find_symbol: '%s' not found in images containing '%s'", sym_name, lib_substr);
+    if (!g_find_symbol_quiet)
+        HP_ERR("find_symbol: '%s' not found in images containing '%s'", sym_name, lib_substr);
     // Cache the miss so repeated lookups for an absent symbol are also fast.
     if (slot) {
         slot->key_hash = cache_key;
         slot->result = (void*)detail::kSymNotFoundVal;
     }
     return nullptr;
+}
+
+inline void* find_symbol_quiet(const char* lib_substr, const char* sym_name) {
+    g_find_symbol_quiet = true;
+    void* r = find_symbol(lib_substr, sym_name);
+    g_find_symbol_quiet = false;
+    return r;
 }
 
 // (find_symbols_batch removed — find_symbol() caches results after first call)
@@ -2919,7 +2939,9 @@ struct AgentContext {
                 reverted++;
             }
         }
-        HP_INFO("%s: %d patches reverted", name_, reverted);
+        // Silence the empty case: after shutdown() this fires again from the
+        // static destructor with npatch_ == 0, which is pure log noise.
+        if (reverted > 0 || npatch_ > 0) HP_INFO("%s: %d patches reverted", name_, reverted);
     }
 
     // shutdown() — call from VMDeath for all static AgentContext objects.

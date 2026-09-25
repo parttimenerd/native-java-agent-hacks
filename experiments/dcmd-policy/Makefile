@@ -7,7 +7,7 @@ OPTS_JFR = thread_dump=refuse,jfr_start=rate-limit:60000
 
 all: $(TARGETS)
 
-libdcmd_policy.$(LIB_EXT): dcmd_policy.cpp
+libdcmd_policy.$(LIB_EXT): dcmd_policy.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

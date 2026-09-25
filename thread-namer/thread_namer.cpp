@@ -29,6 +29,7 @@
 
 #include <jvmti.h>
 #include <jni.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -153,7 +154,7 @@ static bool should_patch(const char* name) {
 
 static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread thread) {
     jvmtiThreadInfo info{};
-    g_jvmti->GetThreadInfo(thread, &info);
+    if (g_jvmti->GetThreadInfo(thread, &info) != JVMTI_ERROR_NONE) return;
     const char* name = info.name ? info.name : "";
     if (should_patch(name)) patch_thread(jni, thread, get_native_thread(jni, thread), name);
     if (info.name) g_jvmti->Deallocate((unsigned char*)info.name);
@@ -188,13 +189,17 @@ static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /*threa
     }
 }
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
     size_t restored = 0;
     {
         std::lock_guard<std::mutex> lk(g_lock);
         for (auto& [key, p] : g_patched) {
             p->revert();
-            delete p;
+            delete p; // InstanceVtablePatch dtor frees the fake vtable copy
             ++restored;
         }
         g_patched.clear();
@@ -213,7 +218,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (options && options[0] && !strstr(options, "quiet") && !strstr(options, "verbose"))
         g_target = strdup(options);
 
-    vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2);
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
+        HP_ERR("thread-namer: GetEnv(JVMTI) failed");
+        free(g_target);
+        g_target = nullptr;
+        return JNI_ERR;
+    }
 
     jvmtiEventCallbacks cb{};
     cb.VMInit = on_vm_init;
@@ -227,9 +237,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END, nullptr);
 
     HP_INFO("loaded (target=%s)", g_target ? g_target : "ALL");
-    return 0;
+    return JNI_OK;
 }
 
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
     free(g_target);
+    g_target = nullptr;
 }

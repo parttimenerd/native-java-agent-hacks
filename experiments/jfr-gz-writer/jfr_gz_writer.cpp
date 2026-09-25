@@ -172,9 +172,21 @@ static int g_total_chunks = 0;
 
 static bool read_fd(int fd, off_t extent, std::vector<char>& out, const char* label) {
     out.resize((size_t)extent);
-    ssize_t got = read(fd, out.data(), out.size());
-    if (got != (ssize_t)extent) {
-        HP_ERR("jfr-gz-writer: short read on %s (%zd/%lld)", label, got, (long long)extent);
+    // read(2) may return short (signal, pipe/socket limit) — loop with EINTR
+    // retry; a single call against a GB-scale chunk would spuriously fail.
+    size_t off = 0;
+    while (off < out.size()) {
+        ssize_t got = read(fd, out.data() + off, out.size() - off);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            HP_ERR("jfr-gz-writer: read error on %s: %s", label, strerror(errno));
+            return false;
+        }
+        if (got == 0) break; // EOF
+        off += (size_t)got;
+    }
+    if (off != out.size()) {
+        HP_ERR("jfr-gz-writer: short read on %s (%zu/%lld)", label, off, (long long)extent);
         return false;
     }
     return true;
@@ -188,12 +200,21 @@ static bool write_file(const char* path, const void* data, size_t len) {
         HP_ERR("jfr-gz-writer: open(%s): %s", path, strerror(errno));
         return false;
     }
-    ssize_t written = write(fd, data, len);
-    close(fd);
-    if (written != (ssize_t)len) {
-        HP_ERR("jfr-gz-writer: short write to %s (%zd/%zu)", path, written, len);
-        return false;
+    // write(2) may return short — loop with EINTR retry.
+    size_t off = 0;
+    bool ok = true;
+    while (off < len) {
+        ssize_t w = write(fd, (const char*)data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            HP_ERR("jfr-gz-writer: write error to %s: %s", path, strerror(errno));
+            ok = false;
+            break;
+        }
+        off += (size_t)w;
     }
+    close(fd);
+    if (!ok) return false;
     return true;
 }
 
@@ -382,9 +403,12 @@ static hp::InlinePatch<close_fn> g_patch_cw_close;
 static bool enqueue_chunk(int* fd_ptr, int cur_fd, const char* jfr_path, const char* out_path) {
     pthread_mutex_lock(&g_queue_mu);
     for (auto* t : g_work_queue) {
-        if (t->cw_fd_ptr == fd_ptr) {
+        // Dedup on chunk identity (its path), NOT cw_fd_ptr: after rotation a
+        // JfrChunkWriter object is reused with the same fd field slot, so the
+        // pointer key would silently drop chunk N+1 — chunk paths are unique.
+        if (strncmp(t->jfr_path, jfr_path, sizeof(t->jfr_path)) == 0) {
             pthread_mutex_unlock(&g_queue_mu);
-            return true; // already queued
+            return true; // this chunk already queued
         }
     }
     CompressTask* task = nullptr;
@@ -433,13 +457,23 @@ static void signal_compressor() {
 
 // Build output path from jfr_path (appends .gz / .zst or uses g_output_path).
 static void make_out_path(const char* jfr_path, char* out_path, size_t outlen) {
+    // When output= is fixed and chunk rotation produces several chunks, each
+    // would otherwise write to the SAME path — chunk N+1 truncating chunk N.
+    // First chunk keeps the requested name verbatim (single-chunk flows and
+    // validate.py depend on it); later chunks get a .partNNN suffix.
+    static std::atomic<unsigned> s_output_seq{0};
+    const char* ext =
+        (g_compress == Compress::ZSTD || g_compress == Compress::ZSTDMAX) ? ".zst" : ".gz";
     if (g_output_path[0]) {
-        snprintf(out_path, outlen, "%s", g_output_path);
-    } else {
-        const char* ext =
-            (g_compress == Compress::ZSTD || g_compress == Compress::ZSTDMAX) ? ".zst" : ".gz";
-        snprintf(out_path, outlen, "%s%s", jfr_path, ext);
+        unsigned seq = s_output_seq.fetch_add(1, std::memory_order_relaxed);
+        if (seq == 0) {
+            snprintf(out_path, outlen, "%s", g_output_path);
+        } else {
+            snprintf(out_path, outlen, "%s.part%03u%s", g_output_path, seq, ext);
+        }
+        return;
     }
+    snprintf(out_path, outlen, "%s%s", jfr_path, ext);
 }
 
 // Hook: JfrChunkWriter::close() — fires for every chunk close.

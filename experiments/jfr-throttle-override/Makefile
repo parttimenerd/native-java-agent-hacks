@@ -4,7 +4,7 @@ TARGETS = libjfr_throttle_override.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libjfr_throttle_override.$(LIB_EXT): jfr_throttle_override.cpp
+libjfr_throttle_override.$(LIB_EXT): jfr_throttle_override.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

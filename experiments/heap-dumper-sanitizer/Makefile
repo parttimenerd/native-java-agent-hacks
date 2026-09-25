@@ -4,7 +4,7 @@ TARGETS = libheap_dumper_sanitizer.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
 
-libheap_dumper_sanitizer.$(LIB_EXT): heap_dumper_sanitizer.cpp
+libheap_dumper_sanitizer.$(LIB_EXT): heap_dumper_sanitizer.cpp $(HOTPATCH_H) slots.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 

@@ -8,7 +8,7 @@ all: $(JAR) $(DYLIB)
 $(JAR): pom.xml src/main/java/MathCalc.java
 	mvn package -q
 
-$(DYLIB): agent/math_live_agent.cpp
+$(DYLIB): agent/math_live_agent.cpp $(HOTPATCH_H)
 	$(MAKE) -C agent
 
 # Normal run: interpreter-only patches work in the REPL;

@@ -5,9 +5,11 @@
  *   -agentpath:/path/to/libgc_toggle.dylib
  *
  * Then call GcToggle.disable() / GcToggle.enable() from any thread.
- * While disabled, G1 young-generation evacuation pauses and all other
- * GC cycles are suppressed. Use only during sections that allocate little;
- * the heap will fill and you will get OOM if it runs out of regions.
+ * While disabled, GC cycles are intercepted and satisfied by a direct
+ * fallback region allocation instead of a collection. Once the heap is
+ * genuinely exhausted (no fallback region left), the collection is forwarded
+ * to the real G1 implementation — suppression never strands the JVM short of
+ * its true OOM line: collections eventually run, then OOM surfaces normally.
  */
 public class GcToggle {
     /** Suppress all G1 GC pauses. Returns true if already disabled. */
@@ -49,6 +51,11 @@ public class GcToggle {
         }
 
         long suppressedWhileDisabled = suppressedCount();
+        // Invariant requires heap headroom: with -Xmx >= 4x the allocation
+        // volume the fallback region allocator never runs dry, so NOTHING may
+        // be forwarded while disabled.  With little headroom the fallback
+        // intentionally forwards once the heap is full (see GcToggleOverflow),
+        // so small-heap runs cannot hold this invariant to zero.
         long forwardedWhileDisabled = forwardedCount() - fwd0;
         if (forwardedWhileDisabled != 0) {
             System.out.println("DEMO-FAIL: " + forwardedWhileDisabled

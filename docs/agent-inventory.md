@@ -455,3 +455,89 @@ lines (logs an INFO "degraded" instead; concurrent-mark suppression still
 covered by `VM_G1TryInitiateConcMark`). tty-hijack `make clean` now removes
 hs_err/*.jfr strays; repo deloused of pre-existing stray artifacts.
 
+## Hardening pass (round 3) — fleet audit, bug fixes, build hygiene
+
+A full-fleet audit (all 23 agents + hotpatch.h), driven in part by two parallel
+line-by-line sub-reviews, turned up nine confirmable defects, all fixed with
+regression tests or improved checks:
+
+**Functional bugs fixed:**
+
+- **gc-toggle overflow starvation** — when suppression was active and the
+  fallback `attempt_allocation_at_safepoint` returned null (heap full or
+  symbols unresolved), the hook wrote `_result=null` and moved on: the JVM
+  would OOM *without ever running a real GC*. Hooks now forward to the real
+  `VM_G1CollectForAllocation::doit()` in that case. New `GcToggleOverflow`
+  demo (96 MB heap, allocate-until-OOM while suppressed) asserts
+  `suppressed>0, forwarded>0, oom caught`; covered by `make check` greps and
+  `test_gc_toggle_overflow_falls_back_to_real_gc`.
+- **jfr-gz-writer chunk rotation** — enqueue deduped on `cw_fd_ptr`, which the
+  JVM *reuses* across rotated chunks → chunk N+1 silently dropped after chunk N;
+  dedup is now keyed on the unique chunk path. And `output=<fixed>` produced
+  the same path for every chunk → rotations truncated earlier chunks; later
+  chunks now get `.partNNN.gz/.zst` suffixes (first chunk keeps the requested
+  name exactly, so single-chunk flows and validate.py are untouched).
+- **jfr-gz-writer I/O completeness** — `read_fd`/`write_file` used single
+  read()/write() syscalls for GB-scale payloads; both now loop with EINTR
+  retry.
+- **tty-hijack-ws remote DoS** — `substr(colon + 2)` on a bare `Key:` header
+  threw `std::out_of_range`; uncaught on the HTTP handler thread that means
+  `std::terminate` → the whole JVM aborts for any client. The parser now skips
+  optional whitespace defensively; covered by
+  `test_tty_hijack_ws_malformed_headers_do_not_crash_jvm` (sends garbage and
+  proves the server still answers afterwards).
+- **tty-hijack-jfr / structured-jvm-log-bridge OOB read** — the
+  `std::string(str ? str : "", len)` idiom reads `len` bytes from a 1-byte
+  literal when `str==nullptr` with `len>0`; both sites now construct the raw
+  copy only from real bytes.
+- **dcmd-policy / heap-dumper-sanitizer orphaned patches** — a mid-loop patch
+  failure made `Agent_OnLoad` return `JNI_ERR` *after* earlier patches were
+  already live; since JVMs never fire VMDeath for an agent that failed to
+  load, the JVM kept running modified with no cleanup path (heap-dumper:
+  `replacement_execute` would even fire with a null original). Both now call
+  `g_ctx.shutdown()` on partial failure.
+- **vmstructs-probe robustness** — `write(2)` used `snprintf`'s would-be length
+  (over-read on a corrupt VMStructs table); stride/entries are now validated
+  (`stride==0` was an infinite loop) and the scan is hard-capped.
+- **Makefile dep hygiene** — most dylib rules didn't list `hotpatch.h`, so a
+  shared-header edit left stale agents that *pass* their checks against old
+  headers. Every rule now depends on `$(HOTPATCH_H)` (+ local `slots.h` where
+  present); `common.mk` defines it. Agents without explicit patch targets
+  (thread-namer) gained a checked `GetEnv`/`GetThreadInfo` and a real
+  Agent_OnUnload cleanup path.
+
+**Rule-8 (async-safety) sweep:**
+
+- exception-suppressor and thread-dump-spy printed via `HP_INFO`/`fprintf`
+  inside hook code that runs at safepoints/handshakes — a stopped Java thread
+  holding the stdio lock could deadlock the VM. exception-suppressor now only
+  bumps a counter; thread-dump-spy switched to stack-buffer `snprintf` + bare
+  `write()` (the safepoint-logger idiom).
+- tty-hijack's `LogBuffer` grew via `realloc` inside the tty hot path, taking
+  the heap lock behind the VM's back; the buffer is now fixed-capacity (1 MB)
+  and overflow is dropped and counted.
+- All probe-for-optional symbols (`_JVM_GC`/`JVM_GC` alternates, jit's `tty`
+  manglings, suspend-immunity vtable candidates, gc-toggle's PauseRemark/
+  Cleanup vtables) use the new `hp::find_symbol_quiet()` — expected absence is
+  silent, so real `find_symbol` ERR lines mean something again.
+
+**Identity/cleanup unification:**
+
+- Fleet-wide: VMDeath paths that called `AgentContext::revert_all()` now call
+  the documented `shutdown()` (revert + disarm the CRT-teardown destructor),
+  and `revert_all()` no longer prints noise on the empty second call.
+- The VMDeath + Agent_OnUnload double-cleanup printed every agent's summary
+  line twice; a one-shot `g_cleaned` CAS guard now dedupes cleanup
+  (exception-suppressor, thread-dump-spy, gc-toggle, jit-suppressor,
+  thread-namer, tty-hijack, intrinsic-killer, jfr-throttle-override,
+  jit-logger, memory-pool-faker).
+- Standalone static `InstanceVtablePatch` objects (structured-jvm-log-bridge,
+  tty-hijack) use `shutdown()` rather than `revert()` so their destructors
+  can't run into a dead patch-registry mutex at CRT teardown.
+
+**Tests:** +2 pytest cases (overflow fallback, malformed-header WS
+survival) and strengthened make-side greps (gc-toggle check now asserts smoke
++ overflow behaviour; vmstructs-probe asserts a non-zero match count and
+well-formed `VMSTRUCT` lines). Orphaned artifacts from the removed
+class-init-tracer experiment and assorted `.jfr`/`hs_err` debris pruned.
+
