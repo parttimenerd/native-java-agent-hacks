@@ -43,7 +43,9 @@ using execute_fn_t = void (*)(void* self, int source, void* thread);
     X(THREAD_DUMP_TO_FILE, "thread_dump_to_file", "Thread.dump_to_file",                           \
       THREADDUMP_TO_FILE_DCMD_EXECUTE)                                                             \
     X(JFR_START, "jfr_start", "JFR.start", JFR_START_DCMD_EXECUTE)                                 \
-    X(JFR_DUMP, "jfr_dump", "JFR.dump", JFR_DUMP_DCMD_EXECUTE)
+    X(JFR_STOP, "jfr_stop", "JFR.stop", JFR_STOP_DCMD_EXECUTE)                                     \
+    X(JFR_DUMP, "jfr_dump", "JFR.dump", JFR_DUMP_DCMD_EXECUTE)                                     \
+    X(JFR_CONFIGURE, "jfr_configure", "JFR.configure", JFR_CONFIGURE_DCMD_EXECUTE)
 
 enum CommandIndex {
 #define DCMD_POLICY_ENUM(enum_name, cfg_name, label, slot) CMD_##enum_name,
@@ -137,27 +139,41 @@ static uint64_t now_ms() {
 
 /* ── option parsing: name=policy[,name=policy,...] ──────────────────────────── */
 
-static void parse_one_option(CommandState& state, const char* cfg_name, const char* spec,
-                             const char* value) {
-    if (strncmp(value, "refuse", 6) == 0) {
-        state.policy.store(POLICY_REFUSE, std::memory_order_relaxed);
-    } else if (strncmp(value, "audit", 5) == 0) {
-        state.policy.store(POLICY_AUDIT, std::memory_order_relaxed);
-    } else if (strncmp(value, "allow", 5) == 0) {
+// Strict token matching: policy tokens must match exactly ("rate-limit" or
+// "rate-limit:<ms>"). A typo like "refuse2" or "audi" must not silently
+// become an enforcement policy.
+static bool parse_policy(CommandState& state, const char* spec, const char* value) {
+    if (strcmp(value, "allow") == 0) {
         state.policy.store(POLICY_ALLOW, std::memory_order_relaxed);
-    } else if (strncmp(value, "rate-limit", 10) == 0) {
+    } else if (strcmp(value, "audit") == 0) {
+        state.policy.store(POLICY_AUDIT, std::memory_order_relaxed);
+    } else if (strcmp(value, "refuse") == 0) {
+        state.policy.store(POLICY_REFUSE, std::memory_order_relaxed);
+    } else if (strncmp(value, "rate-limit", 10) == 0 && (value[10] == '\0' || value[10] == ':')) {
         state.policy.store(POLICY_RATE_LIMIT, std::memory_order_relaxed);
         uint64_t ms = 60000;
-        const char* colon = strchr(value, ':');
-        if (colon) {
-            unsigned long long v = strtoull(colon + 1, nullptr, 10);
-            if (v > 0) ms = (uint64_t)v;
+        if (value[10] == ':') {
+            const char* num = value + 11;
+            char* end = nullptr;
+            unsigned long long v = strtoull(num, &end, 10);
+            if (end == num || *end != '\0' || v == 0) {
+                HP_ERR("dcmd-policy: invalid rate-limit window '%s' for %s — ignoring command",
+                       value, spec);
+                return false;
+            }
+            ms = (uint64_t)v;
         }
         state.window_ms.store(ms, std::memory_order_relaxed);
     } else {
-        HP_ERR("dcmd-policy: unknown policy '%s' for %s — treating as allow", value, spec);
-        state.policy.store(POLICY_ALLOW, std::memory_order_relaxed);
+        HP_ERR("dcmd-policy: unknown policy '%s' for %s — ignoring command", value, spec);
+        return false;
     }
+    return true;
+}
+
+static void parse_one_option(CommandState& state, const char* cfg_name, const char* spec,
+                             const char* value) {
+    if (!parse_policy(state, spec, value)) return;
     state.configured.store(true, std::memory_order_relaxed);
     HP_INFO("dcmd-policy: %-20s (%s) policy=%s window_ms=%llu", cfg_name, spec,
             policy_name(state.policy.load(std::memory_order_relaxed)),
@@ -179,12 +195,15 @@ static void parse_options(const char* options) {
         char* eq = strchr(token, '=');
         if (!eq) continue; // e.g. "quiet" / "verbose" log-level tokens
         *eq = '\0';
+        bool known = false;
         for (int i = 0; i < CMD_COUNT; ++i) {
             if (strcmp(token, kCommandBindings[i].cfg_name) == 0) {
                 parse_one_option(g_state[i], kCommandBindings[i].cfg_name,
                                  kCommandBindings[i].label, eq + 1);
+                known = true;
             }
         }
+        if (!known) HP_ERR("dcmd-policy: unknown command name '%s' in options — ignored", token);
     }
 }
 
@@ -293,9 +312,21 @@ static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
     g_natives.on_class_prepare(jvmti, jni, klass);
 }
 
+static void print_summary_stderr() {
+    std::fprintf(stderr, "[dcmd-policy] final counters:");
+    for (int i = 0; i < CMD_COUNT; ++i) {
+        if (!g_state[i].configured.load(std::memory_order_relaxed)) continue;
+        std::fprintf(stderr, " %s=%llu/%llu", kCommandBindings[i].cfg_name,
+                     (unsigned long long)g_state[i].allowed.load(std::memory_order_relaxed),
+                     (unsigned long long)g_state[i].blocked.load(std::memory_order_relaxed));
+    }
+    std::fprintf(stderr, "\n");
+}
+
 static void cleanup_agent(const char* reason) {
     if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
     g_ctx.revert_all();
+    print_summary_stderr();
     HP_INFO("dcmd-policy: reverted all patches on %s", reason);
 }
 
