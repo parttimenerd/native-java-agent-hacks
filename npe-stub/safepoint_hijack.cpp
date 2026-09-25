@@ -126,6 +126,23 @@ static vmthread_execute_fn g_vmthread_execute = nullptr;
 // from libjvm — found via the __ZTV12VM_Operation symbol.
 // ---------------------------------------------------------------------------
 
+// vtable for VM_ForceSafepoint:
+HP_MANGLE(vm_force_safepoint_vtable, "_ZTV17VM_ForceSafepoint");
+// vtable for VM_Operation:
+HP_MANGLE(vm_operation_vtable, "_ZTV12VM_Operation");
+// SafepointMechanism::_poll_page_armed_value:
+HP_MANGLE(spm_poll_page_armed, "_ZN18SafepointMechanism22_poll_page_armed_valueE");
+// SafepointMechanism::_poll_page_disarmed_value:
+HP_MANGLE(spm_poll_page_disarmed, "_ZN18SafepointMechanism25_poll_page_disarmed_valueE");
+// SafepointMechanism::_poll_word_armed_value:
+HP_MANGLE(spm_poll_word_armed, "_ZN18SafepointMechanism22_poll_word_armed_valueE");
+// SafepointMechanism::_poll_word_disarmed_value:
+HP_MANGLE(spm_poll_word_disarmed, "_ZN18SafepointMechanism25_poll_word_disarmed_valueE");
+// SafepointMechanism::_polling_page:
+HP_MANGLE(spm_polling_page, "_ZN18SafepointMechanism13_polling_pageE");
+// SafepointSynchronize::_state:
+HP_MANGLE(sp_sync_state, "_ZN20SafepointSynchronize6_stateE");
+
 #if SP_MODE == 1
 
 // The doit() that actually runs at safepoint on the VMThread
@@ -189,10 +206,10 @@ static bool build_vm_op() {
     //
     // __ZTV17VM_ForceSafepoint: vtable symbol (points to offset-to-top).
     // Objects store a vptr to &vtable[2] (first function entry).
-    void* raw = hp::find_symbol("libjvm", "_ZTV17VM_ForceSafepoint");
+    void* raw = hp::find_symbol("libjvm", vm_force_safepoint_vtable);
     if (!raw) {
         // fall back to base class
-        raw = hp::find_symbol("libjvm", "_ZTV12VM_Operation");
+        raw = hp::find_symbol("libjvm", vm_operation_vtable);
         fprintf(stderr, "safepoint_hijack: VM_ForceSafepoint vtable not found, using base\n");
     }
     if (!raw) {
@@ -217,7 +234,7 @@ static bool build_vm_op() {
     // Find the doit() slot: it's the first null (pure-virtual in base) or the
     // VM_ForceSafepoint doit (which is empty — an inlined no-op).
     // Cross-reference against the base vtable to find which slots were pure-virtual.
-    void* base_raw = hp::find_symbol("libjvm", "_ZTV12VM_Operation");
+    void* base_raw = hp::find_symbol("libjvm", vm_operation_vtable);
     void** base_fn = base_raw ? (void**)((char*)base_raw + 2 * sizeof(void*)) : nullptr;
 
     if (base_fn) {
@@ -304,19 +321,14 @@ static void restore_poll_values() {
 
 static void load_symbols() {
     // SafepointMechanism static fields — in __DATA (writable, no mprotect needed)
-    g_poll_page_armed =
-        (uintptr_t*)hp::find_symbol("libjvm", "_ZN18SafepointMechanism22_poll_page_armed_valueE");
-    g_poll_page_disarmed = (uintptr_t*)hp::find_symbol(
-        "libjvm", "_ZN18SafepointMechanism25_poll_page_disarmed_valueE");
-    g_poll_word_armed =
-        (uintptr_t*)hp::find_symbol("libjvm", "_ZN18SafepointMechanism22_poll_word_armed_valueE");
-    g_poll_word_disarmed = (uintptr_t*)hp::find_symbol(
-        "libjvm", "_ZN18SafepointMechanism25_poll_word_disarmed_valueE");
-    g_polling_page =
-        (uintptr_t**)hp::find_symbol("libjvm", "_ZN18SafepointMechanism13_polling_pageE");
+    g_poll_page_armed = (uintptr_t*)hp::find_symbol("libjvm", spm_poll_page_armed);
+    g_poll_page_disarmed = (uintptr_t*)hp::find_symbol("libjvm", spm_poll_page_disarmed);
+    g_poll_word_armed = (uintptr_t*)hp::find_symbol("libjvm", spm_poll_word_armed);
+    g_poll_word_disarmed = (uintptr_t*)hp::find_symbol("libjvm", spm_poll_word_disarmed);
+    g_polling_page = (uintptr_t**)hp::find_symbol("libjvm", spm_polling_page);
 
     // SafepointSynchronize::_state
-    g_sp_state = (volatile int*)hp::find_symbol("libjvm", "_ZN20SafepointSynchronize6_stateE");
+    g_sp_state = (volatile int*)hp::find_symbol("libjvm", sp_sync_state);
 
     // VMThread::execute
     g_vmthread_execute =

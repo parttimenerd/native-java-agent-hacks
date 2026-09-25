@@ -174,7 +174,7 @@ static void* drain_main(void*) {
 }
 
 static bool install_patch() {
-    void* tty_sym = hp::find_symbol("libjvm", "_tty");
+    void* tty_sym = hp::find_symbol("libjvm", hp::syms::tty);
     if (!tty_sym) {
         HP_ERR("structured-jvm-log-bridge: _tty symbol not found");
         return false;

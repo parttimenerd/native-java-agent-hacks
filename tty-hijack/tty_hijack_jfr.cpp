@@ -45,6 +45,11 @@
 #include <pthread.h>
 #include <atomic>
 
+// LogLevel::_name — level-to-string table indexed by LogLevel::type:
+HP_MANGLE(log_level_names, "__ZN8LogLevel5_nameE");
+// LogTag::_name — tag-to-string table indexed by LogTagType:
+HP_MANGLE(log_tag_names, "__ZN6LogTag5_nameE");
+
 // ── write ring buffer ─────────────────────────────────────────────────────────
 // Written by hooks (any thread, no JNI allowed).
 // Drained by drain_buffer() from the dedicated drain thread only.
@@ -380,7 +385,7 @@ static bool install() {
     bool ok = false;
 
     // Hook _tty (defaultStream)
-    void* tty_sym = hp::find_symbol("libjvm", "_tty");
+    void* tty_sym = hp::find_symbol("libjvm", hp::syms::tty);
     if (tty_sym) {
         void* stream = *(void**)tty_sym;
         if (stream) {
@@ -468,8 +473,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (options && strstr(options, "quiet")) g_quiet = true;
 
     // Resolve LogLevel::_name[] and LogTag::_name[] for structured level/tag extraction.
-    g_log_level_names = (const char* const*)hp::find_symbol("libjvm", "__ZN8LogLevel5_nameE");
-    g_log_tag_names = (const char* const*)hp::find_symbol("libjvm", "__ZN6LogTag5_nameE");
+    g_log_level_names = (const char* const*)hp::find_symbol("libjvm", log_level_names);
+    g_log_tag_names = (const char* const*)hp::find_symbol("libjvm", log_tag_names);
     if (!g_log_level_names)
         HP_INFO("tty-hijack-jfr: LogLevel::_name not found — level field will be empty");
     if (!g_log_tag_names)

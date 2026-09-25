@@ -443,7 +443,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     }
 
-    g_heap_ptr = (void**)hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
+    g_heap_ptr = (void**)hp::find_symbol("libjvm", hp::syms::universe_collected_heap);
     if (!g_heap_ptr) {
         HP_ERR("heap-watermark-hooks: Universe::_collectedHeap not found");
         return 1;
@@ -458,8 +458,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return 1;
     }
 
-    g_system_gc = (system_gc_fn_t)hp::find_symbol_quiet("libjvm", "_JVM_GC");
-    if (!g_system_gc) g_system_gc = (system_gc_fn_t)hp::find_symbol_quiet("libjvm", "JVM_GC");
+    g_system_gc = (system_gc_fn_t)hp::find_symbol_quiet("libjvm", hp::syms::jvm_gc_macho);
+    if (!g_system_gc)
+        g_system_gc = (system_gc_fn_t)hp::find_symbol_quiet("libjvm", hp::syms::jvm_gc);
     if (!g_system_gc)
         HP_INFO(
             "heap-watermark-hooks: JVM_GC not found — fullGcFirst hooks will fire without pre-GC");
@@ -478,7 +479,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     }
 
     // Resolve G1CollectedHeap vtable for runtime GC detection (fullGcFirst safety check)
-    void* g1_vtv = hp::find_symbol("libjvm", "__ZTV15G1CollectedHeap");
+    void* g1_vtv = hp::find_symbol("libjvm", hp::syms::g1_collected_heap_vtable);
     if (g1_vtv) g_g1_heap_vtable = (void**)((uintptr_t)g1_vtv + 16); // skip offset-to-top + RTTI
 
     HP_INFO("heap-watermark-hooks: patched %d/%d vtables; fullGcFirst %s", applied, N_TARGETS,

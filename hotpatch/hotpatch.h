@@ -129,6 +129,61 @@ static int g_log_level = 1; // 0=errors 1=info 2=debug
 // Set/restored by find_symbol_quiet(); single-threaded use only.
 static bool g_find_symbol_quiet = false;
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Named symbol constants.  Hard rule (AGENTS.md): symbol strings must never
+// appear as raw literals at call sites — declare each symbol ONCE with
+// HP_MANGLE / HP_CSYM, put the demangled meaning in a comment next to the
+// declaration, and pass the constant.  Symbols shared by more than one agent
+// live in hp::syms below; agent-specific ones go at the top of the agent's
+// translation unit.
+//
+// Keep the literal byte-identical to the working form — find_symbol() strips
+// exactly one leading underscore from the query, so "__Z…" and "_Z…" are
+// DIFFERENT probes on some platforms.  Never "normalize" an existing working
+// literal when naming it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace detail {
+// Itanium-mangled names start with _Z (ELF) or __Z (Mach-O prepends '_').
+constexpr bool is_itanium_mangled(const char* s) {
+    return s[0] == '_' && (s[1] == 'Z' || (s[1] == '_' && s[2] == 'Z'));
+}
+} // namespace detail
+
+/// Name an Itanium-mangled symbol literal, e.g.:
+///   HP_MANGLE(vm_pause_remark_vtable, "__ZTV18VM_G1PauseRemark"); // vtable for VM_G1PauseRemark
+#define HP_MANGLE(ident, literal)                                                                  \
+    inline constexpr const char* ident = literal;                                                  \
+    static_assert(hp::detail::is_itanium_mangled(literal),                                         \
+                  #ident " must be an Itanium-mangled symbol (_Z.../__Z...)")
+
+/// Name a plain (unmangled) library symbol, e.g. a C or JNI export:
+///   HP_CSYM(tty, "_tty");  // ::tty
+#define HP_CSYM(ident, literal) inline constexpr const char* ident = literal
+
+// JVM/library symbols used by more than one agent.
+namespace syms {
+HP_CSYM(tty, "_tty");             // ::tty — unified logging outputStream*
+HP_CSYM(jvm_gc_macho, "_JVM_GC"); // JVM_GC() — Mach-O form
+HP_CSYM(jvm_gc, "JVM_GC");        // JVM_GC() — ELF form
+HP_MANGLE(universe_collected_heap,
+          "__ZN8Universe14_collectedHeapE"); // Universe::_collectedHeap
+HP_MANGLE(g1_collected_heap_vtable,
+          "__ZTV15G1CollectedHeap");      // vtable for G1CollectedHeap
+HP_CSYM(vmstructs, "_gHotSpotVMStructs"); // gHotSpotVMStructs table
+HP_CSYM(vmstructs_entry_stride,
+        "_gHotSpotVMStructEntryArrayStride"); // VMStruct entry array stride
+HP_CSYM(vmstructs_type_name_offset,
+        "_gHotSpotVMStructEntryTypeNameOffset"); // VMStructEntry::typeName field offset
+HP_CSYM(vmstructs_field_name_offset,
+        "_gHotSpotVMStructEntryFieldNameOffset"); // VMStructEntry::fieldName field offset
+HP_CSYM(vmstructs_offset_offset,
+        "_gHotSpotVMStructEntryOffsetOffset"); // VMStructEntry::offset field offset
+
+// Itanium vtable-symbol prefix fragment used by make_vtable_sym().
+inline constexpr const char* vtable_prefix = "__ZTV";
+} // namespace syms
+
 /*
  * parse_log_level(options)
  *
@@ -1623,7 +1678,7 @@ struct SlotSpec {
  */
 inline std::string make_vtable_sym(const char* class_name) {
     if (!class_name) return {};
-    return std::string("__ZTV") + std::to_string(strlen(class_name)) + class_name;
+    return std::string(syms::vtable_prefix) + std::to_string(strlen(class_name)) + class_name;
 }
 
 // Forward declaration for the ASan query API — needed at file scope, not inside a function.

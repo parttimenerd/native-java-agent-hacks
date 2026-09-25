@@ -124,11 +124,11 @@ static MethodPatch g_patches[N_METHODS];
 // ─────────────────────────────────────────────────────────────────────────────
 static bool read_vm_structs() {
     // Entry layout metadata
-    void* structs_ptr = hp::find_symbol("libjvm", "_gHotSpotVMStructs");
-    void* stride_ptr = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryArrayStride");
-    void* type_off_p = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryTypeNameOffset");
-    void* fld_off_p = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryFieldNameOffset");
-    void* off_off_p = hp::find_symbol("libjvm", "_gHotSpotVMStructEntryOffsetOffset");
+    void* structs_ptr = hp::find_symbol("libjvm", hp::syms::vmstructs);
+    void* stride_ptr = hp::find_symbol("libjvm", hp::syms::vmstructs_entry_stride);
+    void* type_off_p = hp::find_symbol("libjvm", hp::syms::vmstructs_type_name_offset);
+    void* fld_off_p = hp::find_symbol("libjvm", hp::syms::vmstructs_field_name_offset);
+    void* off_off_p = hp::find_symbol("libjvm", hp::syms::vmstructs_offset_offset);
 
     if (!structs_ptr || !stride_ptr || !type_off_p || !fld_off_p || !off_off_p) {
         fprintf(stderr, "math_live: failed to locate gHotSpotVMStructs metadata\n");

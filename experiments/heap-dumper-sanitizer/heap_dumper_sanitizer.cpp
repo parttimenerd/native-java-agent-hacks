@@ -20,6 +20,9 @@
 
 #include <algorithm>
 #include <atomic>
+
+// JMM interface struct exported by libmanagement_ext:
+HP_CSYM(jmm_management_ext_interface, "jmm_interface_management_ext");
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
@@ -868,7 +871,7 @@ static void replacement_dumpheap0(JNIEnv* env, jobject self, jstring outputfile,
 
 static void try_install_mx_dumpheap_patch() {
     if (g_mx_dumpheap_patch_installed.load(std::memory_order_acquire)) return;
-    void* sym = hp::find_symbol("libmanagement_ext", "jmm_interface_management_ext");
+    void* sym = hp::find_symbol("libmanagement_ext", jmm_management_ext_interface);
     if (!sym) return;
 
     auto** jmm_interface_ptr = (void**)sym;

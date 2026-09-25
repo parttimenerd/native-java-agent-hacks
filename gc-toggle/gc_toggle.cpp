@@ -38,6 +38,11 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdint.h>
+
+// vtable for VM_G1PauseRemark (dead-stripped in some JDK builds — quietly probed):
+HP_MANGLE(vm_pause_remark_vtable, "__ZTV18VM_G1PauseRemark");
+// vtable for VM_G1PauseCleanup (dead-stripped in some JDK builds — quietly probed):
+HP_MANGLE(vm_pause_cleanup_vtable, "__ZTV19VM_G1PauseCleanup");
 #include <atomic>
 
 // ---------------------------------------------------------------------------
@@ -196,14 +201,14 @@ static bool patch_vmop_vtables() {
     // VM_G1PauseRemark/Cleanup vtables are dead-stripped in some JDK builds —
     // probe the vtable symbol first so those builds degrade quietly instead of
     // printing find_vtable_slot ERR noise.
-    if (hp::find_symbol_quiet("libjvm", "__ZTV18VM_G1PauseRemark")) {
+    if (hp::find_symbol_quiet("libjvm", vm_pause_remark_vtable)) {
         auto& p_remark = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark, doit),
                                             (doit_fn_t)replacement_pause_remark_doit);
         if (p_remark.is_active() && p_remark.orig) g_orig_pause_remark_doit = p_remark.orig;
     } else {
         HP_INFO("VM_G1PauseRemark vtable absent — remark suppression unavailable");
     }
-    if (hp::find_symbol_quiet("libjvm", "__ZTV19VM_G1PauseCleanup")) {
+    if (hp::find_symbol_quiet("libjvm", vm_pause_cleanup_vtable)) {
         auto& p_cleanup = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup, doit),
                                              (doit_fn_t)replacement_pause_cleanup_doit);
         if (p_cleanup.is_active() && p_cleanup.orig) g_orig_pause_cleanup_doit = p_cleanup.orig;
@@ -214,7 +219,7 @@ static bool patch_vmop_vtables() {
 }
 
 static bool patch_all() {
-    void* heap_field = hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
+    void* heap_field = hp::find_symbol("libjvm", hp::syms::universe_collected_heap);
     if (!heap_field) {
         HP_ERR("_collectedHeap not found");
         return false;
