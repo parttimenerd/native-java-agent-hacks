@@ -3,12 +3,10 @@ AGENTS = gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepo
 	experiments/suspend-immunity experiments/intrinsic-killer \
 	experiments/exception-suppressor experiments/jit-logger experiments/thread-dump-spy \
 	experiments/jfr-throttle-override experiments/memory-pool-faker \
-	experiments/thread-dump-to-file-guard experiments/heap-dump-policy-guard \
-	experiments/explicit-gc-rate-limiter experiments/system-gc-interceptor \
+	experiments/system-gc-interceptor experiments/dcmd-policy \
 	experiments/class-init-tracer experiments/vmstructs-probe \
 	experiments/structured-jvm-log-bridge experiments/attach-audit \
 	experiments/heap-dumper-sanitizer \
-	experiments/jfr-start-policy-guard \
 	experiments/jfr-gz-writer
 
 .PHONY: all build test check clean format format-check tidy $(AGENTS)

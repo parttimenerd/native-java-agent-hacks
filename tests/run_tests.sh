@@ -113,11 +113,11 @@ run_check "intrinsic-killer: intrinsics vetoed, results bit-identical" \
     "DEMO-PASS" \
     make -C "$REPO/experiments/intrinsic-killer" test
 
-# ── experiments/explicit-gc-rate-limiter ───────────────────────────────────────
-echo "[experiments/explicit-gc-rate-limiter]"
-run_check "explicit-gc-rate-limiter: second jcmd GC.run suppressed inside cooldown" \
-    "RATE-LIMITER allowed=1 blocked=1" \
-    make -C "$REPO/experiments/explicit-gc-rate-limiter" test
+# ── experiments/dcmd-policy ───────────────────────────────────────────────────
+echo "[experiments/dcmd-policy]"
+run_check "dcmd-policy: allow/audit/refuse/rate-limit policies enforced per command" \
+    "DCMD-POLICY" \
+    make -C "$REPO/experiments/dcmd-policy" test
 
 # ── experiments/system-gc-interceptor ──────────────────────────────────────────
 echo "[experiments/system-gc-interceptor]"
@@ -148,12 +148,6 @@ echo "[experiments/attach-audit]"
 run_check "attach-audit: selected attach/jcmd dcmds audited without changing behavior" \
     "ATTACH-AUDIT total=5" \
     make -C "$REPO/experiments/attach-audit" test
-
-# ── experiments/jfr-start-policy-guard ─────────────────────────────────────────
-echo "[experiments/jfr-start-policy-guard]"
-run_check "jfr-start-policy-guard: JFR.start dropped by policy" \
-    "JFR-START-POLICY-GUARD blockedStarts=2" \
-    make -C "$REPO/experiments/jfr-start-policy-guard" test
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

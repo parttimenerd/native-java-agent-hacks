@@ -1,0 +1,18 @@
+// Vtable slots used by dcmd-policy.
+#pragma once
+#include "../../hotpatch/hotpatch.h"
+
+static const hp::SlotSpec SYSTEMGC_DCMD_EXECUTE =
+    HP_SLOT_ARGS(SystemGCDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec HEAPDUMP_DCMD_EXECUTE =
+    HP_SLOT_ARGS(HeapDumpDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec THREADDUMP_DCMD_EXECUTE =
+    HP_SLOT_ARGS(ThreadDumpDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec THREADDUMP_TO_FILE_DCMD_EXECUTE =
+    HP_SLOT_ARGS(ThreadDumpToFileDCmd, execute, DCmdSource, JavaThread*);
+// The JFR dcmds do not override execute() — the vtable slot points to the
+// inherited JfrDCmd::execute implementation.
+static const hp::SlotSpec JFR_START_DCMD_EXECUTE =
+    HP_SLOT_INHERITED_ARGS(JfrStartFlightRecordingDCmd, JfrDCmd, execute, DCmdSource, JavaThread*);
+static const hp::SlotSpec JFR_DUMP_DCMD_EXECUTE =
+    HP_SLOT_INHERITED_ARGS(JfrDumpFlightRecordingDCmd, JfrDCmd, execute, DCmdSource, JavaThread*);

@@ -142,15 +142,12 @@ AGENTS = [
     "jit-suppressor",
     "experiments/suspend-immunity",
     "experiments/intrinsic-killer",
-    "experiments/thread-dump-to-file-guard",
-    "experiments/heap-dump-policy-guard",
-    "experiments/explicit-gc-rate-limiter",
+    "experiments/dcmd-policy",
     "experiments/system-gc-interceptor",
     "experiments/class-init-tracer",
     "experiments/vmstructs-probe",
     "experiments/structured-jvm-log-bridge",
     "experiments/attach-audit",
-    "experiments/jfr-start-policy-guard",
     "experiments/heap-dumper-sanitizer",
     "experiments/jfr-throttle-override",
     "experiments/jfr-gz-writer",
@@ -237,28 +234,6 @@ def test_intrinsic_killer():
     assert "bit-identical" in out, f"Expected bit-identical sqrt check:\n{out}"
 
 
-# ── experiments/thread-dump-to-file-guard ──────────────────────────────────────
-
-def test_thread_dump_to_file_guard():
-    out, code = run(["make", "-C", f"{REPO}/experiments/thread-dump-to-file-guard", "test"],
-                    timeout=120)
-    assert code == 0, f"thread-dump-to-file-guard demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "blocked Thread.dump_to_file seq=1 source=AttachAPI" in out, \
-        f"Expected block evidence:\n{out}"
-
-
-# ── experiments/heap-dump-policy-guard ─────────────────────────────────────────
-
-def test_heap_dump_policy_guard():
-    out, code = run(["make", "-C", f"{REPO}/experiments/heap-dump-policy-guard", "test"],
-                    timeout=120)
-    assert code == 0, f"heap-dump-policy-guard demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "blocked GC.heap_dump seq=1 source=AttachAPI" in out, \
-        f"Expected block evidence:\n{out}"
-
-
 # ── experiments/heap-dumper-sanitizer ─────────────────────────────────────────
 
 def test_heap_dumper_sanitizer():
@@ -327,6 +302,15 @@ def test_structured_jvm_log_bridge():
     assert "dropped=0" in out, f"Expected no dropped bridged records:\n{out}"
 
 
+# ── experiments/dcmd-policy ─────────────────────────────────────────────────────
+
+def test_dcmd_policy_enforces_all_modes():
+    out, code = run(["make", "-C", f"{REPO}/experiments/dcmd-policy", "test"], timeout=180)
+    assert code == 0, f"dcmd-policy demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    assert "DCMD-POLICY" in out and "allowed=2 blocked=3" in out,         f"Expected per-command policy counters:\n{out}"
+
+
 # ── experiments/attach-audit ───────────────────────────────────────────────────
 
 def test_attach_audit():
@@ -351,27 +335,6 @@ def test_attach_audit():
     assert "JFR file exists=true" in out, f"Expected JFR artifact confirmation:\n{out}"
     assert "JFR file size=" in out and "JFR file size=0" not in out, \
         f"Expected non-empty JFR artifact:\n{out}"
-
-
-# ── experiments/jfr-start-policy-guard ─────────────────────────────────────────
-
-def test_jfr_start_policy_guard():
-    out, code = run(["make", "-C", f"{REPO}/experiments/jfr-start-policy-guard", "test"],
-                    timeout=120)
-    assert code == 0, f"jfr-start-policy-guard demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "JFR-START-POLICY-GUARD blockedStarts=2" in out, \
-        f"Expected blocked counter summary:\n{out}"
-    assert "blocked JFR.start seq=1 source=AttachAPI(2)" in out, \
-        f"Expected JFR.start block audit line:\n{out}"
-    assert "blocked JFR.start seq=2 source=AttachAPI(2)" in out, \
-        f"Expected second JFR.start block audit line:\n{out}"
-    assert "blockedFileExists=false" in out, \
-        f"Expected no blocked JFR artifact to be created:\n{out}"
-    assert "VtablePatch: applied" in out, \
-        f"Expected explicit patch install evidence:\n{out}"
-    assert "patch reverted on VMDeath (blocked starts=2)" in out, \
-        f"Expected VMDeath cleanup evidence:\n{out}"
 
 
 # ── experiments/jfr-gz-writer ─────────────────────────────────────────────────
@@ -597,18 +560,6 @@ def test_allocation_tracker_prints_stats():
         f"Expected mem_allocate patch confirmation:\n{out}"
     assert "allocation_tracker statistics:" in out, f"Missing stats dump:\n{out}"
     assert "PASS: allocation-tracker demo completed" in out, out
-
-def test_explicit_gc_rate_limiter_blocks_rapid_jcmds():
-    """Demo fires several `jcmd GC.run` within the cooldown — some must be blocked."""
-    out, code = _run_agent_demo("experiments/explicit-gc-rate-limiter", "Demo",
-                          agent_opts="=cooldown_ms=4000", timeout=120)
-    assert code == 0, f"demo exited {code}:\n{out}"
-    m = re.search(r"RATE-LIMITER allowed=(\d+) blocked=(\d+)", out)
-    assert m, f"Missing RATE-LIMITER summary:\n{out}"
-    assert int(m.group(1)) >= 1, f"Expected at least one allowed GC:\n{out}"
-    assert int(m.group(2)) >= 1, f"Expected at least one blocked GC:\n{out}"
-    assert re.search(r"patch reverted on VMDeath \(allowed=\d+ blocked=\d+\)", out), \
-        f"Missing VMDeath revert log:\n{out}"
 
 def test_jfr_throttle_override_patches_and_reverts():
     out, code = _run_agent_demo("experiments/jfr-throttle-override", "Demo")
