@@ -140,6 +140,7 @@ AGENTS = [
     "hotpatch",
     "safepoint-logger",
     "jit-suppressor",
+    "method-call-counter",
     "experiments/suspend-immunity",
     "experiments/intrinsic-killer",
     "experiments/dcmd-policy",
@@ -215,6 +216,24 @@ def test_system_gc_interceptor():
     assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
     assert "SYSTEM-GC-INTERCEPTOR systemCalls=1 runtimeCalls=1" in out, \
         f"Expected interception counter output:\n{out}"
+
+
+# ── method-call-counter ───────────────────────────────────────────────────────
+
+def test_method_call_counter():
+    out, code = run(["make", "-C", f"{REPO}/method-call-counter", "test"],
+                    timeout=120)
+    if "SKIP-ARCH" in out:
+        import pytest
+        pytest.skip("method-call-counter is aarch64-only")
+    assert code == 0, f"method-call-counter demo failed:\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
+    # exact counts: 3 interpreted calls survive the C1 threshold thanks to
+    # not-compilable marking; work2's 5000 calls include c2i-adapter dispatches
+    assert "METHOD-COUNTER Demo.work1=3 Demo.work2=5000 total=5003" in out, \
+        f"Expected exact per-method counts:\n{out}"
+    # entry points are restored before VMDeath returns
+    assert "reverted 2 Method* patch(es)" in out, f"Missing VMDeath revert:\n{out}"
 
 
 # ── experiments/intrinsic-killer ───────────────────────────────────────────────

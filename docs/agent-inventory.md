@@ -17,7 +17,7 @@ claimed seams against the source where overlap was suspected.
 | Agent | Evidence | Recommendation |
 |---|---|---|
 | `class-loader-spy` | No Makefile; README: "Early prototype — the patch is not yet applied by default"; absent from root `make check` and pytest | Finish or delete; per-instance patching is already demoed by `InstanceVtablePatch` and `thread-hider` |
-| `method-call-counter` | No Makefile; README: "trampoline infrastructure is in place but the agent does not yet target specific methods"; ARM64-only asm; absent from `make check`/pytest | Finish (only inline-trampoline demo) or delete |
+| `method-call-counter` | ~~No Makefile; ARM64-only asm; absent from `make check`/pytest~~ **Finished in part 4 (2026-09-23): full agent with counting-forwarder stubs, tests, CI** | Kept as a full agent |
 
 ## 2. Useful and fun — keep (27)
 
@@ -113,8 +113,9 @@ The prune above was executed in full: the 15 "not needed" agents were deleted
 build-only-in-CI note under testing are gone — every remaining agent now
 cleans up on `VMDeath` / `Agent_OnUnload` without exceptions).
 
-The two prototype dirs (`class-loader-spy`, `method-call-counter`) remain,
-pending a finish-or-cut decision. The guard → `dcmd-policy` unification and
+The prototype dir (`method-call-counter`) was later finished into a full agent
+(see "Execution note part 4" below); `class-loader-spy` was deleted in part 3.
+The guard → `dcmd-policy` unification and
 the `heap-watermark-cmd` → `heap-watermark-hooks` fold kept the hooks-native
 command-fire feature as an acknowledged small capability gap (documented in
 the fold table above).
@@ -157,7 +158,7 @@ same job better, then assigned one category: **unfinished** /
 | Agent | State | Recommendation |
 |---|---|---|
 | `class-loader-spy` | No Makefile, patch not applied by default, absent from CI. Per-instance vtable patching is already demoed by `thread-hider` and by `hp::InstanceVtablePatch` itself | **Cut** — finishing it would produce a duplicate demo |
-| `method-call-counter` | No Makefile; ARM64 inline-trampoline infra in place but no target wiring; absent from CI | **Cut or shelve** — it is the only inline-trampoline idea left, but finishing is the largest remaining engineering effort in the repo for a counting demo whose effect `attach-audit`/`dcmd-policy` already show structurally. If kept, it needs an explicit "known good" scope |
+| `method-call-counter` | ~~No Makefile; ARM64 inline-trampoline infra in place but no target wiring; absent from CI~~ **Finished in part 4 — full agent (see below)** | **Keep** — the concern about "a counting demo dcmd-policy shows structurally" was wrong: per-method `_i2i_entry` forwarders count *Java-level* method invocations, which dcmd-policy's dcmd seam cannot see |
 
 ### 3.2 Not needed — covered better elsewhere (1)
 
@@ -227,3 +228,36 @@ scrubbed: root `Makefile` AGENTS list, `tests/test_agents.py` (behavioural
 test + parametrize build list), `tests/run_tests.sh` harness block, root
 `README.md` table row, `POSSIBILITIES.md` cross-refs (re-pointed to
 dcmd-policy). Fleet: 26 → 24 agent dirs (+ hotpatch lib + math-live demo).
+
+---
+
+## Execution note part 4 (2026-09-23): method-call-counter finished
+
+The last unfinished prototype is now a full agent. Design pivot vs. the old
+prototype draft: no template-code patching (the old idea — overwrite the first
+instructions of the generated interpreter entry — would have corrupted shared
+VM-generated code and need instruction relocation). Instead, the same
+payload (atomic counter bump + tail call) is delivered to a *per-method stub*
+owning a private JIT page address, via `Method*` surgery on
+`_from_interpreted_entry` **and** `_i2i_entry` (invoke* handlers read the
+former, JIT c2i adapters read the latter — on SapMachine 25 aarch64 both hold
+the same generic entry address, so the stub forwards to that one original).
+
+Key findings recorded in the agent README / header comments:
+
+- `_from_interpreted_entry == _i2i_entry` for normal methods on SapMachine 25
+  aarch64; single-slot patching of `_i2i_entry` alone intercepts nothing for
+  interpreted callers (verified empirically: counters stayed 0).
+- The forwarder stub clobbers only `x16/x17` (`rscratch1/2`, dead at every
+  call boundary) and uses ARMv8.1 LSE `stadd` — no locks, no allocation, fully
+  sanction-compliant for hot paths (AGENTS.md rule 8).
+- `Method::set_not_compilable` on targets keeps counting exact past compile
+  thresholds (compiled callers still reach the stub via c2i adapters); the NC
+  flag bits are reverted with the rest of the patch on VMDeath/OnUnload.
+
+Fleet: 24 → 24 agent dirs; the prototype slot in "Unfinished" is now empty.
+Wired into root `Makefile` AGENTS, `make check`, `tests/test_agents.py`
+(build list + behavioural test with exact-count assertions), `tests/run_tests.sh`,
+root `README.md` table. The `TIDY_EXCLUDE` carve-out (naked asm prototype)
+is gone — the finished agent is plain C++17 with verified instruction encodings.
+
