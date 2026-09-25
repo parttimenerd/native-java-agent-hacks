@@ -325,3 +325,25 @@ The category is empty for the first time: `method-call-counter` was finished
 
 Executing the one clean cut takes the fleet to 23 agent dirs. Doc fix applied in
 the same pass: `allocation-tracker` had no row in the root README table (now added).
+
+---
+
+## Execution note part 5 (2026-09-23): class-init-tracer cut
+
+Executed per the 5.2 recommendation: `experiments/class-init-tracer` deleted
+(`git rm -r`). The RegisterNatives→Java bridge pattern it was kept to
+demonstrate remains fully exercised by `method-call-counter` (and five other
+agents `RegisterNatives`-back agent APIs); loaded/prepared class counters were
+anchored as pure-JVMTI boilerplate, matching the part-2 precedent that cut its
+four sibling starters.
+
+References scrubbed: root `Makefile` AGENTS list, `tests/test_agents.py`
+(build list + behavioural test), `tests/run_tests.sh` harness block, root
+`README.md` table row. The historical plan doc
+(`docs/superpowers/plans/2026-09-16-hotpatch-refactor.md`) retains its
+references, consistent with parts 2/3 (it also references other long-deleted
+agents and is a snapshot, not documentation of current state).
+
+Fleet: 24 → 23 agent dirs (+ hotpatch lib + math-live demo). Verified after
+the cut: root `make check` all PASS (25 targets = 23 agents + hotpatch +
+root), pytest green.
