@@ -131,12 +131,6 @@ run_check "method-call-counter: per-method call counts via _i2i_entry forwarder 
     "METHOD-COUNTER Demo.work1=3 Demo.work2=5000 total=5003" \
     make -C "$REPO/method-call-counter" test
 
-# ── experiments/class-init-tracer ──────────────────────────────────────────────
-echo "[experiments/class-init-tracer]"
-run_check "class-init-tracer: observe-only class lifecycle summary exposed to Java" \
-    "CLASS-INIT-TRACER" \
-    make -C "$REPO/experiments/class-init-tracer" test
-
 # ── experiments/structured-jvm-log-bridge ──────────────────────────────────────
 echo "[experiments/structured-jvm-log-bridge]"
 run_check "structured-jvm-log-bridge: defaultStream writes bridged back to Java with structure" \

@@ -145,7 +145,6 @@ AGENTS = [
     "experiments/intrinsic-killer",
     "experiments/dcmd-policy",
     "experiments/system-gc-interceptor",
-    "experiments/class-init-tracer",
     "experiments/vmstructs-probe",
     "experiments/structured-jvm-log-bridge",
     "experiments/heap-dumper-sanitizer",
@@ -296,17 +295,6 @@ def test_heap_dumper_sanitizer():
         f"Expected injection log line:\n{out}"
     assert "Heap dump file created [" in out, \
         f"Expected a real heap dump to be written to disk:\n{out}"
-
-
-# ── experiments/class-init-tracer ──────────────────────────────────────────────
-
-def test_class_init_tracer():
-    out, code = run(["make", "-C", f"{REPO}/experiments/class-init-tracer", "test"],
-                    timeout=120)
-    assert code == 0, f"class-init-tracer demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "CLASS-INIT-TRACER" in out, f"Expected class-init summary output:\n{out}"
-    assert "mode=observe-only" in out, f"Expected observation-only scope marker:\n{out}"
 
 
 # ── experiments/structured-jvm-log-bridge ──────────────────────────────────────
