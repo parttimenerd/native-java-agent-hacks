@@ -2,9 +2,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * dcmd-policy demo: drive four policies in one JVM and verify each counter.
- * Agent options (set by the Makefile):
- *   system_gc=rate-limit:4000,heap_dump=refuse,jfr_start=refuse,thread_dump_to_file=audit
+ * dcmd-policy demo, two scenarios selected via program arg (one JVM each):
+ *
+ *  main  (system_gc=rate-limit:2000,heap_dump=refuse,jfr_start=refuse,thread_dump_to_file=audit)
+ *        — rate-limit blocks a repeat GC.run, then the window expires and the
+ *          next GC.run is allowed again; heap dump and JFR.start are refused;
+ *          Thread.dump_to_file is audited and still writes its file.
+ *
+ *  jfr   (thread_dump=refuse,jfr_start=rate-limit:60000)
+ *        — Thread.print is refused; JFR lifecycle: first JFR.start allowed,
+ *          repeat inside the window blocked, unconfigured JFR.stop flows through.
  */
 public class Demo {
 
@@ -23,9 +30,12 @@ public class Demo {
         return reply.strip();
     }
 
-    public static void main(String[] args) throws Exception {
-        System.out.println("dcmd-policy demo");
+    private static boolean check(boolean cond, String label) {
+        System.out.println((cond ? "ok   " : "FAIL ") + label);
+        return cond;
+    }
 
+    private static boolean scenarioMain() throws Exception {
         Path hprof = Path.of("/tmp/dcmd-policy-demo.hprof");
         Path threads = Path.of("/tmp/dcmd-policy-demo-threads.txt");
         Files.deleteIfExists(hprof);
@@ -33,40 +43,70 @@ public class Demo {
 
         boolean ok = true;
 
-        // 1) rate-limit: two GC.run calls inside a 4000 ms window → 1 allowed, 1 blocked
+        // rate-limit window: two rapid GC.run, then one after the 2000 ms window
         jcmd("GC.run");
+        jcmd("GC.run");
+        Thread.sleep(2600);
         jcmd("GC.run");
 
-        // 2) refuse: GC.heap_dump must not produce the file
         jcmd("GC.heap_dump", hprof.toString());
         Thread.sleep(1000);
-        boolean hprofExists = Files.exists(hprof);
-        System.out.println("heap dump file exists after refused request: " + hprofExists);
-        if (hprofExists) ok = false;
+        ok &= check(!Files.exists(hprof), "refused GC.heap_dump wrote no file");
 
-        // 3) refuse: JFR.start must not start a recording
         jcmd("JFR.start");
 
-        // 4) audit: Thread.dump_to_file still produces the file
         jcmd("Thread.dump_to_file", threads.toString());
         Thread.sleep(500);
-        boolean threadsExists = Files.exists(threads);
-        System.out.println("thread dump file exists after audited request: " + threadsExists);
-        if (!threadsExists) ok = false;
+        ok &= check(Files.exists(threads), "audited Thread.dump_to_file wrote its file");
 
-        // delay-then-summary: jcmd calls are async across the socket barrier
-        Thread.sleep(500);
         String summary = policySummary();
         System.out.println(summary);
-        Thread.sleep(3000); // let the rate-limit window expire (no further calls)
+        ok &= check(summary.contains("system_gc=2/1"), "GC.run allowed,blocked,allowed again");
+        ok &= check(summary.contains("heap_dump=0/1"), "heap_dump refused");
+        ok &= check(summary.contains("jfr_start=0/1"), "jfr_start refused");
+        ok &= check(summary.contains("thread_dump_to_file=1/0"), "thread_dump_to_file audited");
+        ok &= check(summary.contains("allowed=3 blocked=3"), "totals");
+        return ok;
+    }
 
-        boolean expect = summary.contains("system_gc=1/1")
-                && summary.contains("heap_dump=0/1")
-                && summary.contains("jfr_start=0/1")
-                && summary.contains("thread_dump_to_file=1/0")
-                && summary.contains("allowed=2 blocked=3");
-        if (!expect) ok = false;
+    private static boolean scenarioJfr() throws Exception {
+        boolean ok = true;
 
+        jcmd("Thread.print");
+        jcmd("Thread.print");
+
+        jcmd("JFR.start", "name=dcmdPolicyDemo", "settings=default", "duration=5s");
+        jcmd("JFR.start", "name=dcmdPolicyDemo2", "settings=default", "duration=5s");
+
+        String recs = jcmd("JFR.check");
+        System.out.println("JFR.check reply: " + (recs.isEmpty() ? "<empty>" : recs));
+        ok &= check(recs.contains("dcmdPolicyDemo"), "first JFR.start created a recording");
+        ok &= check(!recs.contains("dcmdPolicyDemo2"), "second JFR.start inside window blocked");
+
+        jcmd("JFR.stop", "name=dcmdPolicyDemo"); // unconfigured command — must flow through
+
+        String summary = policySummary();
+        System.out.println(summary);
+        // JFR's 'default' settings enable the periodic jdk.ThreadDump event, so a running
+        // recording issues INTERNAL Thread.print dcmds which our policy refuses as well.
+        long tdBlocked = Long.parseLong(
+                summary.replaceAll(".*thread_dump=0/(\\d+).*", "$1"));
+        long totalBlocked = Long.parseLong(summary.replaceAll(".*blocked=(\\d+).*$", "$1"));
+        ok &= check(tdBlocked >= 2, "Thread.print refused (>=2: operator x2 + JFR-internal)");
+        ok &= check(summary.contains("jfr_start=1/1"), "JFR.start allowed once, blocked once");
+        ok &= check(summary.contains("allowed=1 blocked="), "totals present");
+        ok &= check(totalBlocked >= 3, "blocked total covers operator + internal requests");
+        return ok;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String scenario = args.length > 0 ? args[0] : "main";
+        System.out.println("dcmd-policy demo — scenario " + scenario);
+        boolean ok = switch (scenario) {
+            case "main" -> scenarioMain();
+            case "jfr" -> scenarioJfr();
+            default -> throw new IllegalArgumentException("unknown scenario: " + scenario);
+        };
         System.out.println();
         System.out.println(ok ? "DEMO-PASS" : "DEMO-FAIL");
         if (!ok) System.exit(1);

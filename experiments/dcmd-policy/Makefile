@@ -1,10 +1,11 @@
 include ../../common.mk
 
-TARGETS = libdcmd_policy.$(LIB_EXT)
+TARGETS = libdcmd_policy.$(LIB_EXT) Demo.class
 
-POLICY_OPTS = system_gc=rate-limit:4000,heap_dump=refuse,jfr_start=refuse,thread_dump_to_file=audit
+OPTS_MAIN = system_gc=rate-limit:2000,heap_dump=refuse,jfr_start=refuse,thread_dump_to_file=audit
+OPTS_JFR = thread_dump=refuse,jfr_start=rate-limit:60000
 
-all: $(TARGETS) Demo.class
+all: $(TARGETS)
 
 libdcmd_policy.$(LIB_EXT): dcmd_policy.cpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
@@ -13,17 +14,22 @@ libdcmd_policy.$(LIB_EXT): dcmd_policy.cpp
 Demo.class: Demo.java
 	javac Demo.java
 
-test: libdcmd_policy.$(LIB_EXT) Demo.class
-	@echo "=== dcmd-policy: $(POLICY_OPTS) ==="
-	java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(POLICY_OPTS) -cp . Demo 2>&1
+test: $(TARGETS)
+	@echo "=== dcmd-policy scenario main: $(OPTS_MAIN) ==="
+	java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_MAIN) -cp . Demo main 2>&1
+	@echo "=== dcmd-policy scenario jfr: $(OPTS_JFR) ==="
+	java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_JFR) -cp . Demo jfr 2>&1
 
-check: libdcmd_policy.$(LIB_EXT) Demo.class
-	@java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(POLICY_OPTS) -cp . Demo > /tmp/dcmd_policy_out.txt 2>&1 \
-	  || { cat /tmp/dcmd_policy_out.txt; echo "FAIL: dcmd-policy (demo exit)"; exit 1; }
-	@grep -q "DEMO-PASS" /tmp/dcmd_policy_out.txt \
-	  && grep -q "DCMD-POLICY system_gc=1/1 heap_dump=0/1 thread_dump_to_file=1/0 jfr_start=0/1 allowed=2 blocked=3" /tmp/dcmd_policy_out.txt \
+check: $(TARGETS)
+	@java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_MAIN) -cp . Demo main > /tmp/dcmd_policy_main.txt 2>&1 \
+	  && java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_JFR) -cp . Demo jfr > /tmp/dcmd_policy_jfr.txt 2>&1 \
+	  || { cat /tmp/dcmd_policy_main.txt /tmp/dcmd_policy_jfr.txt; echo "FAIL: dcmd-policy (demo exit)"; exit 1; }
+	@grep -q "DEMO-PASS" /tmp/dcmd_policy_main.txt \
+	  && grep -q "system_gc=2/1" /tmp/dcmd_policy_main.txt \
+	  && grep -q "DEMO-PASS" /tmp/dcmd_policy_jfr.txt \
+	  && grep -q "jfr_start=1/1" /tmp/dcmd_policy_jfr.txt \
 	  && echo "PASS: dcmd-policy" \
-	  || { cat /tmp/dcmd_policy_out.txt; echo "FAIL: dcmd-policy"; exit 1; }
+	  || { cat /tmp/dcmd_policy_main.txt /tmp/dcmd_policy_jfr.txt; echo "FAIL: dcmd-policy"; exit 1; }
 
 clean:
-	rm -f $(TARGETS) Demo*.class
+	rm -f libdcmd_policy.$(LIB_EXT) Demo*.class

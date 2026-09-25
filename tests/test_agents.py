@@ -307,8 +307,13 @@ def test_structured_jvm_log_bridge():
 def test_dcmd_policy_enforces_all_modes():
     out, code = run(["make", "-C", f"{REPO}/experiments/dcmd-policy", "test"], timeout=180)
     assert code == 0, f"dcmd-policy demo failed:\n{out}"
-    assert "DEMO-PASS" in out, f"Expected DEMO-PASS:\n{out}"
-    assert "DCMD-POLICY" in out and "allowed=2 blocked=3" in out,         f"Expected per-command policy counters:\n{out}"
+    assert out.count("DEMO-PASS") == 2, f"Expected both scenarios to pass:\n{out}"
+    # scenario main: rate-limit window expiry proven (allowed,blocked,allowed-again)
+    assert "system_gc=2/1" in out and "allowed=3 blocked=3" in out, \
+        f"Expected scenario-main counters:\n{out}"
+    # scenario jfr: first JFR.start allowed, repeat blocked; the refused
+    # Thread.print policy also blocks JFR's internal periodic thread-dump dcmd
+    assert "jfr_start=1/1" in out, f"Expected scenario-jfr counters:\n{out}"
 
 
 # ── experiments/attach-audit ───────────────────────────────────────────────────

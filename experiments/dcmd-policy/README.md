@@ -17,12 +17,14 @@ and `explicit-gc-rate-limiter`.
 
 | `<name>` | jcmd command | Slot patched (when configured) |
 |---|---|---|
-| `system_gc` | `GC.run` | `SystemGCDCmd::execute` (slot 2) |
-| `heap_dump` | `GC.heap_dump` | `HeapDumpDCmd::execute` (slot 2) |
-| `thread_dump` | `Thread.print` | `ThreadDumpDCmd::execute` (slot 2) |
-| `thread_dump_to_file` | `Thread.dump_to_file` | `ThreadDumpToFileDCmd::execute` (slot 2) |
+| `system_gc` | `GC.run` | `SystemGCDCmd::execute` (slot 2 by descriptor) |
+| `heap_dump` | `GC.heap_dump` | `HeapDumpDCmd::execute` |
+| `thread_dump` | `Thread.print` | `ThreadDumpDCmd::execute` |
+| `thread_dump_to_file` | `Thread.dump_to_file` | `ThreadDumpToFileDCmd::execute` |
 | `jfr_start` | `JFR.start` | `JfrDCmd::execute` (inherited) |
+| `jfr_stop` | `JFR.stop` | `JfrDCmd::execute` (inherited) |
 | `jfr_dump` | `JFR.dump` | `JfrDCmd::execute` (inherited) |
+| `jfr_configure` | `JFR.configure` | `JfrConfigureFlightRecorderDCmd::execute` (own override) |
 
 Policies:
 
@@ -30,46 +32,62 @@ Policies:
 |---|---|
 | `allow` | forward, count only |
 | `audit` | forward, count, log `before`/`after` with request source (AttachAPI / MBean / Internal) |
-| `refuse` | count + log, never forward — the command has no side effects; jcmd still gets a reply |
-| `rate-limit:<ms>` | allow at most one execution per window (default 60000 ms); repeats inside the window are refused |
+| `refuse` | count + log, never forward — no side effects; jcmd still gets a reply |
+| `rate-limit[:<ms>]` | at most one execution per window (default 60000 ms); repeats refused |
+
+Parsing is strict: a typo like `refuse2` or an unknown command name is
+reported on stderr and **ignored** (fail-safe: never silently enforce or
+silently disable).
 
 **Commands not mentioned in the options are left completely untouched** — their
 vtable slots are not even patched.
 
-Example — production-paranoid profile:
+Production-paranoid profile:
 
 ```
--agentpath:libdcmd_policy=system_gc=rate-limit:60000,heap_dump=refuse,thread_dump_to_file=audit,jfr_start=refuse,jfr_dump=rate-limit:60000
+-agentpath:libdcmd_policy=system_gc=rate-limit:60000,heap_dump=refuse,thread_dump_to_file=audit,jfr_start=refuse,jfr_dump=rate-limit:60000,jfr_configure=audit
 ```
 
 ## Demo
 
-`make test` runs four policies in one JVM:
+`make test` runs two JVMs, each with its own policy set; both must print
+`DEMO-PASS` and are verified through native counter assertions:
 
-- `system_gc=rate-limit:4000` — two `jcmd GC.run` calls → one allowed, one blocked
-- `heap_dump=refuse` — `jcmd GC.heap_dump` → blocked, no HPROF file
-- `jfr_start=refuse` — `jcmd JFR.start` → blocked
-- `thread_dump_to_file=audit` — `jcmd Thread.dump_to_file` → forwarded, log line, file written
+**Scenario main** = `system_gc=rate-limit:2000,heap_dump=refuse,jfr_start=refuse,thread_dump_to_file=audit`
 
-The demo reads the native `policySummary()` counter line and asserts:
+- two rapid `jcmd GC.run` → one allowed, one blocked; a third call after the
+  2 s window expires is **allowed again**, proving window expiry:
+  `system_gc=2/1`
+- `jcmd GC.heap_dump file.hprof` → refused, no HPROF file (`heap_dump=0/1`)
+- `jcmd JFR.start` → refused (`jfr_start=0/1`)
+- `jcmd Thread.dump_to_file f.txt` → audited, forwarded, file written
+  (`thread_dump_to_file=1/0`)
+- totals: `allowed=3 blocked=3`
 
-```
-DCMD-POLICY system_gc=1/1 heap_dump=0/1 thread_dump_to_file=1/0 jfr_start=0/1 allowed=2 blocked=3
-```
+**Scenario jfr** = `thread_dump=refuse,jfr_start=rate-limit:60000`
 
-(`<command>=allowed/blocked`).
+- `jcmd Thread.print` x2 → refused (`thread_dump=0/(2+N)`)
+- first `jcmd JFR.start` → allowed (recording verified via `JFR.check`),
+  repeat inside the window → blocked (`jfr_start=1/1`)
+- unconfigured `jcmd JFR.stop` flows through untracked
 
 ## Design notes
 
 - All DCmd `execute()` implementations share the C++ signature
   `void execute(DCmdSource, JavaThread*)`, so a single templated replacement
   dispatches by `CommandIndex`; the X-macro table is the only place that names
-  commands, slots, and labels.
+  commands, config keys, dcmd labels and slots.
+- **Policies also govern internal dcmd callers.** JFR recordings with the
+  `default` settings issue `Thread.print` with `DCmdSource=Internal` for the
+  periodic `jdk.ThreadDump` event — a `thread_dump=refuse` policy blocks those
+  too (see scenario jfr counters). Policy scope is "any `execute()` of a
+  configured dcmd, regardless of source"; audit log lines carry the
+  `source=` field for attribution.
 - Counter state is per-command atomics only — no locking; safe from any attach
-  thread (repo rule 8: hot paths use atomics and `snprintf`/`fprintf(stderr)`
-  into stack buffers only).
-- All patches are reverted on `VMDeath` and `Agent_OnUnload` via the shared
-  `hp::AgentContext` cleanup path.
+  thread (repo rule 8: hot paths use atomics and stack-buffer formatting only).
+- Final counters are printed on stderr during VMDeath, and all patches are
+  reverted on `VMDeath` / `Agent_OnUnload` via the shared `hp::AgentContext`
+  cleanup path.
 
 Verified on: SapMachine 25, aarch64 macOS Sequoia.
 Category: 🛡️ Good-karma policy guard
