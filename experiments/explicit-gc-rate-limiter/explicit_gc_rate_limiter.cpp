@@ -23,15 +23,10 @@ static std::atomic<uint64_t> g_allowed{0};
 static std::atomic<uint64_t> g_blocked{0};
 static std::atomic<uint64_t> g_next_allowed_ms{0};
 static std::atomic<uint64_t> g_cooldown_ms{4000};
+static std::atomic<bool> g_cleanup_done{false};
 
-static uint64_t now_ms() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-}
-
-static const char* source_name(int s) {
-    switch (s) {
+static const char* source_name(int source) {
+    switch (source) {
     case 1:
         return "Internal";
     case 2:
@@ -41,6 +36,34 @@ static const char* source_name(int s) {
     default:
         return "Unknown";
     }
+}
+
+static uint64_t now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void configure_cooldown_ms(const char* options) {
+    if (!options) return;
+
+    const char* cooldown = strstr(options, "cooldown_ms=");
+    if (!cooldown) return;
+
+    cooldown += strlen("cooldown_ms=");
+    unsigned long long value = strtoull(cooldown, nullptr, 10);
+    if (value > 0) {
+        g_cooldown_ms.store((uint64_t)value, std::memory_order_relaxed);
+    }
+}
+
+static void cleanup_agent(const char* reason) {
+    if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
+
+    g_ctx.revert_all();
+    HP_INFO("explicit-gc-rate-limiter: patch reverted on %s (allowed=%llu blocked=%llu)", reason,
+            (unsigned long long)g_allowed.load(std::memory_order_relaxed),
+            (unsigned long long)g_blocked.load(std::memory_order_relaxed));
 }
 
 static void replacement_execute(void* self, int source, void* thread) {
@@ -96,20 +119,15 @@ static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
 }
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
-    g_ctx.revert_all();
-    HP_INFO("explicit-gc-rate-limiter: patch reverted on VMDeath (allowed=%llu blocked=%llu)",
-            (unsigned long long)g_allowed.load(), (unsigned long long)g_blocked.load());
+    cleanup_agent("VMDeath");
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    if (options) {
-        const char* p = strstr(options, "cooldown_ms=");
-        if (p) {
-            p += strlen("cooldown_ms=");
-            unsigned long long v = strtoull(p, nullptr, 10);
-            if (v > 0) g_cooldown_ms.store((uint64_t)v, std::memory_order_relaxed);
-        }
-    }
+    g_allowed.store(0, std::memory_order_relaxed);
+    g_blocked.store(0, std::memory_order_relaxed);
+    g_next_allowed_ms.store(0, std::memory_order_relaxed);
+    g_cleanup_done.store(false, std::memory_order_relaxed);
+    configure_cooldown_ms(options);
 
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
@@ -128,5 +146,5 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 }
 
 extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
-    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
+    cleanup_agent("Agent_OnUnload");
 }

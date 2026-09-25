@@ -22,8 +22,8 @@
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
 static hp::AgentContext g_ctx("heap-dump-policy-guard");
-static execute_fn_t g_orig = nullptr;
 static std::atomic<uint64_t> g_blocked{0};
+static std::atomic<bool> g_cleanup_done{false};
 static jvmtiEnv* g_jvmti = nullptr;
 
 static const char* source_name(int s) {
@@ -62,20 +62,26 @@ static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
     g_natives.on_class_prepare(jvmti, jni, klass);
 }
 
-static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+static void cleanup_agent(const char* reason) {
+    if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
+
     g_ctx.revert_all();
-    HP_INFO("heap-dump-policy-guard: patch reverted on VMDeath (%llu heap dumps refused)",
-            (unsigned long long)g_blocked.load());
+    HP_INFO("heap-dump-policy-guard: patch reverted on %s (%llu heap dumps refused)", reason,
+            (unsigned long long)g_blocked.load(std::memory_order_relaxed));
+}
+
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    cleanup_agent("VMDeath");
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
+    g_blocked.store(0, std::memory_order_relaxed);
+    g_cleanup_done.store(false, std::memory_order_relaxed);
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p = g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE, replacement_execute);
+    g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE, replacement_execute);
     if (!g_ctx.ok()) return JNI_ERR;
-    g_orig = p.orig;
-    (void)g_orig;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
@@ -87,5 +93,5 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 }
 
 extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
-    cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
+    cleanup_agent("Agent_OnUnload");
 }
