@@ -1,5 +1,5 @@
 AGENTS = gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
-	allocation-tracker \
+	allocation-tracker method-call-counter \
 	experiments/suspend-immunity experiments/intrinsic-killer \
 	experiments/exception-suppressor experiments/jit-logger experiments/thread-dump-spy \
 	experiments/jfr-throttle-override experiments/memory-pool-faker \
@@ -60,13 +60,8 @@ FMT_FILES := $(sort $(wildcard $(shell git ls-files '*.cpp' '*.cc' '*.h' '*.hpp'
 
 # clang-tidy runs on translation units only; headers are analyzed through the
 # TUs that include them (HeaderFilterRegex in .clang-tidy keeps repo headers
-# in scope). Excluded:
-#   method-call-counter/method_call_counter.cpp - standalone demo with no build
-#   target; its naked-function trampoline mixes asm with a C++ statement, which
-#   Apple Clang accepts but upstream clang (= clang-tidy) rejects with a hard
-#   error.
-TIDY_EXCLUDE := method-call-counter/method_call_counter.cpp
-TIDY_FILES := $(filter-out $(TIDY_EXCLUDE),$(sort $(wildcard $(shell git ls-files '*.cpp' '*.cc'))))
+# in scope).
+TIDY_FILES := $(sort $(wildcard $(shell git ls-files '*.cpp' '*.cc')))
 
 # doctest headers exist only after a hotpatch CMake configure (FetchContent):
 # hotpatch/build/_deps (CI) or hotpatch/build-local/_deps (local).

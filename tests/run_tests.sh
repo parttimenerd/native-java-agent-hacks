@@ -125,6 +125,12 @@ run_check "system-gc-interceptor: System.gc and Runtime.gc intercepted via Metho
     "SYSTEM-GC-INTERCEPTOR systemCalls=1 runtimeCalls=1" \
     make -C "$REPO/experiments/system-gc-interceptor" test
 
+# ── method-call-counter ────────────────────────────────────────────────────────
+echo "[method-call-counter]"
+run_check "method-call-counter: per-method call counts via _i2i_entry forwarder stubs" \
+    "METHOD-COUNTER Demo.work1=3 Demo.work2=5000 total=5003" \
+    make -C "$REPO/method-call-counter" test
+
 # ── experiments/class-init-tracer ──────────────────────────────────────────────
 echo "[experiments/class-init-tracer]"
 run_check "class-init-tracer: observe-only class lifecycle summary exposed to Java" \
