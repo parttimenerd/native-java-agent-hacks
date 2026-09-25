@@ -33,33 +33,67 @@
 
 using execute_fn_t = void (*)(void* self, int source, void* thread);
 
+#define ATTACH_AUDIT_COMMANDS(X)                                                                   \
+    X(GC_RUN, "GC.run", "gcRun", SYSTEMGC_DCMD_EXECUTE)                                            \
+    X(GC_HEAP_DUMP, "GC.heap_dump", "heapDump", HEAPDUMP_DCMD_EXECUTE)                             \
+    X(THREAD_PRINT, "Thread.print", "threadPrint", THREADDUMP_DCMD_EXECUTE)                        \
+    X(THREAD_DUMP_TO_FILE, "Thread.dump_to_file", "threadDumpToFile",                              \
+      THREADDUMP_TO_FILE_DCMD_EXECUTE)                                                             \
+    X(JFR_START, "JFR.start", "jfrStart", JFR_START_DCMD_EXECUTE)                                  \
+    X(JFR_CONFIGURE, "JFR.configure", "jfrConfigure", JFR_CONFIGURE_DCMD_EXECUTE)                  \
+    X(JFR_DUMP, "JFR.dump", "jfrDump", JFR_DUMP_DCMD_EXECUTE)                                      \
+    X(JFR_STOP, "JFR.stop", "jfrStop", JFR_STOP_DCMD_EXECUTE)
+
 enum CommandIndex {
-    CMD_GC_RUN = 0,
-    CMD_GC_HEAP_DUMP,
-    CMD_THREAD_PRINT,
-    CMD_THREAD_DUMP_TO_FILE,
-    CMD_JFR_START,
-    CMD_JFR_CONFIGURE,
-    CMD_JFR_DUMP,
-    CMD_JFR_STOP,
-    CMD_COUNT
+#define ATTACH_AUDIT_ENUM(enum_name, label, summary_key, slot) CMD_##enum_name,
+    ATTACH_AUDIT_COMMANDS(ATTACH_AUDIT_ENUM)
+#undef ATTACH_AUDIT_ENUM
+        CMD_COUNT
 };
 
 static hp::AgentContext g_ctx("attach-audit");
 static jvmtiEnv* g_jvmti = nullptr;
 
-static execute_fn_t g_orig_gc_run = nullptr;
-static execute_fn_t g_orig_gc_heap_dump = nullptr;
-static execute_fn_t g_orig_thread_print = nullptr;
-static execute_fn_t g_orig_thread_dump_to_file = nullptr;
-static execute_fn_t g_orig_jfr_start = nullptr;
-static execute_fn_t g_orig_jfr_configure = nullptr;
-static execute_fn_t g_orig_jfr_dump = nullptr;
-static execute_fn_t g_orig_jfr_stop = nullptr;
+static execute_fn_t g_orig[CMD_COUNT] = {};
 
 static std::atomic<uint64_t> g_total{0};
 static std::atomic<uint64_t> g_by_command[CMD_COUNT];
 static std::atomic<uint64_t> g_by_source[3];
+static std::atomic<bool> g_cleanup_done{false};
+
+struct CommandBindingSpec {
+    const char* label;
+    const char* summary_key;
+    const hp::SlotSpec* slot;
+    execute_fn_t replacement;
+};
+
+static void audit_and_forward(CommandIndex cmd, execute_fn_t orig, void* self, int source,
+                              void* thread);
+
+template <CommandIndex Command>
+static void replacement_command(void* self, int source, void* thread) {
+    audit_and_forward(Command, g_orig[Command], self, source, thread);
+}
+
+#define ATTACH_AUDIT_REPLACEMENT(enum_name, label, summary_key, slot)                              \
+    static void replacement_##enum_name(void* self, int source, void* thread) {                    \
+        replacement_command<CMD_##enum_name>(self, source, thread);                                \
+    }
+
+ATTACH_AUDIT_COMMANDS(ATTACH_AUDIT_REPLACEMENT)
+
+#undef ATTACH_AUDIT_REPLACEMENT
+
+static const CommandBindingSpec kCommandBindings[] = {
+#define ATTACH_AUDIT_BINDING(enum_name, label, summary_key, slot)                                  \
+    {label, summary_key, &slot, replacement_##enum_name},
+    ATTACH_AUDIT_COMMANDS(ATTACH_AUDIT_BINDING)
+#undef ATTACH_AUDIT_BINDING
+};
+
+static_assert(sizeof(kCommandBindings) / sizeof(kCommandBindings[0]) == CMD_COUNT,
+              "attach-audit command binding table must match CommandIndex enum");
 
 static const char* source_name(int s) {
     switch (s) {
@@ -88,26 +122,8 @@ static int source_index(int s) {
 }
 
 static const char* command_name(CommandIndex c) {
-    switch (c) {
-    case CMD_GC_RUN:
-        return "GC.run";
-    case CMD_GC_HEAP_DUMP:
-        return "GC.heap_dump";
-    case CMD_THREAD_PRINT:
-        return "Thread.print";
-    case CMD_THREAD_DUMP_TO_FILE:
-        return "Thread.dump_to_file";
-    case CMD_JFR_START:
-        return "JFR.start";
-    case CMD_JFR_CONFIGURE:
-        return "JFR.configure";
-    case CMD_JFR_DUMP:
-        return "JFR.dump";
-    case CMD_JFR_STOP:
-        return "JFR.stop";
-    default:
-        return "unknown";
-    }
+    if (c < 0 || c >= CMD_COUNT) return "unknown";
+    return kCommandBindings[c].label;
 }
 
 static void audit_and_forward(CommandIndex cmd, execute_fn_t orig, void* self, int source,
@@ -124,50 +140,47 @@ static void audit_and_forward(CommandIndex cmd, execute_fn_t orig, void* self, i
                  (unsigned long long)seq, command_name(cmd), source_name(source), source);
 }
 
-static void replacement_gc_run(void* self, int source, void* thread) {
-    audit_and_forward(CMD_GC_RUN, g_orig_gc_run, self, source, thread);
+static bool install_patch(const CommandBindingSpec& binding, CommandIndex command) {
+    auto& patch = g_ctx.patch_vtable<execute_fn_t>(*binding.slot, binding.replacement);
+    if (!g_ctx.ok()) {
+        HP_ERR("attach-audit: failed to patch %s", binding.label);
+        return false;
+    }
+    g_orig[command] = patch.orig;
+    return true;
 }
-static void replacement_gc_heap_dump(void* self, int source, void* thread) {
-    audit_and_forward(CMD_GC_HEAP_DUMP, g_orig_gc_heap_dump, self, source, thread);
-}
-static void replacement_thread_print(void* self, int source, void* thread) {
-    audit_and_forward(CMD_THREAD_PRINT, g_orig_thread_print, self, source, thread);
-}
-static void replacement_thread_dump_to_file(void* self, int source, void* thread) {
-    audit_and_forward(CMD_THREAD_DUMP_TO_FILE, g_orig_thread_dump_to_file, self, source, thread);
-}
-static void replacement_jfr_start(void* self, int source, void* thread) {
-    audit_and_forward(CMD_JFR_START, g_orig_jfr_start, self, source, thread);
-}
-static void replacement_jfr_configure(void* self, int source, void* thread) {
-    audit_and_forward(CMD_JFR_CONFIGURE, g_orig_jfr_configure, self, source, thread);
-}
-static void replacement_jfr_dump(void* self, int source, void* thread) {
-    audit_and_forward(CMD_JFR_DUMP, g_orig_jfr_dump, self, source, thread);
-}
-static void replacement_jfr_stop(void* self, int source, void* thread) {
-    audit_and_forward(CMD_JFR_STOP, g_orig_jfr_stop, self, source, thread);
+
+static bool install_patches(const CommandBindingSpec* bindings, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!install_patch(bindings[i], static_cast<CommandIndex>(i))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static jstring JNICALL n_audit_summary(JNIEnv* env, jclass) {
     char buf[512];
-    std::snprintf(
-        buf, sizeof(buf),
-        "ATTACH-AUDIT total=%llu gcRun=%llu heapDump=%llu threadPrint=%llu threadDumpToFile=%llu "
-        "jfrStart=%llu jfrConfigure=%llu jfrDump=%llu jfrStop=%llu internal=%llu attach=%llu "
-        "mbean=%llu",
-        (unsigned long long)g_total.load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_GC_RUN].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_GC_HEAP_DUMP].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_THREAD_PRINT].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_THREAD_DUMP_TO_FILE].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_JFR_START].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_JFR_CONFIGURE].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_JFR_DUMP].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_command[CMD_JFR_STOP].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_source[0].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_source[1].load(std::memory_order_relaxed),
-        (unsigned long long)g_by_source[2].load(std::memory_order_relaxed));
+    int offset = std::snprintf(buf, sizeof(buf), "ATTACH-AUDIT total=%llu",
+                               (unsigned long long)g_total.load(std::memory_order_relaxed));
+    if (offset < 0 || offset >= static_cast<int>(sizeof(buf))) {
+        return env->NewStringUTF("ATTACH-AUDIT format-error");
+    }
+    for (int i = 0; i < CMD_COUNT; ++i) {
+        int written =
+            std::snprintf(buf + offset, sizeof(buf) - static_cast<size_t>(offset), " %s=%llu",
+                          kCommandBindings[i].summary_key,
+                          (unsigned long long)g_by_command[i].load(std::memory_order_relaxed));
+        if (written < 0 || written >= static_cast<int>(sizeof(buf) - static_cast<size_t>(offset))) {
+            return env->NewStringUTF("ATTACH-AUDIT format-error");
+        }
+        offset += written;
+    }
+    std::snprintf(buf + offset, sizeof(buf) - static_cast<size_t>(offset),
+                  " internal=%llu attach=%llu mbean=%llu",
+                  (unsigned long long)g_by_source[0].load(std::memory_order_relaxed),
+                  (unsigned long long)g_by_source[1].load(std::memory_order_relaxed),
+                  (unsigned long long)g_by_source[2].load(std::memory_order_relaxed));
     return env->NewStringUTF(buf);
 }
 
@@ -184,53 +197,27 @@ static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
 }
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
     g_ctx.revert_all();
     HP_INFO("attach-audit: reverted all patches on VMDeath (total=%llu)",
             (unsigned long long)g_total.load(std::memory_order_relaxed));
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
+    g_total.store(0, std::memory_order_relaxed);
+    g_cleanup_done.store(false, std::memory_order_relaxed);
     for (int i = 0; i < CMD_COUNT; i++)
         g_by_command[i].store(0, std::memory_order_relaxed);
     for (int i = 0; i < 3; i++)
         g_by_source[i].store(0, std::memory_order_relaxed);
+    for (int i = 0; i < CMD_COUNT; i++)
+        g_orig[i] = nullptr;
 
     hp::g_log_level = hp::parse_log_level(options);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
-    auto& p0 = g_ctx.patch_vtable<execute_fn_t>(SYSTEMGC_DCMD_EXECUTE, replacement_gc_run);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_gc_run = p0.orig;
-
-    auto& p1 = g_ctx.patch_vtable<execute_fn_t>(HEAPDUMP_DCMD_EXECUTE, replacement_gc_heap_dump);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_gc_heap_dump = p1.orig;
-
-    auto& p2 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_DCMD_EXECUTE, replacement_thread_print);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_thread_print = p2.orig;
-
-    auto& p3 = g_ctx.patch_vtable<execute_fn_t>(THREADDUMP_TO_FILE_DCMD_EXECUTE,
-                                                replacement_thread_dump_to_file);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_thread_dump_to_file = p3.orig;
-
-    auto& p4 = g_ctx.patch_vtable<execute_fn_t>(JFR_START_DCMD_EXECUTE, replacement_jfr_start);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_jfr_start = p4.orig;
-
-    auto& p5 =
-        g_ctx.patch_vtable<execute_fn_t>(JFR_CONFIGURE_DCMD_EXECUTE, replacement_jfr_configure);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_jfr_configure = p5.orig;
-
-    auto& p6 = g_ctx.patch_vtable<execute_fn_t>(JFR_DUMP_DCMD_EXECUTE, replacement_jfr_dump);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_jfr_dump = p6.orig;
-
-    auto& p7 = g_ctx.patch_vtable<execute_fn_t>(JFR_STOP_DCMD_EXECUTE, replacement_jfr_stop);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig_jfr_stop = p7.orig;
+    if (!install_patches(kCommandBindings, sizeof(kCommandBindings) / sizeof(kCommandBindings[0])))
+        return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
