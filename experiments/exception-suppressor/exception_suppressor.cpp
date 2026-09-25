@@ -21,6 +21,7 @@
 
 #include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 #include <atomic>
@@ -71,8 +72,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
-    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::setup_events(jvmti, "exception-suppressor", cbs, {JVMTI_EVENT_VM_DEATH}))
+        return JNI_ERR;
 
     HP_INFO("exception-suppressor: AsyncExceptionHandshake::do_thread patched (runtime-resolved)");
     HP_INFO("exception-suppressor: all async exceptions (ThreadDeath, OOM, JVMTI inject) will be "

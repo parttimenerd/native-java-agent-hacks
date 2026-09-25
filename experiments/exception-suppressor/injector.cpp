@@ -15,6 +15,8 @@
 
 #include <jvmti.h>
 #include <jni.h>
+#include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include <pthread.h>
 #include <unistd.h>
 #include <cstdio>
@@ -110,8 +112,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* /*options*/, void*) {
 
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = cb_vm_init;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
+    if (!hp::setup_events(g_jvmti, "injector", cbs, {JVMTI_EVENT_VM_INIT})) return JNI_ERR;
     return 0;
 }
 

@@ -370,9 +370,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
     cbs.ClassPrepare = cb_class_prepare;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+    if (!hp::setup_events(g_jvmti, "dcmd-policy", cbs,
+                          {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+        return JNI_ERR;
 
     return JNI_OK;
 }

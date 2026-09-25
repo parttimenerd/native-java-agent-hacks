@@ -29,6 +29,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -340,16 +341,15 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     jvmtiCapabilities caps{};
     caps.can_generate_all_class_hook_events = 1;
-    g_jvmti->AddCapabilities(&caps);
+    if (!hp::add_capabilities(g_jvmti, "jit-suppressor", &caps)) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = on_vm_init;
     cbs.VMDeath = on_vm_death;
     cbs.ClassPrepare = on_class_prepare;
-    g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
+    if (!hp::setup_events(g_jvmti, "jit-suppressor", cbs,
+                          {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+        return JNI_ERR;
 
     HP_INFO("jit-suppressor: agent loaded");
     return JNI_OK;

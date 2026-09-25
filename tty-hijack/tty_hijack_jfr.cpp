@@ -36,6 +36,7 @@
 #include <jvmti.h>
 #include <jni.h>
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #include <cstdio>
@@ -500,9 +501,9 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
-    jvmti2->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti2->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    jvmti2->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::setup_events(jvmti2, "tty-hijack-jfr", cbs,
+                          {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
+        return JNI_ERR;
 
     HP_INFO("tty-hijack-jfr: loaded (buffering writes until VMInit)");
     return JNI_OK;

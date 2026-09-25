@@ -106,6 +106,20 @@ query, so `"__Z…"` and `"_Z…"` are different probes on some platforms.
 A pytest gate (`test_agents.py`) scans for raw symbol literals outside
 `HP_MANGLE`/`HP_CSYM` declarations.
 
+### 10. Checked JVMTI lifecycle glue
+
+Agents must not call `SetEventCallbacks`, `SetEventNotificationMode`, or
+`AddCapabilities` directly and drop the return value — a silently denied
+capability or event turns the agent into a silent no-op. Route them through
+the checked wrappers in `hotpatch/hotpatch_jni.h`:
+`hp::add_capabilities()`, `hp::set_event_callbacks()`, `hp::enable_events()`,
+`hp::setup_events()` (callbacks + events in one call). Each logs
+`<agent>: <what> failed: JVMTI_ERROR_<name>` and returns `false` so
+`Agent_OnLoad` can bail with `JNI_ERR`. A pytest gate
+(`test_event_glue_goes_through_checked_helpers` in `test_agents.py`) scans for
+raw calls outside the wrappers (only documented special cases are exempted,
+e.g. `npe_hijack` mode 1, which logs the raw error codes deliberately).
+
 ---
 
 ## Platform and version rules

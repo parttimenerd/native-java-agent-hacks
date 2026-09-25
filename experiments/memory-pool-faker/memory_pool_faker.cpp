@@ -9,6 +9,7 @@
 
 #include <jvmti.h>
 #include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 #include <atomic>
@@ -87,8 +88,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
-    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::setup_events(jvmti, "memory-pool-faker", cbs, {JVMTI_EVENT_VM_DEATH})) return JNI_ERR;
 
     HP_INFO("memory-pool-faker: G1EdenPool::get_memory_usage patched at slot %d", slot);
     HP_INFO("memory-pool-faker: Eden memory stats will be deflated by 100x");

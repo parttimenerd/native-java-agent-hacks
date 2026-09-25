@@ -26,6 +26,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -230,11 +231,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     cb.VMDeath = on_vm_death;
     cb.ThreadStart = on_thread_start;
     cb.ThreadEnd = on_thread_end;
-    g_jvmti->SetEventCallbacks(&cb, sizeof(cb));
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
-    g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END, nullptr);
+    if (!hp::setup_events(g_jvmti, "thread-namer", cb,
+                          {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_THREAD_START,
+                           JVMTI_EVENT_THREAD_END}))
+        return JNI_ERR;
 
     HP_INFO("loaded (target=%s)", g_target ? g_target : "ALL");
     return JNI_OK;
