@@ -32,3 +32,13 @@ CXXFLAGS = -std=c++17 -O1 $(PLATFORM_CFLAGS) -Wall \
            -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) \
            -I$(REPO_ROOT)
 LDFLAGS  = $(LIB_FLAGS)
+
+# HP_TMP_ROOT(<agent>) — mint a scratch-file path prefix unique to this make
+# invocation. pytest and run_tests.sh run `make test` concurrently in the gate
+# sweep; agents that assert on captured demo output via FIXED /tmp file names
+# interleave into one another's files and flake.  `mktemp -u` only mints a
+# name (no file is created), so referencing the prefix in non-test goals is
+# harmless.  Simple-expand it once per agent Makefile:
+#     HP_TMP := $(call HP_TMP_ROOT,suspend-immunity)
+# then write test logs/dumps to "$(HP_TMP).out" etc.
+HP_TMP_ROOT = $(shell mktemp -u /tmp/hp-$(1).XXXXXXXX)

@@ -1,5 +1,10 @@
 include ../../common.mk
 
+# Collision-free scratch prefix for this agent's test outputs
+# (see HP_TMP_ROOT in common.mk): concurrent pytest/run_tests.sh runs
+# must not share fixed /tmp assertion files.
+HP_TMP := $(call HP_TMP_ROOT,intrinsic-killer)
+
 TARGETS = libintrinsic_killer.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
@@ -17,8 +22,8 @@ test: libintrinsic_killer.$(LIB_EXT) Demo.class
 
 check: libintrinsic_killer.$(LIB_EXT) Demo.class
 	@java -agentpath:$(CURDIR)/libintrinsic_killer.$(LIB_EXT) -XX:CompileThreshold=2000 -cp . Demo 2>&1 \
-	  | tee /tmp/intrinsic_killer_out.txt | grep -q "DEMO-PASS" \
-	  && grep -q "denied intrinsic" /tmp/intrinsic_killer_out.txt \
+	  | tee $(HP_TMP).out | grep -q "DEMO-PASS" \
+	  && grep -q "denied intrinsic" $(HP_TMP).out \
 	  && echo "PASS: intrinsic-killer" \
 	  || { echo "FAIL: intrinsic-killer"; exit 1; }
 
@@ -30,4 +35,4 @@ Baseline.class: Baseline.java
 	javac Baseline.java
 
 clean:
-	rm -f $(TARGETS) Demo*.class Baseline*.class
+	rm -f $(TARGETS) Demo*.class Baseline*.class /tmp/intrinsic_killer_out.txt /tmp/hp-intrinsic-killer.*

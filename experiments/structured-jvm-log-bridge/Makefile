@@ -1,5 +1,10 @@
 include ../../common.mk
 
+# Collision-free scratch prefix for this agent's test outputs
+# (see HP_TMP_ROOT in common.mk): concurrent pytest/run_tests.sh runs
+# must not share fixed /tmp assertion files.
+HP_TMP := $(call HP_TMP_ROOT,structured-jvm-log-bridge)
+
 TARGETS = libstructured_jvm_log_bridge.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
@@ -22,12 +27,12 @@ check: libstructured_jvm_log_bridge.$(LIB_EXT) Demo.class
 	@java -agentpath:$(CURDIR)/libstructured_jvm_log_bridge.$(LIB_EXT) \
 	      -Xlog:gc=info:stderr \
 	      -XX:+PrintCompilation \
-	      -cp . Demo > /tmp/sjlb_out.txt 2>&1 \
-	  || { cat /tmp/sjlb_out.txt; echo "FAIL: structured-jvm-log-bridge (demo exit)"; exit 1; }
-	@grep -q "DEMO-PASS" /tmp/sjlb_out.txt \
-	  && grep -q "STRUCTURED-JVM-LOG-BRIDGE" /tmp/sjlb_out.txt \
+	      -cp . Demo > $(HP_TMP).out 2>&1 \
+	  || { cat $(HP_TMP).out; echo "FAIL: structured-jvm-log-bridge (demo exit)"; exit 1; }
+	@grep -q "DEMO-PASS" $(HP_TMP).out \
+	  && grep -q "STRUCTURED-JVM-LOG-BRIDGE" $(HP_TMP).out \
 	  && echo "PASS: structured-jvm-log-bridge" \
-	  || { cat /tmp/sjlb_out.txt; echo "FAIL: structured-jvm-log-bridge"; exit 1; }
+	  || { cat $(HP_TMP).out; echo "FAIL: structured-jvm-log-bridge"; exit 1; }
 
 clean:
-	rm -f $(TARGETS) Demo.class
+	rm -f $(TARGETS) Demo.class /tmp/sjlb_out.txt /tmp/hp-structured-jvm-log-bridge.*

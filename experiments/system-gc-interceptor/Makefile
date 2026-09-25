@@ -1,5 +1,10 @@
 include ../../common.mk
 
+# Collision-free scratch prefix for this agent's test outputs
+# (see HP_TMP_ROOT in common.mk): concurrent pytest/run_tests.sh runs
+# must not share fixed /tmp assertion files.
+HP_TMP := $(call HP_TMP_ROOT,system-gc-interceptor)
+
 TARGETS = libsystem_gc_interceptor.$(LIB_EXT)
 
 all: $(TARGETS) Demo.class
@@ -16,12 +21,12 @@ test: libsystem_gc_interceptor.$(LIB_EXT) Demo.class
 	java -Xint -agentpath:$(CURDIR)/libsystem_gc_interceptor.$(LIB_EXT) -cp . Demo 2>&1
 
 check: libsystem_gc_interceptor.$(LIB_EXT) Demo.class
-	@java -Xint -agentpath:$(CURDIR)/libsystem_gc_interceptor.$(LIB_EXT) -cp . Demo > /tmp/sgi_out.txt 2>&1 \
-	  || { cat /tmp/sgi_out.txt; echo "FAIL: system-gc-interceptor (demo exit)"; exit 1; }
-	@grep -q "DEMO-PASS" /tmp/sgi_out.txt \
-	  && grep -q "SYSTEM-GC-INTERCEPTOR systemCalls=1 runtimeCalls=1" /tmp/sgi_out.txt \
+	@java -Xint -agentpath:$(CURDIR)/libsystem_gc_interceptor.$(LIB_EXT) -cp . Demo > $(HP_TMP).out 2>&1 \
+	  || { cat $(HP_TMP).out; echo "FAIL: system-gc-interceptor (demo exit)"; exit 1; }
+	@grep -q "DEMO-PASS" $(HP_TMP).out \
+	  && grep -q "SYSTEM-GC-INTERCEPTOR systemCalls=1 runtimeCalls=1" $(HP_TMP).out \
 	  && echo "PASS: system-gc-interceptor" \
-	  || { cat /tmp/sgi_out.txt; echo "FAIL: system-gc-interceptor"; exit 1; }
+	  || { cat $(HP_TMP).out; echo "FAIL: system-gc-interceptor"; exit 1; }
 
 clean:
-	rm -f $(TARGETS) Demo.class
+	rm -f $(TARGETS) Demo.class /tmp/sgi_out.txt /tmp/hp-system-gc-interceptor.*

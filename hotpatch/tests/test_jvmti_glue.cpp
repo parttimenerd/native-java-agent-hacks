@@ -18,10 +18,36 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef HP_USE_SPDLOG
+#include <memory>
+#include <sstream>
+#include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
+#endif
+
 namespace {
 
-// Redirect stderr while fn runs; return everything fn wrote there.
-std::string capture_stderr(const std::function<void()>& fn) {
+// Capture everything fn writes to the HP_ERR/HP_* channels, on BOTH logging
+// backends: the fprintf backend writes to fd 2 (redirect it to a temp file);
+// the spdlog backend routes through the "hotpatch" named logger (swap in an
+// ostream sink, mirroring test_logging.cpp).  printf-style verbs interpolate
+// on both backends thanks to hp::format_printf (see hotpatch.h).
+std::string capture_hp_log(const std::function<void()>& fn) {
+#ifdef HP_USE_SPDLOG
+    auto original = spdlog::get("hotpatch");
+    if (original) spdlog::drop("hotpatch");
+    std::ostringstream oss;
+    auto logger = std::make_shared<spdlog::logger>(
+        "hotpatch", std::make_shared<spdlog::sinks::ostream_sink_mt>(oss));
+    logger->set_pattern("%v");
+    logger->set_level(spdlog::level::trace);
+    spdlog::register_logger(logger);
+    fn();
+    logger->flush();
+    spdlog::drop("hotpatch");
+    if (original) spdlog::register_logger(original);
+    return oss.str();
+#else
     std::fflush(stderr);
     char tmpl[] = "/tmp/hp_glue_stderr_XXXXXX";
     int tmp_fd = mkstemp(tmpl);
@@ -41,7 +67,11 @@ std::string capture_stderr(const std::function<void()>& fn) {
     close(tmp_fd);
     unlink(tmpl);
     return out;
+#endif
 }
+
+// Assert captured log output contains a substring (same text on both backends).
+#define want_log(log, sub) CHECK((log).find(sub) != std::string::npos)
 
 // Fake JVMTI environment: real struct layout from jvmti.h, with only the
 // slots the glue uses populated. Forwarding stubs record calls/results on the
@@ -103,14 +133,6 @@ struct FakeEnvGuard {
 };
 
 } // namespace
-
-#ifdef HP_USE_SPDLOG
-// spdlog backend routes through sinks and does not interpolate printf-style
-// args (see TODO in hotpatch.h) - under it we assert semantics, not log text.
-#define HP_EXPECT_LOG(log, sub) ((void)0)
-#else
-#define HP_EXPECT_LOG(log, sub) CHECK((log).find(sub) != std::string::npos)
-#endif
 
 // ---------------------------------------------------------------- name tables
 
@@ -181,14 +203,16 @@ TEST_CASE("add_capabilities fails: returns false, logs tag and error name") {
     g.fake.add_caps_result = JVMTI_ERROR_MUST_POSSESS_CAPABILITY;
     jvmtiCapabilities caps{};
     std::string log =
-        capture_stderr([&] { CHECK(!hp::add_capabilities(g.env, "tty_hijack", &caps)); });
-    HP_EXPECT_LOG(log, "tty_hijack");
-    HP_EXPECT_LOG(log, "AddCapabilities");
-    HP_EXPECT_LOG(log, "JVMTI_ERROR_MUST_POSSESS_CAPABILITY (99)");
+        capture_hp_log([&] { CHECK(!hp::add_capabilities(g.env, "tty_hijack", &caps)); });
+    want_log(log, "tty_hijack");
+    want_log(log, "AddCapabilities");
+    want_log(log, "JVMTI_ERROR_MUST_POSSESS_CAPABILITY (99)");
 }
 
 TEST_CASE("add_capabilities: jvmti nullptr returns false immediately") {
-    CHECK(!hp::add_capabilities(nullptr, "agent", nullptr));
+    std::string log =
+        capture_hp_log([&] { CHECK(!hp::add_capabilities(nullptr, "agent", nullptr)); });
+    want_log(log, "add_capabilities: null jvmtiEnv");
 }
 // ------------------------------------------------------------------ callbacks
 
@@ -205,10 +229,17 @@ TEST_CASE("set_event_callbacks fails: logs tag and error name") {
     g.fake.set_cbs_result = JVMTI_ERROR_NOT_AVAILABLE;
     jvmtiEventCallbacks cbs{};
     std::string log =
-        capture_stderr([&] { CHECK(!hp::set_event_callbacks(g.env, "gc_toggle", cbs)); });
-    HP_EXPECT_LOG(log, "gc_toggle");
-    HP_EXPECT_LOG(log, "SetEventCallbacks");
-    HP_EXPECT_LOG(log, "JVMTI_ERROR_NOT_AVAILABLE (98)");
+        capture_hp_log([&] { CHECK(!hp::set_event_callbacks(g.env, "gc_toggle", cbs)); });
+    want_log(log, "gc_toggle");
+    want_log(log, "SetEventCallbacks");
+    want_log(log, "JVMTI_ERROR_NOT_AVAILABLE (98)");
+}
+
+TEST_CASE("set_event_callbacks: jvmti nullptr returns false") {
+    jvmtiEventCallbacks cbs{};
+    std::string log =
+        capture_hp_log([&] { CHECK(!hp::set_event_callbacks(nullptr, "agent", cbs)); });
+    want_log(log, "set_event_callbacks: null jvmtiEnv");
 }
 
 // ------------------------------------------------------------------ events
@@ -226,16 +257,16 @@ TEST_CASE("enable_events short-circuits: stop after first failure, log names the
     FakeEnvGuard g;
     g.fake.fail_event = JVMTI_EVENT_EXCEPTION;
     g.fake.fail_event_result = JVMTI_ERROR_INVALID_EVENT_TYPE;
-    std::string log = capture_stderr([&] {
+    std::string log = capture_hp_log([&] {
         CHECK(!hp::enable_events(
             g.env, "safepoint_logger",
             {JVMTI_EVENT_CLASS_PREPARE, JVMTI_EVENT_EXCEPTION, JVMTI_EVENT_VM_DEATH}));
     });
     // VM_DEATH never requested: enabling failed on EXCEPTION (middle event).
     CHECK(g.fake.mode_orders.size() == 2);
-    HP_EXPECT_LOG(log, "safepoint_logger");
-    HP_EXPECT_LOG(log, "JVMTI_EVENT_EXCEPTION");
-    HP_EXPECT_LOG(log, "JVMTI_ERROR_INVALID_EVENT_TYPE (102)");
+    want_log(log, "safepoint_logger");
+    want_log(log, "JVMTI_EVENT_EXCEPTION");
+    want_log(log, "JVMTI_ERROR_INVALID_EVENT_TYPE (102)");
 }
 
 TEST_CASE("enable_events empty list: true, no JVMTI calls") {
@@ -245,7 +276,9 @@ TEST_CASE("enable_events empty list: true, no JVMTI calls") {
 }
 
 TEST_CASE("enable_events: jvmti nullptr returns false") {
-    CHECK(!hp::enable_events(nullptr, "agent", {JVMTI_EVENT_VM_DEATH}));
+    std::string log = capture_hp_log(
+        [&] { CHECK(!hp::enable_events(nullptr, "agent", {JVMTI_EVENT_VM_DEATH})); });
+    want_log(log, "enable_events: null jvmtiEnv");
 }
 
 // ------------------------------------------------------------------ combo
@@ -262,11 +295,11 @@ TEST_CASE("setup_events: callback failure prevents any event enable") {
     FakeEnvGuard g;
     g.fake.set_cbs_result = JVMTI_ERROR_NOT_AVAILABLE;
     jvmtiEventCallbacks cbs{};
-    std::string log = capture_stderr(
+    std::string log = capture_hp_log(
         [&] { CHECK(!hp::setup_events(g.env, "npe_hijack", cbs, {JVMTI_EVENT_VM_DEATH})); });
     CHECK(g.fake.set_cbs_calls == 1);
     CHECK(g.fake.mode_orders.empty());
-    HP_EXPECT_LOG(log, "npe_hijack");
+    want_log(log, "npe_hijack");
 }
 
 TEST_CASE("setup_events: event failure reported with named event") {
@@ -274,11 +307,11 @@ TEST_CASE("setup_events: event failure reported with named event") {
     g.fake.fail_event = JVMTI_EVENT_VM_DEATH;
     g.fake.fail_event_result = JVMTI_ERROR_INVALID_EVENT_TYPE;
     jvmtiEventCallbacks cbs{};
-    std::string log = capture_stderr(
+    std::string log = capture_hp_log(
         [&] { CHECK(!hp::setup_events(g.env, "attachment_agent", cbs, {JVMTI_EVENT_VM_DEATH})); });
     CHECK(g.fake.mode_orders.size() == 1);
-    HP_EXPECT_LOG(log, "attachment_agent");
-    HP_EXPECT_LOG(log, "JVMTI_EVENT_VM_DEATH");
+    want_log(log, "attachment_agent");
+    want_log(log, "JVMTI_EVENT_VM_DEATH");
 }
 
 // ------------------------------------------------------------------ class-prepare shortcut
@@ -294,13 +327,14 @@ TEST_CASE("enable_class_prepare failure: false with agent tag in the log") {
     FakeEnvGuard g;
     g.fake.fail_event = JVMTI_EVENT_CLASS_PREPARE;
     g.fake.fail_event_result = JVMTI_ERROR_INVALID_EVENT_TYPE;
-    std::string log = capture_stderr([&] { CHECK(!hp::enable_class_prepare(g.env, "metrics")); });
-    HP_EXPECT_LOG(log, "metrics");
-    HP_EXPECT_LOG(log, "JVMTI_EVENT_CLASS_PREPARE");
+    std::string log = capture_hp_log([&] { CHECK(!hp::enable_class_prepare(g.env, "metrics")); });
+    want_log(log, "metrics");
+    want_log(log, "JVMTI_EVENT_CLASS_PREPARE");
+}
+
+TEST_CASE("enable_class_prepare: jvmti nullptr returns false") {
+    std::string log = capture_hp_log([&] { CHECK(!hp::enable_class_prepare(nullptr, "agent")); });
+    want_log(log, "enable_class_prepare: null jvmtiEnv");
 }
 
 #endif // !HOTPATCH_TEST_AGENT
-
-TEST_CASE("enable_events: jvmti nullptr returns false") {
-    CHECK(!hp::enable_events(nullptr, "agent", {JVMTI_EVENT_VM_DEATH}));
-}

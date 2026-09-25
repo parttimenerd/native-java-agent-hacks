@@ -1,5 +1,10 @@
 include ../../common.mk
 
+# Collision-free scratch prefix for this agent's test outputs
+# (see HP_TMP_ROOT in common.mk): concurrent pytest/run_tests.sh runs
+# must not share fixed /tmp assertion files.
+HP_TMP := $(call HP_TMP_ROOT,dcmd-policy)
+
 TARGETS = libdcmd_policy.$(LIB_EXT) Demo.class
 
 OPTS_MAIN = system_gc=rate-limit:2000,heap_dump=refuse,jfr_start=refuse,thread_dump_to_file=audit
@@ -21,15 +26,15 @@ test: $(TARGETS)
 	java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_JFR) -cp . Demo jfr 2>&1
 
 check: $(TARGETS)
-	@java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_MAIN) -cp . Demo main > /tmp/dcmd_policy_main.txt 2>&1 \
-	  && java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_JFR) -cp . Demo jfr > /tmp/dcmd_policy_jfr.txt 2>&1 \
-	  || { cat /tmp/dcmd_policy_main.txt /tmp/dcmd_policy_jfr.txt; echo "FAIL: dcmd-policy (demo exit)"; exit 1; }
-	@grep -q "DEMO-PASS" /tmp/dcmd_policy_main.txt \
-	  && grep -q "system_gc=2/1" /tmp/dcmd_policy_main.txt \
-	  && grep -q "DEMO-PASS" /tmp/dcmd_policy_jfr.txt \
-	  && grep -q "jfr_start=1/1" /tmp/dcmd_policy_jfr.txt \
+	@java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_MAIN) -cp . Demo main > $(HP_TMP).main.out 2>&1 \
+	  && java -agentpath:$(CURDIR)/libdcmd_policy.$(LIB_EXT)=$(OPTS_JFR) -cp . Demo jfr > $(HP_TMP).jfr.out 2>&1 \
+	  || { cat $(HP_TMP).main.out $(HP_TMP).jfr.out; echo "FAIL: dcmd-policy (demo exit)"; exit 1; }
+	@grep -q "DEMO-PASS" $(HP_TMP).main.out \
+	  && grep -q "system_gc=2/1" $(HP_TMP).main.out \
+	  && grep -q "DEMO-PASS" $(HP_TMP).jfr.out \
+	  && grep -q "jfr_start=1/1" $(HP_TMP).jfr.out \
 	  && echo "PASS: dcmd-policy" \
-	  || { cat /tmp/dcmd_policy_main.txt /tmp/dcmd_policy_jfr.txt; echo "FAIL: dcmd-policy"; exit 1; }
+	  || { cat $(HP_TMP).main.out $(HP_TMP).jfr.out; echo "FAIL: dcmd-policy"; exit 1; }
 
 clean:
-	rm -f libdcmd_policy.$(LIB_EXT) Demo*.class
+	rm -f libdcmd_policy.$(LIB_EXT) Demo*.class /tmp/dcmd_policy_main.txt /tmp/dcmd_policy_jfr.txt /tmp/hp-dcmd-policy.*
