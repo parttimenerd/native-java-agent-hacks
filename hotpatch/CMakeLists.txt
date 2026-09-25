@@ -90,7 +90,8 @@ set(HP_STANDALONE_SRCS
     tests/test_inline.cpp
     tests/test_agent_context.cpp
     tests/test_robustness.cpp
-    tests/test_logging.cpp)
+    tests/test_logging.cpp
+    tests/test_jvmti_glue.cpp)
 
 add_executable(hotpatch_standalone_tests ${HP_STANDALONE_SRCS})
 target_compile_options(hotpatch_standalone_tests PRIVATE ${HP_COMMON_FLAGS} -O1)
