@@ -746,7 +746,7 @@ inline void clear_symbol_cache() {
 /*
  * find_symbol(lib_substr, sym_name)
  *
- * Walk all loaded Mach-O images whose path contains lib_substr and find the
+ * Walk all loaded Mach-O and ELF images whose path contains lib_substr and find the
  * first symbol whose name matches sym_name.  Works for private/non-exported
  * symbols (type 'd', 's', 't') that dlsym() cannot find.
  *
