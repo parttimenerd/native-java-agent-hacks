@@ -177,7 +177,7 @@ static void uninstall() {
 
     flush_log();
     g_log.destroy();
-    HP_INFO("uninstalled");
+    HP_INFO("tty-hijack: patch reverted on VMDeath");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

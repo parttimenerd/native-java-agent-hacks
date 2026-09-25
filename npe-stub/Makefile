@@ -36,8 +36,12 @@ libsp_hijack_mode2.dylib: safepoint_hijack.cpp
 # test: mode 0 only in CI; modes 1+2 crash on some JVM builds (klass-bits fragile)
 test: test0
 
-check: test
-	@echo "PASS: npe-stub"
+check: libnpe_hijack_mode0.dylib TestNPE.class
+	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/libnpe_hijack_mode0.dylib -cp . TestNPE 0 2>&1); \
+	printf '%s\n' "$$output" | grep -qE 'MODE 0|not found|disab' \
+	  && printf '%s\n' "$$output" | grep -q 'Caught' \
+	  && echo "PASS: npe-stub" \
+	  || { printf '%s\n' "$$output"; echo "FAIL: npe-stub mode 0"; exit 1; }
 
 test0: libnpe_hijack_mode0.dylib TestNPE.class
 	@echo "=== Mode 0: NPE → ArithmeticException ==="

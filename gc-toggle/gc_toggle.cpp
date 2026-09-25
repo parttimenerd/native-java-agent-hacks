@@ -45,6 +45,18 @@
 // ---------------------------------------------------------------------------
 static std::atomic<int> g_gc_disabled{0};
 
+// Observability for the demo/tests: how many GC attempts were suppressed vs
+// forwarded to the JVM's real implementation.
+static std::atomic<long> g_suppressed{0};
+static std::atomic<long> g_forwarded{0};
+
+static inline void count_suppressed() {
+    g_suppressed.fetch_add(1, std::memory_order_relaxed);
+}
+static inline void count_forwarded() {
+    g_forwarded.fetch_add(1, std::memory_order_relaxed);
+}
+
 // Forward declarations for symbols resolved at VMInit
 typedef void* (*attempt_at_sp_fn)(void* heap, size_t word_size, bool expect_null);
 static attempt_at_sp_fn g_attempt_at_safepoint = nullptr;
@@ -55,12 +67,30 @@ static void* g_g1_heap = nullptr;
 // ---------------------------------------------------------------------------
 static hp::InstanceVtablePatch g_g1_patch;
 
-static void replacement_collect(void* /*self*/, int /*cause*/) {
-    if (g_gc_disabled.load(std::memory_order_relaxed)) HP_INFO("collect() suppressed");
+// Original entries — hooks forward here when GC is enabled.
+typedef void (*collect_fn_t)(void* self, int cause);
+typedef void (*do_full_collection_fn_t)(void* self, bool clear_all);
+static collect_fn_t g_orig_collect = nullptr;
+static do_full_collection_fn_t g_orig_do_full_collection = nullptr;
+
+static void replacement_collect(void* self, int cause) {
+    if (g_gc_disabled.load(std::memory_order_relaxed)) {
+        count_suppressed();
+        HP_INFO("collect() suppressed");
+        return;
+    }
+    count_forwarded();
+    if (g_orig_collect) g_orig_collect(self, cause);
 }
 
-static void replacement_do_full_collection(void* /*self*/, bool /*clear_all*/) {
-    if (g_gc_disabled.load(std::memory_order_relaxed)) HP_INFO("do_full_collection() suppressed");
+static void replacement_do_full_collection(void* self, bool clear_all) {
+    if (g_gc_disabled.load(std::memory_order_relaxed)) {
+        count_suppressed();
+        HP_INFO("do_full_collection() suppressed");
+        return;
+    }
+    count_forwarded();
+    if (g_orig_do_full_collection) g_orig_do_full_collection(self, clear_all);
 }
 
 // ---------------------------------------------------------------------------
@@ -70,19 +100,39 @@ static hp::AgentContext g_ctx("gc-toggle");
 
 typedef void (*doit_fn_t)(void*);
 
-static void replacement_conc_mark_doit(void* /*op*/) {
-    HP_INFO("VM_G1TryInitiateConcMark::doit() suppressed");
-}
+// Every hook gets its own original — one shared hook for several vtables
+// cannot know which original to forward to.
+static doit_fn_t g_orig_conc_mark_doit = nullptr;
+static doit_fn_t g_orig_pause_concurrent_doit = nullptr;
+static doit_fn_t g_orig_pause_remark_doit = nullptr;
+static doit_fn_t g_orig_pause_cleanup_doit = nullptr;
+static doit_fn_t g_orig_collect_full_doit = nullptr;
+static doit_fn_t g_orig_collect_for_alloc_doit = nullptr;
 
-static void replacement_conc_pause_doit(void* /*op*/) {
-    HP_INFO("VM_G1PauseConcurrent/Remark/Cleanup::doit() suppressed");
-}
+#define HP_GC_TOGGLE_OP_HOOK(NAME, ORIG)                                                           \
+    static void NAME(void* op) {                                                                   \
+        if (g_gc_disabled.load(std::memory_order_relaxed)) {                                       \
+            count_suppressed();                                                                    \
+            HP_INFO(#NAME " suppressed");                                                          \
+            return;                                                                                \
+        }                                                                                          \
+        count_forwarded();                                                                         \
+        if (ORIG) ORIG(op);                                                                        \
+    }
 
-static void replacement_collect_full_doit(void* /*op*/) {
-    HP_INFO("VM_G1CollectFull::doit() suppressed");
-}
+HP_GC_TOGGLE_OP_HOOK(replacement_conc_mark_doit, g_orig_conc_mark_doit)
+HP_GC_TOGGLE_OP_HOOK(replacement_pause_concurrent_doit, g_orig_pause_concurrent_doit)
+HP_GC_TOGGLE_OP_HOOK(replacement_pause_remark_doit, g_orig_pause_remark_doit)
+HP_GC_TOGGLE_OP_HOOK(replacement_pause_cleanup_doit, g_orig_pause_cleanup_doit)
+HP_GC_TOGGLE_OP_HOOK(replacement_collect_full_doit, g_orig_collect_full_doit)
 
 static void replacement_collect_for_alloc_doit(void* op) {
+    if (!g_gc_disabled.load(std::memory_order_relaxed)) {
+        count_forwarded();
+        if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
+        return;
+    }
+    count_suppressed();
     // +0x20 = _word_size (size_t), +0x28 = _result (HeapWord*) — VM_G1CollectFor-
     // Allocation layout; not in gHotSpotVMStructs, verified on SapMachine 25.
     size_t word_size;
@@ -105,26 +155,51 @@ static bool patch_g1_vtable(void* heap_obj) {
     // G1CollectedHeap::collect(GCCause::Cause) — single overload, args verified.
     if (!g_g1_patch.prepare(heap_obj, HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause)))
         return false;
-    g_g1_patch.patch_slot(HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause),
-                          (void*)replacement_collect);
+    int slot_collect = hp::find_vtable_slot(HP_SLOT_ARGS(G1CollectedHeap, collect, GCCause::Cause));
+    if (slot_collect < 0) return false;
+    g_orig_collect = (collect_fn_t)g_g1_patch.orig_vtable[slot_collect];
+    g_g1_patch.patch_slot(slot_collect, (void*)replacement_collect);
     // G1CollectedHeap::do_full_collection(bool) — the only virtual overload
     // (do_full_collection(bool, bool, unsigned long) is not virtual).
-    g_g1_patch.patch_slot(HP_SLOT_ARGS(G1CollectedHeap, do_full_collection, bool),
-                          (void*)replacement_do_full_collection);
+    int slot_full = hp::find_vtable_slot(HP_SLOT_ARGS(G1CollectedHeap, do_full_collection, bool));
+    if (slot_full < 0) return false;
+    g_orig_do_full_collection = (do_full_collection_fn_t)g_g1_patch.orig_vtable[slot_full];
+    g_g1_patch.patch_slot(slot_full, (void*)replacement_do_full_collection);
     g_g1_patch.commit(heap_obj);
     HP_INFO("G1CollectedHeap vtable patched");
     return true;
 }
 
 static bool patch_vmop_vtables() {
-    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit),
-                       (doit_fn_t)replacement_collect_for_alloc_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull, doit), (doit_fn_t)replacement_collect_full_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1TryInitiateConcMark, doit),
-                       (doit_fn_t)replacement_conc_mark_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseConcurrent, doit), (doit_fn_t)replacement_conc_pause_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark, doit), (doit_fn_t)replacement_conc_pause_doit);
-    g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup, doit), (doit_fn_t)replacement_conc_pause_doit);
+    auto& p_alloc = g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit),
+                                       (doit_fn_t)replacement_collect_for_alloc_doit);
+    if (p_alloc.is_active() && p_alloc.orig) g_orig_collect_for_alloc_doit = p_alloc.orig;
+    auto& p_full = g_ctx.patch_vtable(HP_SLOT(VM_G1CollectFull, doit),
+                                      (doit_fn_t)replacement_collect_full_doit);
+    if (p_full.is_active() && p_full.orig) g_orig_collect_full_doit = p_full.orig;
+    auto& p_mark = g_ctx.patch_vtable(HP_SLOT(VM_G1TryInitiateConcMark, doit),
+                                      (doit_fn_t)replacement_conc_mark_doit);
+    if (p_mark.is_active() && p_mark.orig) g_orig_conc_mark_doit = p_mark.orig;
+    auto& p_conc = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseConcurrent, doit),
+                                      (doit_fn_t)replacement_pause_concurrent_doit);
+    if (p_conc.is_active() && p_conc.orig) g_orig_pause_concurrent_doit = p_conc.orig;
+    // VM_G1PauseRemark/Cleanup vtables are dead-stripped in some JDK builds —
+    // probe the vtable symbol first so those builds degrade quietly instead of
+    // printing find_vtable_slot ERR noise.
+    if (hp::find_symbol("libjvm", "__ZTV18VM_G1PauseRemark")) {
+        auto& p_remark = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark, doit),
+                                            (doit_fn_t)replacement_pause_remark_doit);
+        if (p_remark.is_active() && p_remark.orig) g_orig_pause_remark_doit = p_remark.orig;
+    } else {
+        HP_INFO("VM_G1PauseRemark vtable absent — remark suppression unavailable");
+    }
+    if (hp::find_symbol("libjvm", "__ZTV19VM_G1PauseCleanup")) {
+        auto& p_cleanup = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup, doit),
+                                             (doit_fn_t)replacement_pause_cleanup_doit);
+        if (p_cleanup.is_active() && p_cleanup.orig) g_orig_pause_cleanup_doit = p_cleanup.orig;
+    } else {
+        HP_INFO("VM_G1PauseCleanup vtable absent — cleanup suppression unavailable");
+    }
     return g_ctx.ok();
 }
 
@@ -170,10 +245,20 @@ static jboolean JNICALL java_isDisabled(JNIEnv* /*env*/, jclass /*cls*/) {
     return g_gc_disabled.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
+static jlong JNICALL java_suppressedCount(JNIEnv* /*env*/, jclass /*cls*/) {
+    return (jlong)g_suppressed.load(std::memory_order_relaxed);
+}
+
+static jlong JNICALL java_forwardedCount(JNIEnv* /*env*/, jclass /*cls*/) {
+    return (jlong)g_forwarded.load(std::memory_order_relaxed);
+}
+
 static const JNINativeMethod kNativeMethods[] = {
     {const_cast<char*>("disable"), const_cast<char*>("()Z"), (void*)java_disable},
     {const_cast<char*>("enable"), const_cast<char*>("()Z"), (void*)java_enable},
     {const_cast<char*>("isDisabled"), const_cast<char*>("()Z"), (void*)java_isDisabled},
+    {const_cast<char*>("suppressedCount"), const_cast<char*>("()J"), (void*)java_suppressedCount},
+    {const_cast<char*>("forwardedCount"), const_cast<char*>("()J"), (void*)java_forwardedCount},
 };
 
 // ---------------------------------------------------------------------------

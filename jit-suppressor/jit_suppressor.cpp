@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <atomic>
 #include <string>
 #include <unordered_set>
 #include <unordered_map>
@@ -71,6 +72,7 @@ static inline void* jmethodid_to_method(jmethodID mid) {
 // ── Suppression sets ──────────────────────────────────────────────────────────
 
 static std::mutex g_mu;
+static std::atomic<int> g_suppressed_count{0};
 // Whole-class suppressions (internal name with '/')
 static std::unordered_set<std::string> g_suppressed_classes;
 // Per-method suppressions key: "ClassName/methodName"
@@ -126,6 +128,7 @@ static void apply_class_suppression(JNIEnv* jni, jclass klass) {
             void* method_ptr = jmethodid_to_method(mid);
             if (method_ptr) {
                 g_set_not_compilable(method_ptr, "jit-suppressor", -1, false);
+                g_suppressed_count.fetch_add(1, std::memory_order_relaxed);
                 HP_INFO("jit-suppressor: marked not-compilable %s (method_ptr=%p)",
                         klass_name.c_str(), method_ptr);
             }
@@ -321,7 +324,10 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
 }
 
 static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
-    HP_INFO("jit-suppressor: VM shutting down");
+    // Note: no dispatch patches to revert here — the agent only sets
+    // per-method not-compilable flags, which die with the JVM itself.
+    HP_INFO("jit-suppressor: VM shutting down (%d method(s) marked not-compilable)",
+            g_suppressed_count.load(std::memory_order_relaxed));
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
