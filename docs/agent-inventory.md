@@ -347,3 +347,41 @@ agents and is a snapshot, not documentation of current state).
 Fleet: 24 → 23 agent dirs (+ hotpatch lib + math-live demo). Verified after
 the cut: root `make check` all PASS (25 targets = 23 agents + hotpatch +
 root), pytest green.
+
+## Part 6 — Fleet-wide verification pass (2026-09-23) — execution note
+
+Triggered by a request to "test every agent properly and check that it is
+safe and works". Method: clean rebuild, format + tidy, root `make check`,
+pytest, `run_tests.sh`, a per-agent rule-6/rule-8 source audit, and 3× repeat
+runs of the affected demos. Findings (all fixed):
+
+1. **allocation-tracker demo was vacuous.** Patching only
+   `G1CollectedHeap::mem_allocate` (the slow path) counted *zero* for the
+   1000×8KB small-object demo — all churn stayed in thread-local TLAB
+   refills, so `total allocations: 0` and the old `make test` grep checks
+   passed regardless. Fix: dual-patch `mem_allocate` **and**
+   `allocate_new_tlab` (fast-path TLAB refill), humongous arrays (4×4MB)
+   added to Demo.java to force the slow path, and both Makefile and pytest
+   now grep for `[1-9]` (non-zero) counters on each path. Post-fix run:
+   slow-path 4 allocs / 16,777,280 B, TLAB refills 11 / ~10.4 MB.
+2. **Three agents lacked a VMDeath callback** (rule 6): allocation-tracker
+   and heap-watermark-hooks relied on `Agent_OnUnload` alone. Both now
+   register VMDeath and share one idempotent cleanup path
+   (`Agent_OnUnload` calls the same guarded function, as in
+   exception-suppressor). vmstructs-probe is exempt — it installs no patches.
+3. **`tests/run_tests.sh` had two stale expectations**, failing on HEAD
+   before any of these edits (12/14): the hotpatch block expected
+   `slot descriptors OK` (no longer printed; now asserts ctest's
+   `100% tests passed`), and the heap-dumper-sanitizer block expected
+   `HEAP-DUMPER-SANITIZER calls=` (now `zeroedArrays=`). After the fix:
+   14/14 pass.
+4. **Stability**: allocation-tracker / heap-watermark-hooks `make test` pass
+   3/3 consecutive runs each.
+5. **Known environment soft-warning (pre-existing, non-fatal)**:
+   jfr-gz-writer logs `vm_protect(RWX) failed` when hooking
+   `JfrChunkWriter::close` on this machine; its safepoint-write hook covers
+   the case and the demo still verifies gz validity. Left as-is; the README
+   documents the fallback.
+
+Post-pass state: `make format-check` ✓, `make tidy` ✓, root `make check`
+25/25 ✓, pytest 57/57 ✓, `run_tests.sh` 14/14 ✓.

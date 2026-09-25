@@ -394,6 +394,31 @@ static std::string agent_dir() {
     return ".";
 }
 
+// ── shutdown: VMDeath and Agent_OnUnload share one cleanup path ───────────────
+static std::atomic<bool> g_hw_cleaned_up{false};
+
+static void do_cleanup(JNIEnv* env) {
+    bool expected = false;
+    if (!g_hw_cleaned_up.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+
+    for (int i = 0; i < N_TARGETS; i++)
+        g_patches[i].revert();
+
+    // Clean up the global class reference
+    if (g_hw_class) {
+        if (!env && g_jvm) g_jvm->GetEnv((void**)&env, JNI_VERSION_1_8);
+        if (env) env->DeleteGlobalRef(g_hw_class);
+        g_hw_class = nullptr;
+    }
+
+    HP_INFO("heap-watermark-hooks: %lu GC checks, %lu hook firings; patches reverted",
+            (unsigned long)g_check_count.load(), (unsigned long)g_fire_count.load());
+}
+
+static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv* env) {
+    do_cleanup(env);
+}
+
 // ── agent entry points ────────────────────────────────────────────────────────
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
@@ -409,6 +434,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         else
             HP_ERR("heap-watermark-hooks: AddToBootstrapClassLoaderSearch(%s) failed: %d",
                    jar.c_str(), (int)err);
+
+        // AGENTS.md rule 6: revert all patches on VMDeath (Agent_OnUnload
+        // runs the same cleanup path as a fallback).
+        jvmtiEventCallbacks cbs{};
+        cbs.VMDeath = cb_vm_death;
+        jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+        jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     }
 
     g_heap_ptr = (void**)hp::find_symbol("libjvm", "__ZN8Universe14_collectedHeapE");
@@ -454,18 +486,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     return 0;
 }
 
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* vm) {
-    for (int i = 0; i < N_TARGETS; i++)
-        g_patches[i].revert();
-
-    // Clean up the global class reference
-    if (g_hw_class) {
-        JNIEnv* env = nullptr;
-        if (vm->GetEnv((void**)&env, JNI_VERSION_1_8) == JNI_OK && env)
-            env->DeleteGlobalRef(g_hw_class);
-        g_hw_class = nullptr;
-    }
-
-    HP_INFO("heap-watermark-hooks: %lu GC checks, %lu hook firings; patches reverted",
-            (unsigned long)g_check_count.load(), (unsigned long)g_fire_count.load());
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
+    do_cleanup(nullptr);
 }

@@ -1,11 +1,25 @@
 /*
- * allocation_tracker: JVMTI agent patching G1CollectedHeap::mem_allocate()
- * to observe heap allocation sizes and frequencies.
+ * allocation_tracker: JVMTI agent that observes heap allocation volume by
+ * patching BOTH G1 allocation entry points:
+ *
+ *   G1CollectedHeap::allocate_new_tlab(min, requested, actual)
+ *       — the fast-path TLAB refill: fires whenever a mutator thread's
+ *         thread-local allocation buffer runs out. Counted per refill
+ *         (chunk), not per object.
+ *   G1CollectedHeap::mem_allocate(word_size, gc_overhead_limit_was_exceeded)
+ *       — the slow path reached when an allocation must go straight to the
+ *         heap, including humongous objects (>= 1/2 G1 region size).
+ *
+ * Patching ONLY mem_allocate silently counts nothing for ordinary workloads:
+ * small-object churn never leaves thread-local TLAB refills. The original
+ * (pre-2026-09-23) single-patch version demonstrated exactly this failure —
+ * its own 1000 x 8 KB-array demo printed "total allocations: 0".
  *
  * Demonstrates:
- *   - Shared vtable patching with hp::AgentContext
+ *   - Shared vtable patching with hp::AgentContext (two slots, one GC vtable)
  *   - Calling through the original method
  *   - Statistics collection during VM lifetime
+ *   - VMDeath + Agent_OnUnload sharing one cleanup path (AGENTS.md rule 6)
  *
  * Options:
  *   -agentpath:liballocation_tracker.dylib         — track allocations
@@ -22,36 +36,77 @@
 #include <cstdlib>
 #include <atomic>
 
-// Global state for tracking allocations
-static std::atomic<uint64_t> g_total_allocated(0);
-static std::atomic<int> g_total_allocations(0);
+// Statistics: slow path (mem_allocate) and TLAB refills (allocate_new_tlab)
+static std::atomic<uint64_t> g_slow_bytes(0);
+static std::atomic<uint64_t> g_slow_allocs(0);
+static std::atomic<uint64_t> g_tlab_bytes(0);
+static std::atomic<uint64_t> g_tlab_refills(0);
 
-// Original mem_allocate function signature
-typedef void* (*mem_allocate_t)(void* heap, unsigned long size,
+// Original signatures (member functions: implicit `this` heap pointer)
+typedef void* (*mem_allocate_t)(void* heap, unsigned long word_size,
                                 bool* gc_overhead_limit_was_exceeded);
+typedef void* (*allocate_new_tlab_t)(void* heap, unsigned long min_size,
+                                     unsigned long requested_size, unsigned long* actual_size);
 
-// Save the original function pointer
 static mem_allocate_t g_original_mem_allocate = nullptr;
+static allocate_new_tlab_t g_original_allocate_new_tlab = nullptr;
 
-// Replacement for G1CollectedHeap::mem_allocate()
-static void* replacement_mem_allocate(void* heap, unsigned long size,
+// G1CollectedHeap::mem_allocate() — slow path / humongous allocations.
+static void* replacement_mem_allocate(void* heap, unsigned long word_size,
                                       bool* gc_overhead_limit_was_exceeded) {
-    g_total_allocated.fetch_add(size, std::memory_order_relaxed);
-    g_total_allocations.fetch_add(1, std::memory_order_relaxed);
-
-    if (g_total_allocations.load(std::memory_order_relaxed) % 10000 == 0) {
-        HP_INFO("allocation_tracker: %d allocations, %llu bytes total",
-                g_total_allocations.load(std::memory_order_relaxed),
-                (unsigned long long)g_total_allocated.load(std::memory_order_relaxed));
-    }
+    g_slow_bytes.fetch_add(word_size * 8, std::memory_order_relaxed);
+    g_slow_allocs.fetch_add(1, std::memory_order_relaxed);
 
     if (g_original_mem_allocate) {
-        return g_original_mem_allocate(heap, size, gc_overhead_limit_was_exceeded);
+        return g_original_mem_allocate(heap, word_size, gc_overhead_limit_was_exceeded);
+    }
+    return nullptr;
+}
+
+// G1CollectedHeap::allocate_new_tlab() — fast path: a mutator thread ran out
+// of TLAB and asked the heap for a fresh chunk. Sizes are in words.
+static void* replacement_allocate_new_tlab(void* heap, unsigned long min_size,
+                                           unsigned long requested_size,
+                                           unsigned long* actual_size) {
+    g_tlab_bytes.fetch_add(requested_size * 8, std::memory_order_relaxed);
+    g_tlab_refills.fetch_add(1, std::memory_order_relaxed);
+
+    if (g_original_allocate_new_tlab) {
+        return g_original_allocate_new_tlab(heap, min_size, requested_size, actual_size);
     }
     return nullptr;
 }
 
 static hp::AgentContext g_ctx("allocation-tracker");
+static std::atomic<bool> g_cleaned_up{false};
+
+// ---------------------------------------------------------------------------
+// Shutdown: print statistics and revert both patches. Runs exactly once —
+// VMDeath and Agent_OnUnload share this exact path (AGENTS.md rule 6).
+// ---------------------------------------------------------------------------
+static void shutdown_cleanup(const char* via) {
+    bool expected = false;
+    if (!g_cleaned_up.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+
+    uint64_t slow_n = g_slow_allocs.load(std::memory_order_relaxed);
+    uint64_t slow_b = g_slow_bytes.load(std::memory_order_relaxed);
+    uint64_t tlab_n = g_tlab_refills.load(std::memory_order_relaxed);
+    uint64_t tlab_b = g_tlab_bytes.load(std::memory_order_relaxed);
+
+    HP_INFO("allocation_tracker statistics (%s):", via);
+    HP_INFO("  slow-path (mem_allocate) allocations: %llu, %llu bytes", (unsigned long long)slow_n,
+            (unsigned long long)slow_b);
+    HP_INFO("  TLAB refills (allocate_new_tlab):   %llu, %llu bytes requested",
+            (unsigned long long)tlab_n, (unsigned long long)tlab_b);
+    HP_INFO("  total allocations: %llu", (unsigned long long)(slow_n + tlab_n));
+    HP_INFO("  total bytes tracked: %llu", (unsigned long long)(slow_b + tlab_b));
+
+    g_ctx.revert_all();
+}
+
+static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+    shutdown_cleanup("VMDeath");
+}
 
 // ---------------------------------------------------------------------------
 // Agent entry point
@@ -60,31 +115,44 @@ static hp::AgentContext g_ctx("allocation-tracker");
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    // G1CollectedHeap::mem_allocate(unsigned long, bool*) — single overload, args
-    // verified against libjvm symbols.
-    auto& p = g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long, bool*),
-                                 (mem_allocate_t)replacement_mem_allocate);
+    // Register the VMDeath cleanup path (AGENTS.md rule 6). If the JVMTI env
+    // cannot be obtained, Agent_OnUnload still performs the same cleanup.
+    jvmtiEnv* jvmti = nullptr;
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) == JNI_OK && jvmti) {
+        jvmtiEventCallbacks cbs{};
+        cbs.VMDeath = on_vm_death;
+        jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
+        jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    }
+
+    // G1CollectedHeap::mem_allocate(unsigned long, bool*) — slow path
+    auto& p_slow =
+        g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long, bool*),
+                           (mem_allocate_t)replacement_mem_allocate);
     if (!g_ctx.ok()) {
         HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate()");
         return 1;
     }
-    g_original_mem_allocate = p.orig;
+    g_original_mem_allocate = p_slow.orig;
     HP_INFO("allocation_tracker: successfully patched G1CollectedHeap::mem_allocate()");
+
+    // G1CollectedHeap::allocate_new_tlab(unsigned long, unsigned long,
+    // unsigned long*) — fast-path TLAB refill. Optional: signature matches
+    // SapMachine/OpenJDK 25; if it moves in a future JDK, the agent still
+    // tracks the slow path alone.
+    auto& p_tlab = g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, allocate_new_tlab,
+                                                   unsigned long, unsigned long, unsigned long*),
+                                      (allocate_new_tlab_t)replacement_allocate_new_tlab);
+    if (p_tlab.is_active()) {
+        g_original_allocate_new_tlab = p_tlab.orig;
+        HP_INFO("allocation_tracker: successfully patched G1CollectedHeap::allocate_new_tlab()");
+    } else {
+        HP_INFO("allocation_tracker: allocate_new_tlab slot not found — slow path only");
+    }
 
     return 0;
 }
 
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
-    uint64_t total_bytes = g_total_allocated.load(std::memory_order_relaxed);
-    int total_allocs = g_total_allocations.load(std::memory_order_relaxed);
-
-    HP_INFO("allocation_tracker statistics:");
-    HP_INFO("  total allocations: %d", total_allocs);
-    HP_INFO("  total bytes allocated: %llu", (unsigned long long)total_bytes);
-    if (total_allocs > 0) {
-        HP_INFO("  average allocation size: %llu bytes",
-                (unsigned long long)(total_bytes / total_allocs));
-    }
-
-    g_ctx.revert_all();
+    shutdown_cleanup("Agent_OnUnload");
 }
