@@ -88,6 +88,10 @@ Production-paranoid profile:
 - Final counters are printed on stderr during VMDeath, and all patches are
   reverted on `VMDeath` / `Agent_OnUnload` via the shared `hp::AgentContext`
   cleanup path.
+- A per-source histogram (`src_attach` / `src_mbean` / `src_internal` /
+  `src_other`, appended to `policySummary()` and the VMDeath line) preserves
+  the observability that the removed `attach-audit` agent used to provide —
+  this agent is now both halves of observe-and-enforce for the attach surface.
 
 Verified on: SapMachine 25, aarch64 macOS Sequoia.
 Category: 🛡️ Good-karma policy guard

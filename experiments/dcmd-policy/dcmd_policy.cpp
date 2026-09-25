@@ -28,6 +28,7 @@
 #include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -71,6 +72,9 @@ struct CommandState {
 static CommandState g_state[CMD_COUNT];
 static execute_fn_t g_orig[CMD_COUNT] = {};
 static std::atomic<bool> g_cleanup_done{false};
+// Caller-source histogram over all configured commands (attach-api / mbean /
+// internal / other) — the observability attach-audit used to provide.
+static std::array<std::atomic<uint64_t>, 4> g_source = {};
 
 struct CommandBindingSpec {
     const char* cfg_name;
@@ -212,6 +216,8 @@ static void parse_options(const char* options) {
 static void policy_dispatch(CommandIndex cmd, void* self, int source, void* thread) {
     CommandState& st = g_state[cmd];
     execute_fn_t orig = g_orig[cmd];
+    const int src_idx = source == 2 ? 0 : source == 4 ? 1 : source == 1 ? 2 : 3;
+    g_source[src_idx].fetch_add(1, std::memory_order_relaxed);
     switch (st.policy.load(std::memory_order_relaxed)) {
     case POLICY_AUDIT: {
         uint64_t seq = st.allowed.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -295,8 +301,15 @@ static jstring JNICALL n_policy_summary(JNIEnv* env, jclass) {
             return env->NewStringUTF("DCMD-POLICY format-error");
         offset += written;
     }
-    std::snprintf(buf + offset, sizeof(buf) - (size_t)offset, " allowed=%llu blocked=%llu",
-                  (unsigned long long)total_allowed, (unsigned long long)total_blocked);
+    offset +=
+        std::snprintf(buf + offset, sizeof(buf) - (size_t)offset, " allowed=%llu blocked=%llu",
+                      (unsigned long long)total_allowed, (unsigned long long)total_blocked);
+    std::snprintf(buf + offset, sizeof(buf) - (size_t)offset,
+                  " src_attach=%llu src_mbean=%llu src_internal=%llu src_other=%llu",
+                  (unsigned long long)g_source[0].load(std::memory_order_relaxed),
+                  (unsigned long long)g_source[1].load(std::memory_order_relaxed),
+                  (unsigned long long)g_source[2].load(std::memory_order_relaxed),
+                  (unsigned long long)g_source[3].load(std::memory_order_relaxed));
     return env->NewStringUTF(buf);
 }
 
@@ -320,7 +333,11 @@ static void print_summary_stderr() {
                      (unsigned long long)g_state[i].allowed.load(std::memory_order_relaxed),
                      (unsigned long long)g_state[i].blocked.load(std::memory_order_relaxed));
     }
-    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, " | by-source: attach=%llu mbean=%llu internal=%llu other=%llu\n",
+                 (unsigned long long)g_source[0].load(std::memory_order_relaxed),
+                 (unsigned long long)g_source[1].load(std::memory_order_relaxed),
+                 (unsigned long long)g_source[2].load(std::memory_order_relaxed),
+                 (unsigned long long)g_source[3].load(std::memory_order_relaxed));
 }
 
 static void cleanup_agent(const char* reason) {
