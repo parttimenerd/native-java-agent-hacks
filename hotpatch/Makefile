@@ -9,7 +9,10 @@ BUILD_DIR := build
 # The wait is BOUNDED (~3 min): if a lock holder is killed mid-recipe the
 # directory stays behind — fail loudly with a repair hint instead of hanging
 # the whole gate.
-HP_LOCK = _t=0; while ! mkdir $(BUILD_DIR)/.gate.lock 2>/dev/null; do \
+# The first mkdir -p keeps the lock reachable on a clean tree (make clean
+# removes BUILD_DIR entirely — without it the spin would time out pointlessly).
+HP_LOCK = mkdir -p $(BUILD_DIR); \
+          _t=0; while ! mkdir $(BUILD_DIR)/.gate.lock 2>/dev/null; do \
             _t=$$((_t+1)); \
             if [ $$_t -gt 360 ]; then \
               echo "hotpatch: stale lock $(BUILD_DIR)/.gate.lock — a previous build was killed; rm -rf it" >&2; \
