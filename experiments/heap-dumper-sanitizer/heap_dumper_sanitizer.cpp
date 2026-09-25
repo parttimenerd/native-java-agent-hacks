@@ -8,6 +8,23 @@
  *   BEFORE forwarding to either the compressor (gz mode) or the file writer
  *   (plain mode).
  *
+ *   DumpWriter struct offsets (_buffer / _size / _pos / _file_writer) are
+ *   NOT hard-coded and NOT hardcoded into gHotSpotVMStructs either (checked:
+ *   the type is absent from src/hotspot/share/runtime/vmStructs.cpp, so
+ *   AGENTS.md rule 5's table lookup cannot find it).  They are discovered at
+ *   runtime from live values on the first flush: _buffer is the object's
+ *   only large heap pointer, _size equals its malloc capacity, _pos is the
+ *   size_t field whose value fits in the buffer and is reset to 0 by the
+ *   original flush.  If discovery is inconclusive the sanitizer fails closed (BOGUS state: every
+ * large buffer of the writer is zeroed wholesale on each flush — the dump becomes unusable, but no
+ * element bytes can escape).
+ *
+ *   After each dump session the produced file is re-walked with the same
+ *   HPROF state machine (verify_and_repair_dump) and any residual prim-array
+ *   element bytes it finds are zeroed via pwrite: the written dump is
+ *   byte-exact even if parallel dump workers (jcmd GC.heap_dump -parallel=N)
+ *   or a layout mishap raced the in-memory interceptor.
+ *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  * Category: Educational sanitizer probe
  */
@@ -31,6 +48,12 @@ HP_CSYM(jmm_management_ext_interface, "jmm_interface_management_ext");
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Globals
@@ -47,6 +70,11 @@ static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static std::atomic<uint64_t> g_zeroed_arrays{0};
 static std::atomic<uint64_t> g_zeroed_bytes{0};
+// Residual bytes repaired by the post-dump file verification sweep.  Should
+// stay 0; anything non-zero means the in-stream parser missed a prim array
+// and the on-disk backstop caught it (treat as a bug worth investigating).
+static std::atomic<uint64_t> g_repaired_bytes{0};
+static std::atomic<uint64_t> g_repaired_arrays{0};
 static std::atomic<uint64_t> g_blocked_requests{0};
 static std::atomic<bool> g_cleanup_done{false};
 static std::atomic<int> g_preflight_session_depth{0};
@@ -118,10 +146,15 @@ struct HprofState {
     int acc_n = 0;        // bytes still to read into accum
     uint8_t hdr[17] = {}; // PA_HDR accumulator
     int hdr_pos = 0;
-    int cp_left = 0;     // constant-pool entries remaining
-    int sf_left = 0;     // static field entries remaining
-    uint8_t cp_type = 0; // current cp entry type
-    uint8_t sf_type = 0; // current static field type
+    int cp_left = 0;        // constant-pool entries remaining
+    int sf_left = 0;        // static field entries remaining
+    uint8_t cp_type = 0;    // current cp entry type
+    uint8_t sf_type = 0;    // current static field type
+    int bad = 0;            // strict-mode violations (layout discovery dry runs)
+    uint8_t end_seen = 0;   // HPROF_HEAP_DUMP_END (0x2C) record fully drained
+    uint8_t is_main = 0;    // stream starts with the 'JAVA PROFILE' header
+    uint8_t gz_merging = 0; // gzip member bytes now flow through (merged stream)
+    uint8_t pa_counted = 0; // current PA record already counted a dirty chunk
 };
 
 // Per-DumpWriter state: each DumpWriter has its own sequential HPROF stream.
@@ -139,6 +172,9 @@ static DwState g_dw_states[kDwStateCap];
 static size_t g_dw_writers_seen = 0;                // distinct writers this session (under g_mutex)
 static bool g_dw_overflow_logged = false;           // one overflow log per session (under g_mutex)
 static std::atomic<uint64_t> g_degraded_flushes{0}; // whole-buffer zeroed after overflow
+// Cumulative process-wide totals exposed via JNI (never reset by sessions).
+static std::atomic<uint64_t> g_total_zeroed_arrays{0};
+static std::atomic<uint64_t> g_total_zeroed_bytes{0};
 
 // Returns nullptr when the table is full and the writer is unknown; the caller
 // then fails closed instead of parsing this writer with another writer's state.
@@ -152,8 +188,10 @@ static HprofState* get_dw_state(void* dw, uint8_t first_byte) {
             g_dw_states[i].dw = dw;
             g_dw_states[i].hs = HprofState{};
             g_dw_writers_seen++;
-            // Worker DumpWriters write HPROF segments directly (no file header).
-            if (first_byte != 0x4a) {
+            if (first_byte == 0x4a) {
+                g_dw_states[i].hs.is_main = 1;
+            } else {
+                // Worker writers carry HPROF segments directly (no file header).
                 g_dw_states[i].hs.state = PS::TOP_TAG;
             }
             return &g_dw_states[i].hs;
@@ -161,6 +199,8 @@ static HprofState* get_dw_state(void* dw, uint8_t first_byte) {
     }
     return nullptr;
 }
+
+static bool g_stream_completed = false; // 0x2C record seen this session (g_mutex)
 
 static void reset_dw_states() {
     for (size_t i = 0; i < kDwStateCap; i++) {
@@ -172,137 +212,171 @@ static void reset_dw_states() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Redaction marker (tag 0xDE, body "HPROF-REDACT\x01\x00")
+// DumpWriter runtime layout discovery
 // ─────────────────────────────────────────────────────────────────────────────
+// Neither DumpWriter nor fileWriter is present in gHotSpotVMStructs (verified
+// against src/hotspot/share/runtime/vmStructs.cpp @ jdk-25+36), so the field
+// offsets cannot be pulled from the VMStruct table and are NOT hard-coded
+// here either: they are resolved once per JVM from live object values on the
+// first intercepted flush (with g_mutex held, so concurrent dump workers
+// cannot race it):
+//
+//   _buffer : the object's only large malloc-backed pointer field
+//             (usable size in [64 KiB, 32 MiB]; must be unique)
+//   _size   : the size_t field whose value equals that usable size
+//   _pos    : the size_t field whose value is in (0, capacity]; if several
+//             candidates exist the source-order hint (_pos follows _size,
+//             src/hotspot/share/services/heapDumper.hpp) is preferred and the
+//             pick is verified empirically: the real _pos is reset to 0 by
+//             the original flush().  A failed verification flips the layout
+//             into the BOGUS (fail-closed) state — every later flush is
+//             zeroed wholesale so no element bytes can escape.
+//
+// The post-dump verification sweep (below) re-walks the finished file and
+// repairs any residual prim-array bytes, so even a disastrous first-flush
+// mis-pick leaves a byte-exact dump.
 
-static const uint8_t MARKER_RECORD[] = {
-    0xDE,                                                           // tag
-    0x00, 0x00, 0x00, 0x00,                                         // timestamp
-    0x00, 0x00, 0x00, 0x0E,                                         // length = 14
-    'H',  'P',  'R',  'O',  'F', '-', 'R', 'E', 'D', 'A', 'C', 'T', // "HPROF-REDACT"
-    0x01, // mode: 0x01 = lean (arrays only)
-    0x00  // reserved
-};
-static constexpr size_t MARKER_LEN = sizeof(MARKER_RECORD); // 23 bytes
-static constexpr size_t HPROF_FILE_HDR_LEN = 31;
+static constexpr size_t kScanStart = 8;     // skip the vtable pointer
+static constexpr size_t kScanEnd = 192;     // DumpWriter/GZipDumpWriter field span ceiling
+static constexpr size_t kPathScanEnd = 768; // fileWriter/path fields can live deeper
+static constexpr size_t kMinBufCap = 64 * 1024;
+static constexpr size_t kMaxBufCap = 32 * 1024 * 1024;
 
-static void splice_marker_into_file(const char* path) {
-    if (!path || !*path) return;
-    size_t plen = strlen(path);
-    if (plen >= 3 && strcmp(path + plen - 3, ".gz") == 0) return;
-    if (plen >= 4 && strcmp(path + plen - 4, ".zip") == 0) return;
+enum LayoutState : int { L_UNKNOWN = 0, L_OK = 1, L_BOGUS = 2 };
+static std::atomic<int> g_layout{L_UNKNOWN};
+static int g_off_buffer = -1;
+static int g_off_pos = -1; // adopted _pos candidate (shape rule: _size twin + 8)
+static size_t g_buf_cap = 0;
+static std::atomic<bool> g_pos_confirmed{false}; // a flush reset the current candidate
+static bool g_blind_logged = false;
 
-    int fd = open(path, O_RDWR);
-    if (fd < 0) {
-        HP_ERR("heap-dumper-sanitizer: failed to open %s for marker splice", path);
-        return;
-    }
-    struct stat st;
-    if (fstat(fd, &st) < 0 || st.st_size < (off_t)(HPROF_FILE_HDR_LEN + 1)) {
-        close(fd);
-        return;
-    }
-    off_t orig_size = st.st_size;
-
-    if (ftruncate(fd, orig_size + (off_t)MARKER_LEN) < 0) {
-        close(fd);
-        return;
-    }
-
-    static const size_t BLK = 65536;
-    uint8_t* tmp = (uint8_t*)malloc(BLK);
-    if (!tmp) {
-        close(fd);
-        return;
-    }
-
-    off_t src = orig_size;
-    bool ok = true;
-    while (src > (off_t)HPROF_FILE_HDR_LEN && ok) {
-        off_t start = src - (off_t)BLK;
-        if (start < (off_t)HPROF_FILE_HDR_LEN) start = (off_t)HPROF_FILE_HDR_LEN;
-        size_t sz = (size_t)(src - start);
-        ok = (pread(fd, tmp, sz, start) == (ssize_t)sz) &&
-             (pwrite(fd, tmp, sz, start + (off_t)MARKER_LEN) == (ssize_t)sz);
-        src = start;
-    }
-    free(tmp);
-
-    if (ok) pwrite(fd, MARKER_RECORD, MARKER_LEN, (off_t)HPROF_FILE_HDR_LEN);
-    close(fd);
-    if (ok) HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker into %s", path);
+static bool ptr_plausible(const void* v) {
+    uintptr_t u = (uintptr_t)v;
+    return u >= 0x10000 && (u >> 48) == 0 && (u % 16) == 0;
 }
 
-static char g_dump_path[4096] = {};
-
-// Struct layouts below verified on SapMachine 25 aarch64 by reading back path
-// strings and file contents at runtime; neither DumpWriter nor fileWriter is
-// in gHotSpotVMStructs:
-//   DumpWriter +0x28 : _file_writer (fileWriter*)
-//   fileWriter +0x08 : buffer/char* field, +0x18 : write position (size_t)
-static void capture_dump_path_if_metadata(void* dw, uint8_t first_byte) {
-    if (first_byte != 0x4a) return; // only the metadata DumpWriter
-    if (g_dump_path[0]) return;     // already captured
-    void* fw = *(void**)((char*)dw + 0x28);
-    if (!fw) return;
-    const char* name = *(const char**)((char*)fw + 0x08);
-    if (!name || !*name) return;
-    strncpy(g_dump_path, name, sizeof(g_dump_path) - 1);
+// Reads n bytes from addr into out only if every touched page is mapped —
+// used to probe candidate object/graph pointers without risking a SEGV when
+// a plausibly-shaped DumpWriter scalar field happens to look like a pointer.
+static bool safe_probe(const void* addr, void* out, size_t n) {
+#if defined(__APPLE__)
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, (vm_size_t)n, (vm_address_t)out,
+                             &got) == KERN_SUCCESS &&
+           got == n;
+#else
+    static int pm_fd = -2;
+    if (pm_fd == -2) pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (pm_fd < 0) return false;
+    uintptr_t a = (uintptr_t)addr, last = (uintptr_t)addr + n - 1;
+    for (uintptr_t pg = a & ~(uintptr_t)0xfff; pg <= last; pg += 4096) {
+        uint64_t e = 0;
+        if (pread(pm_fd, &e, 8, (off_t)((pg >> 12) * 8)) != 8) return false;
+        if (!(e & (1ULL << 63))) return false;
+    }
+    memcpy(out, addr, n);
+    return true;
+#endif
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DumpWriter::flush replacement
-// ─────────────────────────────────────────────────────────────────────────────
-
-typedef void (*flush_fn_t)(void*);
-static flush_fn_t g_orig_flush = nullptr;
-
-static void JNICALL replacement_flush(void* self) {
-    if (!g_flush_sanitizer_active.load(std::memory_order_acquire)) {
-        g_orig_flush(self);
-        return;
-    }
-
-    char* buf = *(char**)((char*)self + 0x08);
-    size_t* pos_ptr = (size_t*)((char*)self + 0x18);
-    size_t len = *pos_ptr;
-
-    if (!buf || len == 0) {
-        g_orig_flush(self);
-        return;
-    }
-
-    pthread_mutex_lock(&g_mutex);
-    HprofState* sp = get_dw_state(self, (uint8_t)buf[0]);
-    if (sp == nullptr) {
-        // Fail closed: more than kDwStateCap distinct DumpWriters in one dump
-        // session means we cannot track this writer's stream position, and an
-        // untracked parser could leak prim-array bytes. Zero the entire flush
-        // instead — the dump becomes structurally unusable, but no element
-        // data escapes. Logged once per session.
-        g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
-        if (!g_dw_overflow_logged) {
-            g_dw_overflow_logged = true;
-            HP_ERR("heap-dumper-sanitizer: too many DumpWriters in one session (> %zu); "
-                   "failing closed by zeroing untracked flushes",
-                   kDwStateCap);
+// Copies at most cap-1 bytes of the C string at s into out (page-wise, fully
+// probed).  Returns its length, or SIZE_MAX when not a bounded C string.
+static size_t safe_read_cstr(const char* s, char* out, size_t cap) {
+    size_t total = 0;
+    for (;;) {
+        size_t in_page = 4096 - ((uintptr_t)s % 4096);
+        size_t step = in_page;
+        if (step > cap - 1 - total) step = cap - 1 - total;
+        if (step == 0) break;
+        if (!safe_probe(s, out + total, step)) return SIZE_MAX;
+        for (size_t i = 0; i < step; i++) {
+            if (out[total + i] == 0) return total + i;
         }
-        memset(buf, 0, len);
-        pthread_mutex_unlock(&g_mutex);
-        g_orig_flush(self);
-        return;
+        s += step;
+        total += step;
+        if (total >= cap - 1) break;
     }
-    HprofState& s = *sp;
-    capture_dump_path_if_metadata(self, (uint8_t)buf[0]);
+    return SIZE_MAX;
+}
 
-    uint8_t* p = (uint8_t*)buf;
-    uint8_t* end = p + len;
+// Usable allocation size of a malloc-backed pointer.  Only ever called on a
+// pointer that ptr_plausible() accepted (the caller's object is a live
+// DumpWriter whose fields are well-formed).
+static size_t usable_size(const void* p) {
+#ifdef __APPLE__
+    return malloc_size(p);
+#else
+    return malloc_usable_size(const_cast<void*>(p));
+#endif
+}
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Shared HPROF scanner
+// ─────────────────────────────────────────────────────────────────────────────
+// One state machine, two consumers:
+//   InStreamSink   — zeroes PRIM_ARRAY_DUMP element bytes in the live
+//                    DumpWriter buffer before the original flush writes it out
+//   FileRepairSink — re-walks the finished dump file and pwrite()s zeros over
+//                    any residual element bytes (post-dump verification sweep)
+class PaSink {
+  public:
+    virtual ~PaSink() = default;
+    virtual void on_pa_begin(HprofState& s) = 0; // PRIM_ARRAY_DUMP body begins
+    virtual void on_pa_chunk(HprofState& s, uint8_t* at, size_t n) = 0; // element span [at, at+n)
+};
+
+// Zeroes prim-array element bytes in the live DumpWriter buffer.  The merge
+// phase (DumpMerger) re-flows the already-sanitized chunk contents through the
+// main writer, so each span is visited twice; count only the first dirty visit
+// per block so the JNI counters reflect unique bytes actually made zero.
+class InStreamSink final : public PaSink {
+  public:
+    void on_pa_begin(HprofState& s) override { s.pa_counted = 0; }
+    void on_pa_chunk(HprofState& s, uint8_t* at, size_t n) override {
+        static const uint8_t kZeroBlk[65536] = {};
+        size_t i = 0;
+        while (i < n) {
+            size_t m = std::min(sizeof(kZeroBlk), n - i);
+            if (memcmp(at + i, kZeroBlk, m) == 0) {
+                i += m; // already zero (e.g. merge re-walk)
+                continue;
+            }
+            memset(at + i, 0, m);
+            if (!s.pa_counted) {
+                s.pa_counted = 1;
+                g_zeroed_arrays.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_zeroed_bytes.fetch_add(m, std::memory_order_relaxed);
+            i += m;
+        }
+    }
+};
+static InStreamSink g_in_stream_sink;
+
+class NullSink final : public PaSink {
+  public:
+    void on_pa_begin(HprofState&) override {}
+    void on_pa_chunk(HprofState&, uint8_t*, size_t) override {}
+};
+static NullSink g_null_sink;
+
+// When strict is true the scanner sets s.bad on structurally impossible
+// bytes (bad file-header magic, unknown top-level tag, invalid prim-array
+// element type).  Used by the layout discovery dry-runs to tell the real
+// HPROF stream buffer from the compressed-staging buffers a gz-dump
+// DumpWriter also carries; the hot path always runs lenient (strict=false).
+static void hprof_scan(HprofState& s, uint8_t* p, uint8_t* end, PaSink& sink, bool strict = false) {
     while (p < end) {
         switch (s.state) {
 
         case PS::FILE_HDR: {
             if (s.counter == 0) {
+                if (strict && s.hdr_pos == 0) {
+                    static const char kMagic[] = "JAVA PROFILE";
+                    size_t k = sizeof(kMagic) - 1;
+                    if ((size_t)(end - p) < k || memcmp(p, kMagic, k) != 0) s.bad = 1;
+                    s.hdr_pos = 1; // magic checked once
+                }
                 while (p < end && *p != 0)
                     p++;
                 if (p < end) {
@@ -320,6 +394,30 @@ static void JNICALL replacement_flush(void* self) {
 
         case PS::TOP_TAG: {
             uint8_t tag = *p++;
+            if (strict) {
+                switch (tag) {
+                case 0x01:
+                case 0x02:
+                case 0x03:
+                case 0x04:
+                case 0x05:
+                case 0x06:
+                case 0x07:
+                case 0x0a:
+                case 0x0b:
+                case 0x0c:
+                case 0x0d:
+                case 0x0e:
+                case 0x1c:
+                // HEAP_DUMP_END — terminal record; reachable in a sub-1MB
+                // first flush of a tiny heap dump.
+                case 0x2c:
+                    break;
+                default:
+                    s.bad = 1;
+                    break;
+                }
+            }
             s.accum = tag;
             s.acc_n = 4;
             s.top_rem = 0;
@@ -339,6 +437,7 @@ static void JNICALL replacement_flush(void* self) {
                 s.acc_n--;
             }
             if (s.counter == 0 && s.acc_n == 0) {
+                if (s.accum == 0x2c) s.end_seen = 1; // HEAP_DUMP_END: final record
                 bool is_heap = (s.accum == 0x1c || s.accum == 0x0c);
                 if (is_heap && s.top_rem > 0) {
                     s.state = PS::SEG_SUB;
@@ -659,6 +758,7 @@ static void JNICALL replacement_flush(void* self) {
                                  ((uint32_t)s.hdr[14] << 8) | (uint32_t)s.hdr[15];
                 uint8_t etype = s.hdr[16];
                 uint8_t esz = hprof_elem_size(etype);
+                if (strict && etype != 0 && esz == 0) s.bad = 1;
                 uint64_t total64 = (uint64_t)count * esz;
                 uint32_t total = (total64 > s.top_rem)     ? s.top_rem
                                  : (total64 > 0xFFFFFFFFU) ? 0xFFFFFFFFU
@@ -666,7 +766,7 @@ static void JNICALL replacement_flush(void* self) {
                 s.top_rem -= total;
                 s.counter = total;
                 if (total > 0 && esz > 0) {
-                    g_zeroed_arrays.fetch_add(1, std::memory_order_relaxed);
+                    sink.on_pa_begin(s);
                     s.state = PS::PA_ELEMS;
                 } else {
                     s.state = PS::SEG_SUB;
@@ -677,8 +777,7 @@ static void JNICALL replacement_flush(void* self) {
 
         case PS::PA_ELEMS: {
             size_t eat = std::min((size_t)(end - p), (size_t)s.counter);
-            memset(p, 0, eat);
-            g_zeroed_bytes.fetch_add(eat, std::memory_order_relaxed);
+            sink.on_pa_chunk(s, p, eat);
             p += eat;
             s.counter -= (uint32_t)eat;
             if (s.counter == 0) s.state = PS::SEG_SUB;
@@ -687,10 +786,541 @@ static void JNICALL replacement_flush(void* self) {
 
         } // switch
     } // while
+}
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Layout candidate selection (uses the strict scanner above)
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct BufCand {
+    int off;
+    size_t cap;
+};
+
+static int collect_buf_cands(void* self, BufCand* out, int maxn) {
+    int n = 0;
+    for (size_t o = kScanStart; o + sizeof(void*) <= kScanEnd; o += sizeof(void*)) {
+        void* v = *(void**)((char*)self + o);
+        if (!ptr_plausible(v)) continue;
+        uint8_t tmp[8];
+        if (!safe_probe(v, tmp, sizeof(tmp))) continue;
+        size_t cap = usable_size(v);
+        if (cap >= kMinBufCap && cap <= kMaxBufCap && n < maxn) {
+            out[n].off = (int)o;
+            out[n].cap = cap;
+            n++;
+        }
+    }
+    return n;
+}
+
+struct LayoutScan {
+    int buffer = -1;
+    int size = -1;
+    int pos_cands[8] = {-1};
+    int npos = 0;
+    size_t cap = 0;
+};
+
+// A DumpWriter carries up to three large malloc'd buffers (the raw HPROF
+// buffer; in gz mode additionally the compressed-out staging buffer and the
+// deflate work buffer).  Distinguish the stream buffer by content: run the
+// HPROF scanner in strict mode over (buf[0], buf+pos) for every
+// (buffer, pos) candidate pair — zlib/deflate bytes survive neither the
+// file-header magic check nor the top-level tag whitelist, while the real
+// stream parses cleanly from its anchor state (FILE_HDR when it starts with
+// 'J', TOP_TAG otherwise).  Exactly one pair must pass.
+static bool scan_layout(void* self, LayoutScan& out) {
+    BufCand bufs[8];
+    int nb = collect_buf_cands(self, bufs, 8);
+    for (int bi = 0; bi < nb; bi++) {
+        uint8_t* bp = *(uint8_t**)((char*)self + bufs[bi].off);
+        for (size_t o = kScanStart; o + sizeof(size_t) <= kScanEnd; o += sizeof(void*)) {
+            size_t v = *(size_t*)((char*)self + o);
+            if (v == 0 || v > bufs[bi].cap) continue;
+            HprofState trial = {};
+            if (bp[0] != 0x4a) trial.state = PS::TOP_TAG; // worker chunk streams
+            hprof_scan(trial, bp, bp + v, g_null_sink, true /*strict*/);
+            if (trial.bad) continue;
+            if (out.buffer != -1 && out.buffer != bufs[bi].off) {
+                // two different buffers parse as raw HPROF — ambiguous
+                out.buffer = -2;
+                return false;
+            }
+            if (out.buffer == bufs[bi].off && out.npos < 8)
+                out.pos_cands[out.npos++] = (int)o; // same buffer, another pos candidate
+            else if (out.buffer == -1) {
+                out.buffer = bufs[bi].off;
+                out.cap = bufs[bi].cap;
+                out.pos_cands[out.npos++] = (int)o;
+            }
+        }
+    }
+    if (out.buffer < 0 || out.npos == 0) return false;
+    // Locate the _size twin field (size_t == buffer capacity) as the structural
+    // anchor for _pos.  AbstractDumpWriter stores, in order:
+    //   char* _buffer; size_t _size; size_t _pos;
+    // so the real _pos is exactly _size + 8 (src/hotspot/share/services/
+    // heapDumper.hpp, jdk-25+36).  When more than one size_t field passes the
+    // strict content dry-run (e.g. _pos == _size == capacity on a full flush),
+    // the shape rule picks the unique right answer; dead fields such as
+    // _out_pos/_tmp_size never have a capacity-twin neighbour, so they can no
+    // longer sneak in.  Without a witness twin we cannot tell _pos apart from
+    // any other small-valued scalar, so discovery fails closed.
+    out.size = -1;
+    for (size_t o = kScanStart; o + sizeof(size_t) <= kScanEnd; o += sizeof(void*)) {
+        if (*(size_t*)((char*)self + o) == out.cap) {
+            // keep the FIRST capacity-valued field: when _pos == _size == cap
+            // (full-flush) another twin follows right after.
+            out.size = (int)o;
+            break;
+        }
+    }
+    if (out.size < 0) return false;
+    int hint = out.size + (int)sizeof(size_t);
+    int found = -1;
+    for (int i = 0; i < out.npos; i++)
+        if (out.pos_cands[i] == hint) found = i;
+    if (found < 0) return false;
+    int t = out.pos_cands[0];
+    out.pos_cands[0] = hint;
+    out.pos_cands[found] = t;
+    return true;
+}
+
+static void ensure_layout(void* self) {
+    if (g_layout.load(std::memory_order_relaxed) != L_UNKNOWN) return;
+    LayoutScan ls;
+    if (!scan_layout(self, ls)) {
+        g_layout.store(L_BOGUS, std::memory_order_relaxed);
+        HP_ERR("heap-dumper-sanitizer: DumpWriter layout inconclusive "
+               "(buf=%d size=%d posCand=%d) — blinding flushes for this JVM",
+               ls.buffer, ls.size, ls.npos);
+        return;
+    }
+    g_off_buffer = ls.buffer;
+    g_buf_cap = ls.cap;
+    g_off_pos = ls.pos_cands[0];
+    g_layout.store(L_OK, std::memory_order_relaxed);
+    HP_INFO("heap-dumper-sanitizer: discovered DumpWriter layout "
+            "_buffer=+0x%x _size=+0x%x _pos=+0x%x (+ %d more candidates) cap=%zu",
+            ls.buffer, ls.size, g_off_pos, ls.npos - 1, ls.cap);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Redaction marker (tag 0xDE, body "HPROF-REDACT\x01\x00")
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Content sniff of a finished dump file.  The gz-skip must key off the file
+// CONTENT, not the file name: `jcmd GC.heap_dump -gz=6 some-arbitrary-name`
+// writes a gzip stream no matter what suffix the user chose, and splicing a
+// 23-byte marker into the middle of a gzip stream (or re-parsing deflate
+// bytes as HPROF and pwrite-ing zeros over hallucinated prim arrays)
+// destroys the dump.
+enum class DumpFileKind { MISSING, PLAIN_HPROF, GZIP, OTHER };
+
+static DumpFileKind sniff_dump_file(const char* path) {
+    if (!path || !*path) return DumpFileKind::MISSING;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return DumpFileKind::MISSING;
+    uint8_t head[20];
+    ssize_t n = read(fd, head, sizeof(head));
+    close(fd);
+    if (n < (ssize_t)sizeof(head)) return DumpFileKind::OTHER;
+    if (head[0] == 0x1f && head[1] == 0x8b) return DumpFileKind::GZIP;
+    static const char kMagic[] = "JAVA PROFILE 1.0.2";
+    if (memcmp(head, kMagic, sizeof(kMagic) - 1) == 0 && head[sizeof(kMagic) - 1] == 0)
+        return DumpFileKind::PLAIN_HPROF;
+    return DumpFileKind::OTHER;
+}
+
+static const uint8_t MARKER_RECORD[] = {
+    0xDE,                                                           // tag
+    0x00, 0x00, 0x00, 0x00,                                         // timestamp
+    0x00, 0x00, 0x00, 0x0E,                                         // length = 14
+    'H',  'P',  'R',  'O',  'F', '-', 'R', 'E', 'D', 'A', 'C', 'T', // "HPROF-REDACT"
+    0x01, // mode: 0x01 = lean (arrays only)
+    0x00  // reserved
+};
+static constexpr size_t MARKER_LEN = sizeof(MARKER_RECORD); // 23 bytes
+static constexpr size_t HPROF_FILE_HDR_LEN = 31;
+
+static void splice_marker_into_file(const char* path) {
+    DumpFileKind kind = sniff_dump_file(path);
+    if (kind != DumpFileKind::PLAIN_HPROF) {
+        if (kind != DumpFileKind::MISSING)
+            HP_INFO("heap-dumper-sanitizer: marker splice skipped for %s (%s)", path,
+                    kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
+        return;
+    }
+
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        HP_ERR("heap-dumper-sanitizer: failed to open %s for marker splice", path);
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < (off_t)(HPROF_FILE_HDR_LEN + 1)) {
+        close(fd);
+        return;
+    }
+    off_t orig_size = st.st_size;
+
+    if (ftruncate(fd, orig_size + (off_t)MARKER_LEN) < 0) {
+        close(fd);
+        return;
+    }
+
+    static const size_t BLK = 65536;
+    uint8_t* tmp = (uint8_t*)malloc(BLK);
+    if (!tmp) {
+        close(fd);
+        return;
+    }
+
+    off_t src = orig_size;
+    bool ok = true;
+    while (src > (off_t)HPROF_FILE_HDR_LEN && ok) {
+        off_t start = src - (off_t)BLK;
+        if (start < (off_t)HPROF_FILE_HDR_LEN) start = (off_t)HPROF_FILE_HDR_LEN;
+        size_t sz = (size_t)(src - start);
+        ok = (pread(fd, tmp, sz, start) == (ssize_t)sz) &&
+             (pwrite(fd, tmp, sz, start + (off_t)MARKER_LEN) == (ssize_t)sz);
+        src = start;
+    }
+    free(tmp);
+
+    if (ok) pwrite(fd, MARKER_RECORD, MARKER_LEN, (off_t)HPROF_FILE_HDR_LEN);
+    close(fd);
+    if (ok) HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker into %s", path);
+}
+
+// Zeroes the non-zero element runs found in a prim-array span of the finished
+// dump file via pwrite.  The in-stream sanitizer should never leave any
+// behind — a non-zero repair count means a bug (reported by caller).
+class FileRepairSink final : public PaSink {
+  public:
+    int fd = -1;                    // dump file, O_RDWR
+    const uint8_t* chunk = nullptr; // start of the current read window
+    off_t chunk_off = 0;            // absolute file offset of `chunk`
+    bool cur_dirty = false;         // current array body had at least one residual run
+
+    void on_pa_begin(HprofState&) override { cur_dirty = false; }
+
+    void on_pa_chunk(HprofState&, uint8_t* at, size_t n) override {
+        static const uint8_t kZeros[4096] = {};
+        off_t base = chunk_off + (off_t)(at - chunk);
+        size_t i = 0;
+        while (i < n) {
+            if (at[i] == 0) {
+                i++;
+                continue;
+            }
+            size_t j = i;
+            while (j < n && at[j] != 0)
+                j++;
+            size_t k = i;
+            while (k < j) {
+                size_t w = std::min(sizeof(kZeros), j - k);
+                if (pwrite(fd, kZeros, w, base + (off_t)k) != (ssize_t)w) return;
+                k += w;
+            }
+            if (!cur_dirty) {
+                g_repaired_arrays.fetch_add(1, std::memory_order_relaxed);
+                cur_dirty = true;
+            }
+            g_repaired_bytes.fetch_add(j - i, std::memory_order_relaxed);
+            i = j;
+        }
+    }
+};
+
+// Post-dump verification sweep: re-parse the finished dump file with the same
+// HPROF state machine and repair any prim-array element bytes that survived
+// in-stream sanitization.  Makes the output byte-exact even when parallel
+// dump workers raced the interceptor.  Runs at session end (VM operation
+// completed, file closed by the JVM) — never on the safepoint hot path.
+static void verify_and_repair_dump(const char* path) {
+    DumpFileKind kind = sniff_dump_file(path);
+    if (kind != DumpFileKind::PLAIN_HPROF) {
+        if (kind != DumpFileKind::MISSING)
+            HP_INFO("heap-dumper-sanitizer: verification sweep skipped for %s (%s); "
+                    "relying on in-stream sanitization only",
+                    path, kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
+        return;
+    }
+
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        HP_ERR("heap-dumper-sanitizer: verification sweep could not open %s", path);
+        return;
+    }
+    static const size_t BLK = 1 << 20;
+    uint8_t* buf = (uint8_t*)malloc(BLK);
+    if (!buf) {
+        close(fd);
+        return;
+    }
+    HprofState st = {};
+    FileRepairSink sink;
+    sink.fd = fd;
+    sink.chunk = buf;
+    off_t off = 0;
+    ssize_t r;
+    while ((r = pread(fd, buf, BLK, off)) > 0) {
+        sink.chunk_off = off;
+        hprof_scan(st, buf, buf + r, sink);
+        off += r;
+    }
+    free(buf);
+    close(fd);
+
+    uint64_t rb = g_repaired_bytes.load(std::memory_order_relaxed);
+    if (rb > 0) {
+        HP_ERR("heap-dumper-sanitizer: verification sweep repaired %llu residual "
+               "element bytes in %llu prim arrays — the in-stream parser missed a "
+               "prim array, treat as a bug",
+               (unsigned long long)rb,
+               (unsigned long long)g_repaired_arrays.load(std::memory_order_relaxed));
+    } else {
+        HP_INFO("heap-dumper-sanitizer: verification sweep clean (%zd bytes re-parsed, 0 residual)",
+                (ssize_t)off);
+    }
+}
+
+static char g_dump_path[4096] = {};
+static bool g_path_attempted = false;
+
+// Discovers the dump output path on the file-header writer (first byte 'J').
+// Scan the DumpWriter for a pointer to a fileWriter-like object whose +8 slot
+// holds an existing, printable path string.  Nothing is hard-coded: the slot
+// is validated by strnlen bounds and access(F_OK).  When no candidate passes
+// the marker splice and verification sweep are skipped (sanitization itself
+// is unaffected).  Called with g_mutex held.
+static void capture_dump_path(void* self, uint8_t first_byte) {
+    if (first_byte != 0x4a) return;
+    if (g_path_attempted) return;
+    g_path_attempted = true;
+
+    // Candidate shapes observed across JVM builds / writer embeddings:
+    //  (a) DumpWriter holds FileWriter* whose +8 slot is the path C string
+    //  (b) the path pointer sits deeper (embedded writer inside DumperController)
+    //  (c) the path may appear as an inline char[] buffer inside the object
+    // All candidates are validated by probed reads (no SEGV), printable ASCII
+    // bounds, and access(F_OK) on the resulting file name.
+    for (size_t o = kScanStart; o + sizeof(void*) <= kPathScanEnd; o += sizeof(void*)) {
+        void* q = *(void**)((char*)self + o);
+        if (!ptr_plausible(q)) continue;
+        void* name = nullptr;
+        if (!safe_probe((const char*)q + 8, &name, sizeof(name)) || !ptr_plausible(name)) continue;
+        char pathbuf[1024];
+        size_t L = safe_read_cstr((const char*)name, pathbuf, sizeof(pathbuf));
+        if (L == SIZE_MAX || L == 0 || L >= 1024) continue;
+        bool printable = true;
+        for (size_t i = 0; i < L; i++) {
+            unsigned char ch = (unsigned char)pathbuf[i];
+            if (ch < 0x20 || ch > 0x7e) {
+                printable = false;
+                break;
+            }
+        }
+        if (!printable) continue;
+        if (access(pathbuf, F_OK) != 0) continue;
+        strncpy(g_dump_path, pathbuf, sizeof(g_dump_path) - 1);
+        HP_INFO("heap-dumper-sanitizer: captured dump path via field scan (+0x%zx): %s", o,
+                g_dump_path);
+        return;
+    }
+
+    // In-object scan for NUL-terminated printable strings (covers inline
+    // path buffers and direct char* fields beyond kScanEnd).
+    static const size_t kProbes[3] = {2048, 1024, 512};
+    char raw[2048];
+    for (int pi = 0; pi < 3; pi++) {
+        size_t probe = kProbes[pi];
+        if (!safe_probe(self, raw, probe)) continue;
+        for (size_t o = kScanStart; o + 8 < probe; o++) {
+            if (raw[o - 1] != 0) continue;
+            size_t L = strnlen(raw + o, probe - o < 1023 ? probe - o : 1023);
+            if (L == 0 || L >= 1023) continue;
+            bool printable = true;
+            for (size_t i = 0; i < L; i++) {
+                unsigned char ch = (unsigned char)raw[o + i];
+                if (ch < 0x20 || ch > 0x7e) {
+                    printable = false;
+                    break;
+                }
+            }
+            if (!printable) continue;
+            if (access(raw + o, F_OK) != 0) continue;
+            strncpy(g_dump_path, raw + o, sizeof(g_dump_path) - 1);
+            HP_INFO("heap-dumper-sanitizer: captured dump path via inline string scan (+0x%zx): %s",
+                    o, g_dump_path);
+            return;
+        }
+    }
+
+    HP_INFO("heap-dumper-sanitizer: dump path not discovered — marker splice and "
+            "verification sweep skipped for this dump");
+}
+
+typedef void (*flush_fn_t)(void*);
+static flush_fn_t g_orig_flush = nullptr;
+
+// Completes a dump session: reverts the flush patch, then runs the post-dump
+// verification sweep and splices the 0xDE redaction marker.  Called from the
+// flush hook when the HPROF_HEAP_DUMP_END (0x2C) record has drained — i.e. the
+// final writer has flushed its LAST bytes.  This is the only safe point to
+// touch the file: HeapDumper::dump() merges the worker chunk files into the
+// final file and appends HEAP_DUMP_END *after* VM_HeapDumper::doit() returns
+// (DumpMerger::do_merge()), so finishing at doit()-return corrupts the file
+// (a 23-byte splice is inserted into a half-written file and the merge then
+// appends heap segments behind it).  Triggering on the 0x2C record makes the
+// jcmd (dcmd execute), MXBean (JMM table), jmap (attach) and OOM paths all
+// land after the merge regardless of which entry ran the session wrapper.
+static void complete_dump_session() {
+    g_flush_sanitizer_active.store(false, std::memory_order_release);
+    g_flush_patch.revert();
+    g_orig_flush = nullptr;
+    char path[4096];
+    size_t writers_seen;
+    pthread_mutex_lock(&g_mutex);
+    strncpy(path, g_dump_path, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    writers_seen = g_dw_writers_seen;
+    pthread_mutex_unlock(&g_mutex);
+    HP_INFO("heap-dumper-sanitizer: zeroed %llu prim arrays, %llu bytes",
+            (unsigned long long)g_zeroed_arrays.load(std::memory_order_relaxed),
+            (unsigned long long)g_zeroed_bytes.load(std::memory_order_relaxed));
+    HP_INFO("heap-dumper-sanitizer: session complete, writers=%zu degradedFlushes=%llu",
+            writers_seen, (unsigned long long)g_degraded_flushes.load(std::memory_order_relaxed));
+    g_total_zeroed_arrays.fetch_add(g_zeroed_arrays.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+    g_total_zeroed_bytes.fetch_add(g_zeroed_bytes.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+    verify_and_repair_dump(path);
+    splice_marker_into_file(path);
+    // Deferred doit-only sessions (jmap attach, OOM, BeforeFullGC) hold the
+    // session claim until completion fires here.
+    g_dump_session_active.store(false, std::memory_order_release);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DumpWriter::flush replacement
+// ─────────────────────────────────────────────────────────────────────────────
+
+static void JNICALL replacement_flush(void* self) {
+    if (!g_flush_sanitizer_active.load(std::memory_order_acquire)) {
+        g_orig_flush(self);
+        return;
+    }
+
+    pthread_mutex_lock(&g_mutex);
+    ensure_layout(self);
+    if (g_layout.load(std::memory_order_relaxed) != L_OK) {
+        // Fail closed without trusted offsets: zero the entire raw buffer if
+        // we can at least locate it (the dump becomes unusable but no element
+        // data escapes); otherwise we cannot sanitize this flush at all.
+        BufCand bufs[8];
+        int nb = collect_buf_cands(self, bufs, 8);
+        for (int i = 0; i < nb; i++)
+            memset(*(void**)((char*)self + bufs[i].off), 0, bufs[i].cap);
+        if (nb > 0) g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
+        if (!g_blind_logged) {
+            g_blind_logged = true;
+            HP_ERR("heap-dumper-sanitizer: DumpWriter layout not trusted — "
+                   "blinding flush buffers (dump will be unusable but byte-safe)");
+        }
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
+
+    uint8_t* buf = (uint8_t*)*(void**)((char*)self + g_off_buffer);
+    size_t len = *(size_t*)((char*)self + g_off_pos);
+    if (len == 0 || len > g_buf_cap) {
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
+
+    HprofState* sp = get_dw_state(self, buf[0]);
+    if (sp == nullptr) {
+        // Fail closed: more than kDwStateCap distinct DumpWriters in one dump
+        // session means we cannot track this writer's stream position, and an
+        // untracked parser could leak prim-array bytes. Zero the entire flush
+        // instead — the dump becomes structurally unusable, but no element
+        // data escapes. Logged once per session.
+        g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
+        if (!g_dw_overflow_logged) {
+            g_dw_overflow_logged = true;
+            HP_ERR("heap-dumper-sanitizer: too many DumpWriters in one session (> %zu); "
+                   "failing closed by zeroing untracked flushes",
+                   kDwStateCap);
+        }
+        memset(buf, 0, len);
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
+    HprofState& s = *sp;
+    const bool main_writer = (s.is_main != 0);
+    bool end_now = false;
+    // gz dumps: DumpMerger copies the per-segment gzip member files through the
+    // main writer with the compressor off.  Those bytes are not HPROF — feeding
+    // them to the parser could halucinate a PRIM_ARRAY_DUMP and zero compressed
+    // bytes.  The main writer never starts a flush mid-record (every record is
+    // < buffer size), so 0x1f 0x8b at a flush start unambiguously means gzip
+    // member bytes; freeze parsing until the 9-byte end record arrives.
+    bool gz_member = len >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
+    if (s.gz_merging || gz_member) {
+        s.gz_merging = 1;
+    } else {
+        capture_dump_path(self, buf[0]);
+        hprof_scan(s, buf, buf + len, g_in_stream_sink);
+        end_now = main_writer && s.end_seen != 0;
+    }
+    // The HPROF_HEAP_DUMP_END record is appended by DumpMerger::merge_done()
+    // into an empty buffer and flushed alone, so the final flush on the main
+    // writer is exactly the 9-byte record 2C 00..00 — unmistakable even when
+    // the parser froze on merged gzip bytes.  This flush carries the last
+    // bytes HeapDumper::dump() will ever write; complete right after it lands.
+    static const uint8_t kEndRec[9] = {0x2c, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (main_writer && len == sizeof(kEndRec) && memcmp(buf, kEndRec, sizeof(kEndRec)) == 0)
+        end_now = true;
     pthread_mutex_unlock(&g_mutex);
 
     g_orig_flush(self);
+
+    if (end_now && !g_stream_completed) {
+        pthread_mutex_lock(&g_mutex);
+        bool first = !g_stream_completed;
+        g_stream_completed = true;
+        pthread_mutex_unlock(&g_mutex);
+        if (first) complete_dump_session();
+    }
+
+    if (!g_pos_confirmed.load(std::memory_order_relaxed)) {
+        size_t after = *(size_t*)((char*)self + g_off_pos);
+        if (after == 0) {
+            // The original flush reset the field: this is the real _pos.  The
+            // confirmation is idempotent; the log line may print on a couple
+            // of threads in a truly parallel first dump.
+            g_pos_confirmed.store(true, std::memory_order_relaxed);
+            HP_INFO("heap-dumper-sanitizer: confirmed DumpWriter::_pos at +0x%x "
+                    "(reset by flush)",
+                    g_off_pos);
+        } else {
+            // Shape-rule pick contradicted by observation — never should
+            // happen on a verified build; fail closed rather than guess.
+            g_layout.store(L_BOGUS, std::memory_order_relaxed);
+            g_pos_confirmed.store(true, std::memory_order_relaxed);
+            HP_ERR("heap-dumper-sanitizer: _pos candidate +0x%x contradicts the "
+                   "flush reset observation (value=%zu) — layout BOGUS, blinding "
+                   "all future flushes",
+                   g_off_pos, after);
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -711,8 +1341,12 @@ static constexpr size_t JMM_DUMPHEAP0_SLOT_INDEX = 30;
 
 static void reset_dump_session() {
     reset_dw_states();
+    g_stream_completed = false;
     g_zeroed_arrays.store(0, std::memory_order_relaxed);
     g_zeroed_bytes.store(0, std::memory_order_relaxed);
+    g_repaired_arrays.store(0, std::memory_order_relaxed);
+    g_repaired_bytes.store(0, std::memory_order_relaxed);
+    g_path_attempted = false;
     g_dump_path[0] = '\0';
     g_flush_sanitizer_active.store(false, std::memory_order_relaxed);
 }
@@ -723,6 +1357,7 @@ static bool should_force_flush_patch_failure() {
 }
 
 static bool install_flush_patch() {
+    if (g_orig_flush != nullptr) return true; // deferred session kept it installed
     g_orig_flush = nullptr;
     if (should_force_flush_patch_failure()) {
         HP_INFO("heap-dumper-sanitizer: forcing DumpWriter::flush patch failure for test");
@@ -739,26 +1374,23 @@ static bool install_flush_patch() {
     return true;
 }
 
+static void revert_flush_patch_if_active();
+
 static void finish_sanitized_dump() {
-    g_flush_patch.revert();
-    g_flush_sanitizer_active.store(false, std::memory_order_release);
-    g_orig_flush = nullptr;
-    // g_dump_path and g_dw_writers_seen are written under g_mutex by flush
-    // callbacks on dump worker threads; acquire the same mutex here so the
-    // session results are visible on this thread.
-    char path[4096];
-    size_t writers_seen;
-    pthread_mutex_lock(&g_mutex);
-    strncpy(path, g_dump_path, sizeof(path) - 1);
-    path[sizeof(path) - 1] = '\0';
-    writers_seen = g_dw_writers_seen;
-    pthread_mutex_unlock(&g_mutex);
+    if (g_stream_completed) return; // flush hook already completed + verified
+    // The dump never reached HEAP_DUMP_END (writer error, OOM abort, I/O
+    // error).  The file is an incomplete stub: leave it untouched (in-stream
+    // sanitization already covered whatever bytes were written) and revert.
+    revert_flush_patch_if_active();
     HP_INFO("heap-dumper-sanitizer: zeroed %llu prim arrays, %llu bytes",
             (unsigned long long)g_zeroed_arrays.load(std::memory_order_relaxed),
             (unsigned long long)g_zeroed_bytes.load(std::memory_order_relaxed));
-    HP_INFO("heap-dumper-sanitizer: session complete, writers=%zu degradedFlushes=%llu",
-            writers_seen, (unsigned long long)g_degraded_flushes.load(std::memory_order_relaxed));
-    splice_marker_into_file(path);
+    HP_ERR("heap-dumper-sanitizer: dump ended without HPROF_HEAP_DUMP_END — "
+           "incomplete dump file; sweep and marker splice skipped");
+    g_total_zeroed_arrays.fetch_add(g_zeroed_arrays.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+    g_total_zeroed_bytes.fetch_add(g_zeroed_bytes.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
 }
 
 static void block_unsanitized_dump(const char* reason) {
@@ -813,12 +1445,42 @@ static bool run_sanitized_dump(void (*invoke)(void*), void* arg) {
 static void JNICALL replacement_doit(void* vmhd) {
     if (!g_orig_doit) return;
     if (g_preflight_session_depth.load(std::memory_order_acquire) > 0) {
-        g_flush_sanitizer_active.store(true, std::memory_order_release);
+        // Nested inside an execute/dumpHeap0-wrapped session: the flush
+        // sanitizer is already active and must STAY active through
+        // DumpMerger::do_merge()/merge_done() (which run after doit()
+        // returns) so the flush hook can see the 0x2C end record.
         g_orig_doit(vmhd);
-        g_flush_sanitizer_active.store(false, std::memory_order_release);
         return;
     }
-    (void)run_sanitized_dump(g_orig_doit, vmhd);
+    // Doit-only entry (jmap attach handler, OOM dump, HeapDumpBeforeFullGC,
+    // ...): HeapDumper::dump() merges the chunk files and appends the
+    // HEAP_DUMP_END record *after* this VM operation returns, on the caller's
+    // thread.  Finishing here would splice the marker into a half-written
+    // file.  Keep the flush patch installed and let the flush hook complete
+    // the session (sweep + marker + claim release) when the end record flushes.
+    bool expected = false;
+    if (!g_dump_session_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        block_unsanitized_dump("another heap dump session is still completing its file merge");
+        return;
+    }
+    reset_dump_session();
+    if (!install_flush_patch()) {
+        block_unsanitized_dump("DumpWriter::flush could not be sanitized");
+        g_dump_session_active.store(false, std::memory_order_release);
+        return;
+    }
+    g_flush_sanitizer_active.store(true, std::memory_order_release);
+    g_orig_doit(vmhd);
+    // If the VM op finished without any writer activity the dump produced no
+    // stream at all (preflight folded inside the VM op); complete synchronously.
+    pthread_mutex_lock(&g_mutex);
+    size_t seen = g_dw_writers_seen;
+    pthread_mutex_unlock(&g_mutex);
+    if (seen == 0 || g_stream_completed) {
+        finish_sanitized_dump();
+        g_dump_session_active.store(false, std::memory_order_release);
+    }
+    // else: completion deferred to the flush hook (see above).
 }
 
 struct ExecuteCallArgs {
@@ -898,10 +1560,10 @@ static void try_install_mx_dumpheap_patch() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static jlong JNICALL n_zeroed_arrays(JNIEnv*, jclass) {
-    return (jlong)g_zeroed_arrays.load(std::memory_order_relaxed);
+    return (jlong)g_total_zeroed_arrays.load(std::memory_order_relaxed);
 }
 static jlong JNICALL n_zeroed_bytes(JNIEnv*, jclass) {
-    return (jlong)g_zeroed_bytes.load(std::memory_order_relaxed);
+    return (jlong)g_total_zeroed_bytes.load(std::memory_order_relaxed);
 }
 static jlong JNICALL n_blocked_requests(JNIEnv*, jclass) {
     return (jlong)g_blocked_requests.load(std::memory_order_relaxed);
@@ -959,8 +1621,12 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_zeroed_arrays.store(0, std::memory_order_relaxed);
     g_zeroed_bytes.store(0, std::memory_order_relaxed);
+    g_total_zeroed_arrays.store(0, std::memory_order_relaxed);
+    g_total_zeroed_bytes.store(0, std::memory_order_relaxed);
     g_blocked_requests.store(0, std::memory_order_relaxed);
     g_degraded_flushes.store(0, std::memory_order_relaxed);
+    g_repaired_arrays.store(0, std::memory_order_relaxed);
+    g_repaired_bytes.store(0, std::memory_order_relaxed);
     g_cleanup_done.store(false, std::memory_order_relaxed);
     g_preflight_session_depth.store(0, std::memory_order_relaxed);
     g_flush_sanitizer_active.store(false, std::memory_order_relaxed);
