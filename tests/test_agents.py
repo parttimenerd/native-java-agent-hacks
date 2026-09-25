@@ -546,7 +546,14 @@ def test_allocation_tracker_prints_stats():
     assert code == 0, f"demo exited {code}:\n{out}"
     assert "successfully patched G1CollectedHeap::mem_allocate()" in out, \
         f"Expected mem_allocate patch confirmation:\n{out}"
-    assert "allocation_tracker statistics:" in out, f"Missing stats dump:\n{out}"
+    assert "successfully patched G1CollectedHeap::allocate_new_tlab()" in out, \
+        f"Expected allocate_new_tlab patch confirmation:\n{out}"
+    assert "allocation_tracker statistics (VMDeath):" in out, \
+        f"Missing stats dump (VMDeath cleanup path):\n{out}"
+    # The demo must produce non-zero counts on BOTH allocation paths — a
+    # zero here means the patch is installed but intercepting nothing.
+    assert re.search(r"slow-path \(mem_allocate\) allocations: [1-9]", out), out
+    assert re.search(r"TLAB refills \(allocate_new_tlab\): *[1-9]", out), out
     assert "PASS: allocation-tracker demo completed" in out, out
 
 def test_jfr_throttle_override_patches_and_reverts():

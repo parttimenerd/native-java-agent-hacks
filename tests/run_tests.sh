@@ -41,8 +41,8 @@ echo ""
 
 # ── hotpatch slot verification ─────────────────────────────────────────────────
 echo "[hotpatch]"
-run_check "slot descriptors — all OK" \
-    "slot descriptors OK" \
+run_check "hotpatch ctest suite passed" \
+    "100% tests passed" \
     make -C "$REPO/hotpatch" test
 
 # ── thread-hider ───────────────────────────────────────────────────────────────
@@ -140,7 +140,7 @@ run_check "structured-jvm-log-bridge: defaultStream writes bridged back to Java 
 # ── experiments/heap-dumper-sanitizer ─────────────────────────────────────────
 echo "[experiments/heap-dumper-sanitizer]"
 run_check "heap-dumper-sanitizer: dump_field_value seam zeroes field payloads while preserving a real dump" \
-    "HEAP-DUMPER-SANITIZER calls=" \
+    "HEAP-DUMPER-SANITIZER zeroedArrays=" \
     make -C "$REPO/experiments/heap-dumper-sanitizer" test
 
 
