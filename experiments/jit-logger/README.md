@@ -21,6 +21,10 @@ compilation. `[jit-logger]` lines appear on stderr for each compiled method.
 
 ## Notes
 
-- If `ciMethod::print_short_name()` is not resolvable, the log line still
-  includes BCI and install status without the method name.
+- The `#n bci=.. install=.. method=` prefix is written to stderr; the method
+  name itself is emitted through the JVM `tty` stream (stdout) via
+  `ciMethod::print_short_name()` and the closing newline goes to stderr.
+  Merge both streams (`2>&1`) for intact lines.
+- If `ciMethod::print_short_name()` or the `tty` global is not resolvable,
+  the log line still includes BCI and install status without the method name.
 - Verified on: SapMachine 25 aarch64 macOS Sequoia.

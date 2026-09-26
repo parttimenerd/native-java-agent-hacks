@@ -13,7 +13,7 @@ Demo.class: Demo.java
 
 test: libmemory_pool_faker.$(LIB_EXT) Demo.class
 	@echo "=== memory-pool-faker: G1EdenPool::get_memory_usage vtable patch ==="
-	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/libmemory_pool_faker.$(LIB_EXT) \
+	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/libmemory_pool_faker.$(LIB_EXT) \
 	     -XX:+UseG1GC \
 	     -cp . Demo 2>&1); \
 	printf '%s\n' "$$output" | head -60; \

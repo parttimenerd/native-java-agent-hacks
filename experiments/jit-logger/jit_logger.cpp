@@ -37,6 +37,9 @@ static compile_method_fn_t g_orig = nullptr;
 static print_short_name_fn_t g_print_short_name = nullptr;
 static void* g_tty = nullptr;
 static std::atomic<uint64_t> g_count{0};
+// Serializes the 3-step record emission (prefix → name via tty → newline) so
+// parallel C2 compiler threads can't merge two records into one stderr line.
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // ── replacement ──────────────────────────────────────────────────────────
 static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target, int entry_bci,
@@ -45,12 +48,16 @@ static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target,
 
     // Print directly to tty via ciMethod::print_short_name if available
     if (g_print_short_name && g_tty) {
-        // Use fprintf to stderr so it doesn't interleave with tty
+        // Use fprintf to stderr so it doesn't interleave with tty.  The mutex
+        // keeps the prefix/name/newline triple of one record adjacent — without
+        // it two compiler threads' prefixes merge into a single line.
+        pthread_mutex_lock(&g_log_lock);
         fprintf(stderr, "[jit-logger] #%lu  bci=%d  install=%s  method=", (unsigned long)n,
                 entry_bci, install_code ? "yes" : "no");
         // print_short_name writes to the outputStream we pass
         g_print_short_name(target, g_tty);
         fprintf(stderr, "\n");
+        pthread_mutex_unlock(&g_log_lock);
     } else {
         HP_INFO("#%lu  bci=%d  install=%s", (unsigned long)n, entry_bci,
                 install_code ? "yes" : "no");
@@ -83,9 +90,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     g_print_short_name = (print_short_name_fn_t)hp::find_fn_by_demangled(
         HP_FN_ARGS(ciMethod, print_short_name, outputStream*));
 
-    // tty is a global variable in libjvm: outputStream* tty
+    // tty is a global variable in libjvm: outputStream* tty.  Probe the old
+    // internal-linkage spellings first, then the exported global (SapMachine
+    // 25: `outputStream* tty` lives at `_tty`, the hp::syms::tty probe).
     void** tty_ptr = (void**)hp::find_symbol_quiet("libjvm", tty_static_elf);
     if (!tty_ptr) tty_ptr = (void**)hp::find_symbol_quiet("libjvm", tty_static_macho);
+    if (!tty_ptr) tty_ptr = (void**)hp::find_symbol_quiet("libjvm", hp::syms::tty);
     if (tty_ptr) g_tty = *tty_ptr;
 
     if (!g_print_short_name || !g_tty) {
