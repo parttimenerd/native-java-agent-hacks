@@ -25,6 +25,11 @@ is not a production redaction tool.
   sanitization cannot be guaranteed.
 - Intercepts `VM_HeapDumper::doit()` (the VM safepoint operation that drives
   the entire heap dump) as a backstop for non-`jcmd` entry paths.
+- Patches the `FileWriter` destructor vtable slots (D0/D1 of `__ZTV10FileWriter`)
+  as the session finalize of last resort: a dump that dies mid-write (ENOSPC)
+  never emits the end record, and the destruction of the main writer is the
+  only lifecycle point that runs on every success and error path (see
+  "Session completion trigger").
 - Patches `DumpWriter::flush` (slot 3 of `__ZTV10DumpWriter`) globally while
   the dump runs.  Every byte that any `DumpWriter` instance flushes to its
   output (whether to a plain `FileWriter` or through `GZipCompressor`) passes
@@ -201,6 +206,23 @@ in deferred mode: the flush patch stays installed until the end record
 arrives, and the session claim is held so a racing second dump request is
 refused cleanly.
 
+The deferred mode has one hard failure case: when a dump dies mid-write
+(ENOSPC, I/O error), `DumpMerger::merge_done()` skips the end record
+(`merge_error` path), so the flush hook never completes and the claim would be
+held forever — poisoning every later dump in that JVM (refused, or worse,
+cross-completed by a later dump's own end record, which means sweep + marker
+on the dead session's truncated file).  The agent therefore also patches the
+**`FileWriter` destructor vtable slots** (D0/D1): every dump's main writer is
+destroyed exactly once, on every success and error path.  When the destructor
+that owns the captured main-dump path fires with the session still open, the
+agent runs the abort finish (no sweep, no marker, in-stream sanitization
+counts reported) and releases the claim, so the next dump starts clean.
+`FileWriter` identification uses the `_path` field (heapDumperCompression.hpp
+layout, fully probe-validated) so parallel-dump segment writers never
+finalize the session.  Note: the destructor hook is the *finalize* of last
+resort; abort-finished dumps leave a truncated, unmarked file (contents were
+still zeroed in-stream up to the failure point).
+
 In gz mode the merge phase *also* copies the per-segment gzip members through
 the main writer with the compressor off.  Those byte streams start with
 `1F 8B` at a flush boundary (the main writer never splits mid-record), which
@@ -223,6 +245,13 @@ name**: the first bytes must read `JAVA PROFILE 1.0.2`.  A gzip stream
 (`1F 8B`) — including one written to a name without a `.gz` suffix, since
 `jcmd GC.heap_dump -gz=N <any-name>` lets the user pick freely — is skipped
 for both; touching a gzip stream would destroy it.
+
+The JVM has closed the file by the time the sweep runs, so the agent opens
+the finished dump **exactly once** (`O_RDWR`) and performs sniff + sweep +
+splice through that single fd.  Reopening by name per step would be a TOCTOU:
+another process could `rename()` a different file over the dump path between
+the JVM's close and our reopen; the pinned fd guarantees all three steps
+operate on the same inode the JVM wrote.
 
 ### HPROF stream layout (abbreviated)
 

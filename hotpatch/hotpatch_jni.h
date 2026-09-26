@@ -152,8 +152,16 @@ struct NativeRegistrar {
     void on_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jclass klass) const {
         char* sig = nullptr;
         if (jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
-        if (strcmp(sig, class_sig) == 0) jni->RegisterNatives(klass, methods, count);
+        bool match = (strcmp(sig, class_sig) == 0);
         jvmti->Deallocate((unsigned char*)sig);
+        if (!match) return;
+        if (jni->RegisterNatives(klass, methods, count) >= 0) return;
+        // Any user app class with a matching name (e.g. a default-package
+        // "Demo") reaches this path.  A failed RegisterNatives leaves a
+        // pending NoSuchMethodError that must not escape the JVMTI callback,
+        // or the class fails initialization and the app dies at startup.
+        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        HP_ERR("RegisterNatives failed for %s — Java API unavailable for this class", class_sig);
     }
 };
 

@@ -13,8 +13,13 @@ process-wide.
 
 The interpreter and C1 keep their own intrinsic fast paths, so the process
 stays correct — peak (C2) code simply stops accelerating intrinsified
-methods. Results stay semantically identical (`Math.sqrt` is bit-identical);
-only speed differs.
+methods. Results stay within the `java.lang.Math` contract; only speed
+differs. Caveat: on aarch64 the C2 `Math.sin`/`Math.cos` stubs are NOT
+bit-identical to the portable fdlibm bodies — measured 1-ulp differences on
+~6% of inputs (spec-allowed; `StrictMath` is the bit-exact baseline and is
+never intrinsified away). `Math.sqrt/tan/cbrt/log/log10/exp/pow/fma`, CRC32,
+string and array intrinsics measured bit-identical (rolling-hash battery,
+with/without veto at `-XX:-TieredCompilation -XX:CompileThreshold=100`).
 
 **Selective mode:** to kill only *some* methods, decode the `methodHandle`
 and decide per method. This demo indiscriminately nukes everything.

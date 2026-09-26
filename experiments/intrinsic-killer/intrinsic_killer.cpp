@@ -10,9 +10,11 @@
  *
  * The interpreter and C1 still use their own intrinsic fast paths, so the
  * process keeps running correctly — it just never accelerates intrinsified
- * methods in peak (C2) code.  Everything stays semantically identical:
- * Math.sqrt and StrictMath.sqrt produce bit-identical results; only speed
- * differs.
+ * methods in peak (C2) code.  Results stay within the java.lang.Math
+ * contract: sqrt/tan/log/pow/exp/cbrt are bit-identical with and without
+ * the veto (measured), while the aarch64 C2 sin/cos stubs may differ from
+ * the portable fdlibm bodies by 1 ulp (spec-allowed; StrictMath is the
+ * bit-exact baseline and is unaffected).  Only speed is meant to differ.
  *
  * Useful angle:  measure how much of your benchmark's speed comes from
  *                intrinsics rather than from C2's own optimisation quality;
@@ -68,11 +70,24 @@ static const JNINativeMethod kNatives[] = {
     {const_cast<char*>("deniedIntrinsics"), const_cast<char*>("()J"), (void*)n_denied_count},
 };
 
-static hp::NativeRegistrar g_natives("LDemo;", kNatives,
-                                     (int)(sizeof(kNatives) / sizeof(kNatives[0])));
+static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread /*thread*/,
+                                     jclass klass) {
+    char* sig = nullptr;
+    if (jvmti->GetClassSignature(klass, &sig, nullptr) != JVMTI_ERROR_NONE || !sig) return;
+    bool match = strcmp(sig, "LDemo;") == 0;
+    jvmti->Deallocate((unsigned char*)sig);
+    if (!match) return;
 
-static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jclass klass) {
-    g_natives.on_class_prepare(jvmti, jni, klass);
+    // Any user app class named "Demo" (default package) triggers this path:
+    // if it doesn't declare our native, RegisterNatives throws — the pending
+    // exception must not escape the JVMTI callback or the class fails to init.
+    jint rc = jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
+    if (rc != JNI_OK) {
+        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        HP_ERR("intrinsic-killer: RegisterNatives on Demo failed (rc=%d) — class does not "
+               "declare deniedIntrinsics; Java API unavailable",
+               (int)rc);
+    }
 }
 
 static std::atomic<bool> g_cleaned{false};

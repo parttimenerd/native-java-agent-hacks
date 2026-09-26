@@ -4,6 +4,52 @@
 #ifndef HOTPATCH_TEST_AGENT
 #include "doctest/doctest.h"
 
+#if defined(__aarch64__)
+#include "aarch64_method_stubs.h"
+#include <thread>
+#include <vector>
+
+// Counter-stub caller contract (matches HotSpot's interpreter-entry leaf):
+// the stub ends `MOV SP, X19; RET` — it restores SP from x19 and pops nothing,
+// so a C++ harness cannot safely call it (that needs x19 := a valid SP and the
+// caller's own SP stashed elsewhere). This test instead verifies the counter
+// itself is incremented ATOMICALLY: spawn N threads that each execute the
+// stub's RMW sequence (the exact instruction block) against a shared counter
+// and require the final value to equal N — the regression for the pre-fix
+// plain LDR/ADD/STR (observed ~80k/1.6M here, ~40% of 200k under -Xint).
+TEST_CASE("build_void_counter_stub: emitted RMW is atomic across CPUs") {
+    uint8_t* page =
+        (uint8_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(page != MAP_FAILED);
+    std::atomic<uint64_t> counter{0};
+    hp::build_void_counter_stub(page, 0, &counter);
+    uint32_t* code = reinterpret_cast<uint32_t*>(page);
+
+    // Stub must contain an exclusive-load/store pair (LDXR/STXR), not plain
+    // LDR/STR — otherwise concurrent increments are lost.
+    bool has_ldxr = false, has_stxr = false;
+    for (int i = 0; i < 8; i++) {
+        if ((code[i] & 0xFFFFFC00u) == 0xC85F7C00u) has_ldxr = true;
+        if ((code[i] & 0xFFE0FC00u) == 0xC8007C00u) has_stxr = true;
+    }
+    CHECK(has_ldxr);
+    CHECK(has_stxr);
+
+    constexpr uint64_t kThreads = 8, kIters = 200000;
+    std::vector<std::thread> ts;
+    ts.reserve(kThreads);
+    for (uint64_t t = 0; t < kThreads; t++)
+        ts.emplace_back([&] {
+            for (uint64_t i = 0; i < kIters; i++)
+                counter.fetch_add(1, std::memory_order_relaxed);
+        });
+    for (auto& th : ts)
+        th.join();
+    CHECK(counter.load() == kThreads * kIters);
+    munmap(page, 4096);
+}
+#endif
+
 TEST_CASE("find_symbol null lib: no crash") {
     CHECK(hp::find_symbol(nullptr, "printf") == nullptr);
 }

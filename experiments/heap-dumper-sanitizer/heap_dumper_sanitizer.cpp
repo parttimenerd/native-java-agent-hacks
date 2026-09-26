@@ -40,6 +40,10 @@
 
 // JMM interface struct exported by libmanagement_ext:
 HP_CSYM(jmm_management_ext_interface, "jmm_interface_management_ext");
+// FileWriter (heapDumperCompression.hpp) — session-finalize hooks:
+HP_MANGLE(FILEWRITER_VTABLE, "__ZTV10FileWriter");           // vtable for FileWriter
+HP_MANGLE(FILEWRITER_DTOR_DELETING, "__ZN10FileWriterD0Ev"); // ~FileWriter() [deleting, D0]
+HP_MANGLE(FILEWRITER_DTOR_COMPLETE, "__ZN10FileWriterD1Ev"); // ~FileWriter() [complete, D1]
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
@@ -919,13 +923,14 @@ static void ensure_layout(void* self) {
 // destroys the dump.
 enum class DumpFileKind { MISSING, PLAIN_HPROF, GZIP, OTHER };
 
-static DumpFileKind sniff_dump_file(const char* path) {
-    if (!path || !*path) return DumpFileKind::MISSING;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return DumpFileKind::MISSING;
+// Sniffs an ALREADY-OPEN fd (the dump the JVM just wrote).  Never open by
+// path at finalize time: the dump closes before we get here, and reopening by
+// name is a TOCTOU — another process could rename/replace the file between
+// close and reopen.  The caller opens the path exactly once and the returned
+// fd pins the real inode for sniff + verification sweep + marker splice.
+static DumpFileKind sniff_dump_fd(int fd) {
     uint8_t head[20];
-    ssize_t n = read(fd, head, sizeof(head));
-    close(fd);
+    ssize_t n = pread(fd, head, sizeof(head), 0);
     if (n < (ssize_t)sizeof(head)) return DumpFileKind::OTHER;
     if (head[0] == 0x1f && head[1] == 0x8b) return DumpFileKind::GZIP;
     static const char kMagic[] = "JAVA PROFILE 1.0.2";
@@ -945,38 +950,18 @@ static const uint8_t MARKER_RECORD[] = {
 static constexpr size_t MARKER_LEN = sizeof(MARKER_RECORD); // 23 bytes
 static constexpr size_t HPROF_FILE_HDR_LEN = 31;
 
-static void splice_marker_into_file(const char* path) {
-    DumpFileKind kind = sniff_dump_file(path);
-    if (kind != DumpFileKind::PLAIN_HPROF) {
-        if (kind != DumpFileKind::MISSING)
-            HP_INFO("heap-dumper-sanitizer: marker splice skipped for %s (%s)", path,
-                    kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
-        return;
-    }
-
-    int fd = open(path, O_RDWR);
-    if (fd < 0) {
-        HP_ERR("heap-dumper-sanitizer: failed to open %s for marker splice", path);
-        return;
-    }
+// Splices the redact marker into the fd pinned by the caller (TOCTOU-safe —
+// see sniff_dump_fd).  Caller guarantees the fd refers to a PLAIN_HPROF file.
+static void splice_marker_into_fd(const char* path, int fd) {
     struct stat st;
-    if (fstat(fd, &st) < 0 || st.st_size < (off_t)(HPROF_FILE_HDR_LEN + 1)) {
-        close(fd);
-        return;
-    }
+    if (fstat(fd, &st) < 0 || st.st_size < (off_t)(HPROF_FILE_HDR_LEN + 1)) return;
     off_t orig_size = st.st_size;
 
-    if (ftruncate(fd, orig_size + (off_t)MARKER_LEN) < 0) {
-        close(fd);
-        return;
-    }
+    if (ftruncate(fd, orig_size + (off_t)MARKER_LEN) < 0) return;
 
     static const size_t BLK = 65536;
     uint8_t* tmp = (uint8_t*)malloc(BLK);
-    if (!tmp) {
-        close(fd);
-        return;
-    }
+    if (!tmp) return;
 
     off_t src = orig_size;
     bool ok = true;
@@ -991,7 +976,6 @@ static void splice_marker_into_file(const char* path) {
     free(tmp);
 
     if (ok) pwrite(fd, MARKER_RECORD, MARKER_LEN, (off_t)HPROF_FILE_HDR_LEN);
-    close(fd);
     if (ok) HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker into %s", path);
 }
 
@@ -1040,27 +1024,12 @@ class FileRepairSink final : public PaSink {
 // in-stream sanitization.  Makes the output byte-exact even when parallel
 // dump workers raced the interceptor.  Runs at session end (VM operation
 // completed, file closed by the JVM) — never on the safepoint hot path.
-static void verify_and_repair_dump(const char* path) {
-    DumpFileKind kind = sniff_dump_file(path);
-    if (kind != DumpFileKind::PLAIN_HPROF) {
-        if (kind != DumpFileKind::MISSING)
-            HP_INFO("heap-dumper-sanitizer: verification sweep skipped for %s (%s); "
-                    "relying on in-stream sanitization only",
-                    path, kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
-        return;
-    }
-
-    int fd = open(path, O_RDWR);
-    if (fd < 0) {
-        HP_ERR("heap-dumper-sanitizer: verification sweep could not open %s", path);
-        return;
-    }
+// Caller passes the fd pinned at finalize time (TOCTOU-safe — see
+// sniff_dump_fd) and does not close it: the marker splice reuses it.
+static void verify_and_repair_dump_fd(int fd) {
     static const size_t BLK = 1 << 20;
     uint8_t* buf = (uint8_t*)malloc(BLK);
-    if (!buf) {
-        close(fd);
-        return;
-    }
+    if (!buf) return;
     HprofState st = {};
     FileRepairSink sink;
     sink.fd = fd;
@@ -1073,7 +1042,6 @@ static void verify_and_repair_dump(const char* path) {
         off += r;
     }
     free(buf);
-    close(fd);
 
     uint64_t rb = g_repaired_bytes.load(std::memory_order_relaxed);
     if (rb > 0) {
@@ -1198,8 +1166,26 @@ static void complete_dump_session() {
                                     std::memory_order_relaxed);
     g_total_zeroed_bytes.fetch_add(g_zeroed_bytes.load(std::memory_order_relaxed),
                                    std::memory_order_relaxed);
-    verify_and_repair_dump(path);
-    splice_marker_into_file(path);
+    // Open the finished dump ONCE and sniff/sweep/splice through that single
+    // fd.  Reopening by name per operation would be a TOCTOU: the JVM closed
+    // the file before we get here and another process could have replaced the
+    // path in between (the fd pins the inode of the file the JVM wrote).
+    int ffd = (path[0] != '\0') ? open(path, O_RDWR) : -1;
+    if (ffd < 0) {
+        if (path[0] != '\0')
+            HP_ERR("heap-dumper-sanitizer: could not open %s for verification sweep", path);
+    } else {
+        DumpFileKind kind = sniff_dump_fd(ffd);
+        if (kind != DumpFileKind::PLAIN_HPROF) {
+            HP_INFO("heap-dumper-sanitizer: verification sweep + marker splice skipped for %s "
+                    "(%s); relying on in-stream sanitization only",
+                    path, kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
+        } else {
+            verify_and_repair_dump_fd(ffd);
+            splice_marker_into_fd(path, ffd);
+        }
+        close(ffd);
+    }
     // Deferred doit-only sessions (jmap attach, OOM, BeforeFullGC) hold the
     // session claim until completion fires here.
     g_dump_session_active.store(false, std::memory_order_release);
@@ -1420,11 +1406,14 @@ static void revert_mx_dumpheap_patch_if_active() {
     g_orig_hotspot_dumpheap0 = nullptr;
 }
 
-static bool run_sanitized_dump(void (*invoke)(void*), void* arg) {
+// Runs invoke() inside a claimed, sanitized dump session.  Returns invoke()'s
+// return code, or refused_rc when the session was refused (concurrent dump or
+// unusable sanitizer — fail-closed: the dump does not run unsanitized).
+static int run_sanitized_dump_ret(int (*invoke)(void*), void* arg, int refused_rc) {
     bool expected = false;
     if (!g_dump_session_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         block_unsanitized_dump("another heap dump session is already active");
-        return false;
+        return refused_rc;
     }
 
     reset_dump_session();
@@ -1432,14 +1421,14 @@ static bool run_sanitized_dump(void (*invoke)(void*), void* arg) {
     if (!install_flush_patch()) {
         block_unsanitized_dump("DumpWriter::flush could not be sanitized");
         g_dump_session_active.store(false, std::memory_order_release);
-        return false;
+        return refused_rc;
     }
 
     g_flush_sanitizer_active.store(true, std::memory_order_release);
-    invoke(arg);
+    int rc = invoke(arg);
     finish_sanitized_dump();
     g_dump_session_active.store(false, std::memory_order_release);
-    return true;
+    return rc;
 }
 
 static void JNICALL replacement_doit(void* vmhd) {
@@ -1489,17 +1478,18 @@ struct ExecuteCallArgs {
     void* thread;
 };
 
-static void invoke_execute(void* arg) {
+static int invoke_execute(void* arg) {
     auto* args = static_cast<ExecuteCallArgs*>(arg);
     g_preflight_session_depth.fetch_add(1, std::memory_order_acq_rel);
     g_orig_execute(args->self, args->source, args->thread);
     g_preflight_session_depth.fetch_sub(1, std::memory_order_acq_rel);
+    return 0;
 }
 
 static void replacement_execute(void* self, int source, void* thread) {
     if (!g_orig_execute) return;
     ExecuteCallArgs args{self, source, thread};
-    (void)run_sanitized_dump(invoke_execute, &args);
+    (void)run_sanitized_dump_ret(invoke_execute, &args, -1);
 }
 
 struct DumpHeapCallArgs {
@@ -1509,18 +1499,19 @@ struct DumpHeapCallArgs {
     jboolean live;
 };
 
-static void invoke_dumpheap0(void* arg) {
+static int invoke_dumpheap0(void* arg) {
     auto* args = static_cast<DumpHeapCallArgs*>(arg);
     g_preflight_session_depth.fetch_add(1, std::memory_order_acq_rel);
     g_orig_hotspot_dumpheap0(args->env, args->self, args->outputfile, args->live);
     g_preflight_session_depth.fetch_sub(1, std::memory_order_acq_rel);
+    return 0;
 }
 
 static void replacement_dumpheap0(JNIEnv* env, jobject self, jstring outputfile, jboolean live) {
     if (!g_orig_hotspot_dumpheap0) return;
 
     DumpHeapCallArgs args{env, self, outputfile, live};
-    if (run_sanitized_dump(invoke_dumpheap0, &args)) {
+    if (run_sanitized_dump_ret(invoke_dumpheap0, &args, -1) >= 0) {
         return;
     }
 
@@ -1529,6 +1520,81 @@ static void replacement_dumpheap0(JNIEnv* env, jobject self, jstring outputfile,
         env->ThrowNew(io_exception, "heap-dumper-sanitizer refused heap dump because "
                                     "DumpWriter::flush could not be sanitized");
     }
+}
+
+// ─── FileWriter destructor sewer (session finalize on dump failure) ─────────
+//
+// The doit-only deferred model completes a session when the flush hook sees
+// HPROF_HEAP_DUMP_END.  When a dump FAILS mid-write (ENOSPC, I/O error),
+// DumpMerger::merge_done() skips the end record (merge_error path), so the
+// flush hook never fires and the deferred session claim would be held forever:
+// every later dump gets refused ("still completing its file merge"), and a
+// later dump's own end record would even cross-complete the dead session and
+// splice the marker into the old truncated file (observed live: 9-byte stub
+// reported "created", marker injected into the wrong file — /tmp/robustness/
+// repro on an 8 MiB RAM disk).
+//
+// The one lifecycle point that runs on EVERY dump path — success, mid-dump
+// error, early open error — is the destruction of the main DumpWriter's
+// FileWriter instance (`delete _writer` in ~DumpWriter at the end of
+// HeapDumper::dump's writer scope).  FileWriter inherits a virtual destructor
+// from AbstractWriter, so both dtor variants are plain vtable slots.
+// libjvm __TEXT is max-prot r-x on macOS (vm_protect RWX →
+// KERN_INVALID_PROTECTION), so an inline trampoline on HeapDumper::dump is
+// not viable — this vtable patch is.
+//
+// FileWriter instances are also created for parallel-dump segment files; only
+// the destruction whose _path matches the captured main dump path finalizes
+// the session.  FileWriter layout (vptr@0, _path@+8) comes from the JDK's
+// heapDumperCompression.hpp — a tiny fixed header struct; the probed string
+// is fully validated before use.
+typedef void (*file_writer_dtor_fn_t)(void* self);
+static file_writer_dtor_fn_t g_orig_fw_dtor_deleting = nullptr;
+static file_writer_dtor_fn_t g_orig_fw_dtor_complete = nullptr;
+
+// If this dtor belongs to the main dump writer of an unfinished session,
+// finish it (abort flavor: the end record never arrived) and release the
+// session claim.  Safe to call for any FileWriter destruction.
+static void finalize_session_from_fw_dtor(void* self) {
+    if (!g_dump_session_active.load(std::memory_order_acquire)) return;
+    if (g_stream_completed) return; // normal completion already ran; dtor is late
+    // Probe FileWriter::_path (+8, after the vptr) and compare with the path
+    // captured when the main writer produced the file header.
+    char path[4096];
+    pthread_mutex_lock(&g_mutex);
+    strncpy(path, g_dump_path, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    pthread_mutex_unlock(&g_mutex);
+    if (path[0] == '\0') return; // path never captured — cannot identify the writer
+    const char* fw_path = nullptr;
+    if (!safe_probe((const char*)self + 8, &fw_path, sizeof(fw_path)) || fw_path == nullptr) return;
+    char buf[4096];
+    size_t len = safe_read_cstr(fw_path, buf, sizeof(buf));
+    if (len == SIZE_MAX || len == 0) return;
+    if (strcmp(buf, path) != 0) return; // a segment/chunk writer, not the main one
+
+    HP_INFO("heap-dumper-sanitizer: main dump writer destroyed with session open — "
+            "finalizing (dump failed mid-write)");
+    finish_sanitized_dump();
+    g_dump_session_active.store(false, std::memory_order_release);
+}
+
+// Itanium vtable places D1 (complete-object) at the dtor slot and D0
+// (deleting) right after it; both are patched so `delete` (D0) and direct
+// destruction (D1) both finalize.
+// Finalize BEFORE running the original destructor: the deleting variant frees
+// `self` on success, so probing _path after orig() would be a use-after-free.
+// The abort flavor of finish_sanitized_dump() never touches the file, so the
+// fd being still open is fine.
+static void replacement_fw_dtor_deleting(void* self) {
+    finalize_session_from_fw_dtor(self);
+    file_writer_dtor_fn_t orig = g_orig_fw_dtor_deleting;
+    if (orig) orig(self);
+}
+static void replacement_fw_dtor_complete(void* self) {
+    finalize_session_from_fw_dtor(self);
+    file_writer_dtor_fn_t orig = g_orig_fw_dtor_complete;
+    if (orig) orig(self);
 }
 
 static void try_install_mx_dumpheap_patch() {
@@ -1637,10 +1703,18 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     auto& exec_patch = g_ctx.patch_vtable(HEAPDUMP_DCMD_EXECUTE, (execute_fn_t)replacement_execute);
     auto& p = g_ctx.patch_vtable(VM_HEAP_DUMPER_DOIT, (doit_fn_t)replacement_doit);
+    // Closes the mid-dump-failure claim leak of the deferred (doit-only)
+    // model — see the "FileWriter destructor sewer" comment block.
+    auto& fw_d0 = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_DELETING,
+                                     (file_writer_dtor_fn_t)replacement_fw_dtor_deleting);
+    auto& fw_d1 = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_COMPLETE,
+                                     (file_writer_dtor_fn_t)replacement_fw_dtor_complete);
     // Assign originals unconditionally — a failed patch leaves orig null, and
     // a half-installed set must still be safe while we roll back below.
     g_orig_execute = exec_patch.orig;
     g_orig_doit = p.orig;
+    g_orig_fw_dtor_deleting = fw_d0.orig;
+    g_orig_fw_dtor_complete = fw_d1.orig;
     if (!g_ctx.ok()) {
         // Agent_OnLoad returning JNI_ERR means no VMDeath callback ever gets
         // registered — the already-applied patch would stay live forever

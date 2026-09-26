@@ -35,8 +35,13 @@ both interpreter→interpreter and compiled→interpreted dispatch.
 To keep counting exact beyond the compile threshold, targets are additionally
 marked not compilable via `Method::set_not_compilable` — the callee keeps
 running interpreted (through the forwarder) even when its *callers* are fully
-JIT-compiled (they arrive through c2i adapters). All patches — including the
-flag bits — are reverted on `VMDeath` / `Agent_OnUnload`.
+JIT-compiled (they arrive through c2i adapters). That alone is not enough:
+C1/C2 (including OSR compiles of hot caller loops) will happily *inline* a
+not-compilable callee, and an inlined body never reads `_i2i_entry` — calls
+would silently go uncounted. The agent therefore also sets the target's
+`MethodFlags` `dont_inline` bit (bit 12 of the `u4 _status` word), which both
+C1 and C2 refuse to inline. All patches — including the flag bits — are
+reverted on `VMDeath` / `Agent_OnUnload`.
 
 ## Run
 
