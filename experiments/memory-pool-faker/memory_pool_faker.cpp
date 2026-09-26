@@ -40,15 +40,24 @@ static MemoryUsage replacement_get_memory_usage(void* self) {
     MemoryUsage mu = g_orig(self);
 
     uint64_t n = g_calls.fetch_add(1) + 1;
-    HP_INFO("memory-pool-faker: G1 Eden #%lu real: init=%zu used=%zu committed=%zu max=%zu",
-            (unsigned long)n, mu.init_size, mu.used, mu.committed, mu.max_size);
+    // Log path is NOT the hot path (JMX polls are rare in practice), but an
+    // unthrottled 2×fprintf per call turns any monitoring dashboard into
+    // 8 M stderr lines/min (measured). Keep counters exact, throttle text:
+    // first 20 calls, then every 100 000th.
+    bool talk = n <= 20 || (n % 100000) == 0;
+    if (talk) {
+        HP_INFO("memory-pool-faker: G1 Eden #%lu real: init=%zu used=%zu committed=%zu max=%zu",
+                (unsigned long)n, mu.init_size, mu.used, mu.committed, mu.max_size);
+    }
 
     // Divide used and committed by 100 — Eden looks nearly empty
     mu.used /= 100;
     mu.committed /= 100;
 
-    HP_INFO("memory-pool-faker: G1 Eden #%lu faked: used=%zu committed=%zu (divided by 100)",
-            (unsigned long)n, mu.used, mu.committed);
+    if (talk) {
+        HP_INFO("memory-pool-faker: G1 Eden #%lu faked: used=%zu committed=%zu (divided by 100)",
+                (unsigned long)n, mu.used, mu.committed);
+    }
     return mu;
 }
 

@@ -13,7 +13,7 @@ Demo.class: Demo.java
 
 test: libjit_logger.$(LIB_EXT) Demo.class
 	@echo "=== jit-logger: C2Compiler::compile_method vtable patch ==="
-	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/libjit_logger.$(LIB_EXT) \
+	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/libjit_logger.$(LIB_EXT) \
 	     -XX:+TieredCompilation -XX:CompileThreshold=100 \
 	     -cp . Demo 2>&1); \
 	printf '%s\n' "$$output" | head -60; \
