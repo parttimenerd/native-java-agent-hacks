@@ -7,10 +7,12 @@
  *      atomically increment a per-method counter, then branch to the method's
  *      ORIGINAL _i2i_entry — the real method always executes.
  *   3. atomically swap Method::_i2i_entry (offset from gHotSpotVMStructs)
- *   4. mark the method not compilable (Method::set_not_compilable) so counting
- *      stays exact past the compile threshold: the VM keeps routing the target
- *      through _i2i_entry forever, and compiled CALLERS still arrive there via
- *      c2i adapters.
+ *   4. mark the method not compilable (Method::set_not_compilable) AND not
+ *      inlinable (MethodFlags dont_inline bit) so counting stays exact past
+ *      the compile threshold: the VM keeps routing the target through
+ *      _i2i_entry forever, and compiled CALLERS still arrive there via c2i
+ *      adapters — a not-compilable callee alone can still be inlined into a
+ *      hot (OSR/C1/C2-compiled) caller, which would silently bypass the stub.
  *
  * Dispatch coverage: invoke* handlers read _from_interpreted_entry (which, for
  * a normal method on SapMachine 25 aarch64, IS the generic interpreter entry
@@ -47,6 +49,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #if defined(__APPLE__)
@@ -77,6 +80,7 @@ struct Slot {
     void* orig_i2i = nullptr;
     void* orig_from_interpreted = nullptr;
     bool nc_set = false;
+    bool di_set = false;
     bool active = false;
 };
 
@@ -94,6 +98,17 @@ static Slot g_slots[kMaxTargets];
 static std::atomic<bool> g_setup_done{false};
 static void* g_stub_page = nullptr;
 
+// Method::_flags (MethodFlags::_status, u4) offset: NOT in gHotSpotVMStructs —
+// offset verified via disassembly of SapMachine 25 aarch64 (same constant
+// jit-suppressor uses for allow()). Status bits (methodFlags.hpp):
+//   bit 8  is_not_c2_compilable  (0x100)
+//   bit 9  is_not_c1_compilable  (0x200)
+//   bit 12 dont_inline           (0x1000)
+// Only bits this agent set itself are ever cleared (Slot.nc_set / Slot.di_set).
+static constexpr uint32_t kNotCompilableBits = 0x300u;
+static constexpr uint32_t kDontInlineBit = 0x1000u;
+static constexpr size_t kMethodFlagsOffset = 0x30;
+
 // ---------------------------------------------------------------------------
 // Options: method=pkg.Class.name (repeatable, comma-separated)
 // ---------------------------------------------------------------------------
@@ -107,7 +122,12 @@ static void parse_options(const char* options) {
         std::string tok =
             (comma == std::string::npos) ? opt.substr(pos) : opt.substr(pos, comma - pos);
         pos = (comma == std::string::npos) ? opt.size() : comma + 1;
-        if (tok.rfind("method=", 0) == 0 && g_target_count < kMaxTargets) {
+        if (tok.rfind("method=", 0) == 0 && g_target_count >= kMaxTargets) {
+            HP_ERR("method-call-counter: target cap (%d) reached — ignoring '%s'", kMaxTargets,
+                   tok.c_str());
+            continue;
+        }
+        if (tok.rfind("method=", 0) == 0) {
             std::string spec = tok.substr(strlen("method="));
             size_t dot = spec.rfind('.');
             if (dot == std::string::npos || dot == 0 || dot == spec.size() - 1) {
@@ -195,6 +215,16 @@ static void* emit_counting_forwarder(uint8_t* page, size_t slot_off, std::atomic
 // Patch application
 // ---------------------------------------------------------------------------
 
+// Serializes the whole patch path in apply_targets_for_class(): ClassPrepare
+// events for different target classes can fire concurrently on different
+// class-loader threads, and the VMInit sweep can overlap them too. Without
+// this, two racing patches could claim the same Slot or double-patch one
+// Method* (the second would capture the stub as its "orig" and chain stubs +
+// double-count). Load-time path only — never taken from a hot replacement,
+// so a plain mutex is safe here.
+static std::mutex g_patch_mutex;
+
+// Caller must hold g_patch_mutex (see apply_targets_for_class).
 static bool patch_method(jmethodID mid, const char* display) {
     jboolean is_native = JNI_FALSE;
     if (g_jvmti->IsMethodNative(mid, &is_native) != JVMTI_ERROR_NONE || is_native == JNI_TRUE) {
@@ -269,6 +299,15 @@ static bool patch_method(jmethodID mid, const char* display) {
                 display);
     }
 
+    // set_not_compilable alone is NOT enough for exact counting: hot callers
+    // (C1 full-profile, C2/OSR) happily inline a not-compilable callee, and an
+    // inlined body never touches _i2i_entry, so calls were silently uncounted.
+    // Method::set_dont_inline is header-inline (no runtime symbol), so set the
+    // dont_inline status bit directly — both C1 and C2 refuse to inline it.
+    auto* flags = reinterpret_cast<std::atomic<uint32_t>*>((char*)method_ptr + kMethodFlagsOffset);
+    flags->fetch_or(kDontInlineBit, std::memory_order_seq_cst);
+    s.di_set = true;
+
     HP_INFO("method-call-counter: patched %s (Method*=%p orig_i2i=%p stub=%p)", display, method_ptr,
             s.orig_i2i, stub);
     return true;
@@ -277,6 +316,9 @@ static bool patch_method(jmethodID mid, const char* display) {
 // Called with klass in a prepared state: either from the ClassPrepare event or
 // from the VMInit sweep over GetLoadedClasses. class_sig is "Lcom/acme/Foo;".
 static void apply_targets_for_class(jclass klass, const std::string& class_sig) {
+    // Concurrent ClassPrepare on different loader threads / VMInit sweep overlap:
+    // serialize the whole done-check + patch sequence (see g_patch_mutex).
+    std::lock_guard<std::mutex> patch_lock(g_patch_mutex);
     for (int t = 0; t < g_target_count; t++) {
         if (g_targets[t].done) continue;
         if (class_sig != "L" + g_targets[t].class_name + ";") continue;
@@ -357,7 +399,17 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass kla
     g_jvmti->Deallocate((unsigned char*)sig);
 
     if (class_sig == "LDemo;") {
-        jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
+        // Any user app class named "Demo" (default package) triggers this path:
+        // if it doesn't declare our natives, RegisterNatives throws — the pending
+        // exception must not escape the JVMTI callback or the class fails to init.
+        jint rc =
+            jni->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
+        if (rc != JNI_OK) {
+            if (jni->ExceptionCheck()) jni->ExceptionClear();
+            HP_ERR("method-call-counter: RegisterNatives on Demo failed (rc=%d) — "
+                   "class does not declare totalCalls/callSummary; Java API unavailable",
+                   (int)rc);
+        }
     }
     if (!g_setup_done.load(std::memory_order_acquire)) return;
     apply_targets_for_class(klass, class_sig);
@@ -392,12 +444,6 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
     }
 }
 
-// Not-compilable flag bits are NOT in gHotSpotVMStructs — offset verified via
-// disassembly of SapMachine 25 aarch64 (same constant jit-suppressor uses for
-// allow()). Only bits we set ourselves (0x300) are cleared.
-static constexpr uint32_t kNotCompilableBits = 0x300u;
-static constexpr size_t kMethodFlagsOffset = 0x30;
-
 static void revert_all() {
     int patched = 0;
     for (int i = 0; i < kMaxTargets; i++) {
@@ -411,11 +457,13 @@ static void revert_all() {
             hp::write_ptr_atomic(interp_slot, s.orig_from_interpreted);
             s.orig_from_interpreted = nullptr;
         }
-        if (s.nc_set) {
+        if (s.nc_set || s.di_set) {
+            uint32_t mask = (s.nc_set ? kNotCompilableBits : 0u) | (s.di_set ? kDontInlineBit : 0u);
             auto* flags =
                 reinterpret_cast<std::atomic<uint32_t>*>((char*)s.method_ptr + kMethodFlagsOffset);
-            flags->fetch_and(~kNotCompilableBits, std::memory_order_seq_cst);
+            flags->fetch_and(~mask, std::memory_order_seq_cst);
             s.nc_set = false;
+            s.di_set = false;
         }
         s.active = false;
         s.method_ptr = nullptr;

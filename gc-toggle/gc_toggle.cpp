@@ -138,8 +138,41 @@ static void replacement_collect_for_alloc_doit(void* op) {
         if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
         return;
     }
-    // +0x20 = _word_size (size_t), +0x28 = _result (HeapWord*) — VM_G1CollectFor-
-    // Allocation layout; not in gHotSpotVMStructs, verified on SapMachine 25.
+    // VM_CollectForAllocation in SapMachine 25 (gcVMOperations.hpp):
+    //   VM_Operation:  vptr@0x00, _calling_thread@0x08
+    //   VM_GC_Operation (via VM_GC_Sync_Operation, no fields):
+    //     _gc_count_before@0x10, _full_gc_count_before@0x14,
+    //     _full@0x18, _prologue_succeeded@0x19, _gc_cause@0x1c
+    //   VM_CollectForAllocation: _word_size@0x20, _result@0x28
+    // These fields are NOT exported in gHotSpotVMStructs, so runtime discovery
+    // is impossible; the header derivation above is validated on first use
+    // before the agent ever writes into the op (a layout shift must never turn
+    // the _result write below into silent heap corruption).
+    static std::atomic<uint8_t> g_layout_state{0}; // 0=unchecked 1=valid 2=bogus
+    uint8_t st = g_layout_state.load(std::memory_order_acquire);
+    if (st == 0) {
+        size_t probe_words = 0;
+        void* probe_result = reinterpret_cast<void*>(0x1);
+        memcpy(&probe_words, (char*)op + 0x20, sizeof(probe_words));
+        memcpy(&probe_result, (char*)op + 0x28, sizeof(probe_result));
+        // _result is constructor-initialized to null and _word_size is a byte/
+        // word request issued before any GC ran — both must hold at doit time.
+        bool sane = probe_result == nullptr && probe_words > 0 && probe_words < (size_t{1} << 33);
+        st = sane ? 1 : 2;
+        g_layout_state.store(st, std::memory_order_release);
+        if (!sane) {
+            HP_ERR("VM_CollectForAllocation layout probe failed "
+                   "(word_size=%zu result=%p) — allocation suppression disabled",
+                   probe_words, probe_result);
+        }
+    }
+    if (st != 1) {
+        count_forwarded();
+        if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
+        return;
+    }
+    // +0x20 = _word_size (size_t), +0x28 = _result (HeapWord*) — see derivation
+    // above; validated once on first use by the probe.
     size_t word_size = 0;
     memcpy(&word_size, (char*)op + 0x20, sizeof(word_size));
     void* result = nullptr;
@@ -219,6 +252,22 @@ static bool patch_vmop_vtables() {
     return g_ctx.ok();
 }
 
+// The instance patch must only ever land on a real G1CollectedHeap: under a
+// non-G1 collector Universe::_collectedHeap is a foreign heap class whose
+// vtable merely carries the same inherited CollectedHeap slots. Patching it
+// would silently suppress that collector's explicit GCs (System.gc() etc.) —
+// the agent is G1-only by design. Verify identity before patching.
+static bool is_g1_heap(void* heap_obj) {
+    std::string sym = hp::make_vtable_sym("G1CollectedHeap");
+    void* vt = hp::find_symbol("libjvm", sym.c_str());
+    if (!vt) {
+        HP_ERR("G1CollectedHeap vtable symbol not found — cannot verify heap identity");
+        return false;
+    }
+    void** expected = (void**)vt + 2; // skip offset-to-top + RTTI (address point)
+    return *(void***)heap_obj == expected;
+}
+
 static bool patch_all() {
     void* heap_field = hp::find_symbol("libjvm", hp::syms::universe_collected_heap);
     if (!heap_field) {
@@ -237,7 +286,15 @@ static bool patch_all() {
     if (!g_attempt_at_safepoint) HP_ERR("attempt_allocation_at_safepoint not found");
 
     bool ok = true;
-    ok &= patch_g1_vtable(heap_obj);
+    // g_g1_patch.fake_vtable != nullptr means the same image was loaded twice
+    // (dlopen caches by path): fall into patch_g1_vtable() so prepare()'s
+    // "patch already prepared" guard refuses loudly instead of half-patching.
+    if (is_g1_heap(heap_obj) || g_g1_patch.fake_vtable) {
+        ok &= patch_g1_vtable(heap_obj);
+    } else {
+        HP_INFO("live heap is not a G1CollectedHeap (non-G1 collector) — "
+                "heap-instance patch skipped; VM_G1* ops never dispatch there");
+    }
     ok &= patch_vmop_vtables();
     return ok;
 }

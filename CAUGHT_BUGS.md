@@ -1,6 +1,62 @@
 # CAUGHT_BUGS
 
+## 2026-09-26 (round 12) — heap-dumper-sanitizer: mid-dump I/O failure leaked the session claim forever (next dumps refused or cross-completed) → FileWriter-dtor finalize of last resort; TOCTOU fd-binding in post-dump finalize; plus two shared-infra fixes (NativeRegistrar exception leak, stale-header rebuilds)
+
+Full adversarial robustness sweep, concentrated this round on heap-dumper-sanitizer with three parallel streams (GC matrix/memory pressure; sessions/concurrency/lifecycle/signals; parser edges/adversarial files/TOCTOU), plus follow-through of round-12 teammate findings on other agents.
+
+### Bug 1 (HIGH): a dump that fails mid-write poisons all later dumps for the JVM's lifetime
+
+- **File:** `experiments/heap-dumper-sanitizer/heap_dumper_sanitizer.cpp`
+- **Repro (deterministic):** 8 MiB RAM disk (`hdiutil attach ram://16384` + HFS), then `jmap -dump:live,file=<ramdisk>/d1.hprof <pid>` against `java -XX:-UseCompressedOops -agentpath:libheap_dumper_sanitizer.dylib MultiType`. The dump fails with ENOSPC mid-write. Then `jmap -dump:live,file=<good>/d2.hprof <pid>`.
+- **Observed (pre-fix):** dump 2 is refused by the agent ("another heap dump session is still completing its file merge"), the JVM still creates a 9-byte stub (end record only) and reports `Heap dump file created [9 bytes]`; dump 2's end-record flush then *completes the dead dump-1 session*: verification sweep + `0xDE` marker splice land on the truncated `d1.hprof` (wrong file). Every subsequent dump is refused — the deferred session claim never releases.
+- **Root cause:** the deferred (doit-only) session model completes exclusively on the flush hook seeing `HPROF_HEAP_DUMP_END` (0x2C). On the error path `DumpMerger::merge_done()` skips the end record (`_has_error`), so the trigger never fires. Only the `doit` tail's `seen==0` fallback released the claim; with `seen>0` (header flushes already happened) nothing released it.
+- **Fix ("FileWriter destructor sewer"):** also patch the `FileWriter` destructor vtable slots (D1 complete at slot 0, D0 deleting at slot 1 — the Itanium layout, verified at runtime). The main dump writer is destroyed exactly once on every success and error path (`delete _writer` inside `~DumpWriter`). The wrapper identifies the *main* writer by probing `FileWriter::_path` (+8 after the vptr; heapDumperCompression.hpp layout, probe-validated) against the captured dump path — parallel-dump segment writers never finalize. An unfinished session is abort-finished (no sweep, no marker; in-stream zeroing up to the failure point still stands) and the claim released. An inline `HeapDumper::dump` trampoline wrapper was tried first and abandoned: libjvm `__TEXT` is max-prot r-x on macOS (`vm_protect` RWX → `KERN_INVALID_PROTECTION`, kr=2).
+- **Note:** the Mach-O symbol subtlety from AGENTS.md rule 9 bit live here — the deleting-dtor symbol must be queried as `__ZN10FileWriterD0Ev` (double underscore); `_ZN…` is stripped once by `find_symbol` and never matches.
+- **Validation:** RAM-disk repro — post-fix: dump1 ENOSPC abort-finish logs `main dump writer destroyed with session open — finalizing`; dump2 produces a real 19 MB dump (validated: zero prim arrays, marker present) repeated through dump3; `make test` PASS, `pytest -k heap_dumper` PASS, `/tmp/hds_adv3.sh` full battery PASS (fail=0).
+
+### Bug 2 (MEDIUM, shared helper): `hp::NativeRegistrar::on_class_prepare` dropped the `RegisterNatives` result — any app with a default-package `Demo` class dies at startup
+
+- **File:** `hotpatch/hotpatch_jni.h`
+- **Found by:** round-12 teammates (t2) — method-call-counter and intrinsic-killer sweeps both hit it; the same flaw affected every `NativeRegistrar` user: heap-dumper-sanitizer, suspend-immunity, dcmd-policy.
+- **Repro (heap-dumper-sanitizer):** a default-package `Demo.java` *without* the agent's native declarations; `java -agentpath:libheap_dumper_sanitizer.dylib Demo` → `Unable to initialize main class Demo; Caused by: java.lang.NoSuchMethodError: Method Demo.zeroedArrays()J not found`, exit 1. (Confirmed pre/post fix: rc=1 / rc=0.)
+- **Root cause:** `RegisterNatives` throws `NoSuchMethodError` when the class lacks a declared native; the pending exception escaped the JVMTI ClassPrepare callback and failed class initialization.
+- **Fix:** check the `RegisterNatives` result; on failure `ExceptionCheck` + `ExceptionClear` + `HP_ERR` ("Java API unavailable for this class"). The class — and the app — now survive; the agent's Java counters are simply absent for it. Default-package classes named `Demo` are extremely common in app scaffolding, which is what makes the silent app death more than cosmetic.
+- **Validation:** repro reaches `main` post-fix (rc=0); heap-dumper-sanitizer `make test` PASS (the agent's own `Demo` class still registers its natives — positive control intact).
+
+### Bug 3 (LOW, build hygiene): `hotpatch_jni.h` edits never triggered agent rebuilds
+
+- **File:** `common.mk`
+- **Symptom:** `make -C <agent-dir>` printed `Nothing to be done` after a hotpatch_jni.h-only change; the first post-fix rebuild attempt for Bug 2 silently skipped the agent (stale dylib shipped to a repro run).
+- **Root cause:** `HOTPATCH_H` (the shared prerequisite listed by every agent Makefile) tracked only `hotpatch/hotpatch.h`.
+- **Fix:** `HOTPATCH_H := $(wildcard $(REPO_ROOT)/hotpatch/*.h)`.
+- **Validation:** after touching only hotpatch_jni.h, the agent rebuilds.
+
+### Round-12 teammate-fixed bugs on other agents (full detail in the sweep reports)
+
+- **gc-toggle (t1, MEDIUM):** the `G1CollectedHeap` `InstanceVtablePatch` was applied to `Universe::_collectedHeap` without class-identity verification — on Serial/Parallel/ZGC it silently swallowed explicit GCs even though the agent claims G1-only (all four heap classes inherit identical vtable slots, so the patch *looked* correct). Fixed by verifying the live heap object's vptr against the `G1CollectedHeap` vtable address point; non-G1 degrades with one INFO line. Also added a fail-closed runtime layout probe for the hard-coded `VM_CollectForAllocation` field offsets (round-7's class of bug: a future JDK layout shift now loudly disables allocation suppression instead of corrupting heap operations).
+- **method-call-counter (t2, HIGH):** hot callers inlined the target method, silently losing up to ~70% of counts (e.g. `W.plain` 69,628/100,000) — `set_not_compilable` does not stop C1/C2 inliners. Fixed by also setting `MethodFlags::dont_inline` (bit 12 of the same status dword); revert clears only the bits this agent set. Round-9 ClassPrepare slot-table race re-verified exact in 55 storm runs (`-XX:CICompilerCount=2` + overlap variants). Plus: the 17th+ `method=` target now logs (was silently dropped).
+- **intrinsic-killer (t2, MEDIUM/LOW):** agent-local checked `RegisterNatives` (same root cause as Bug 2 above, before the shared fix landed), and corrected the README's blanket bit-identical claim — C2's aarch64 `sin`/`cos` stubs differ from the fdlibm bodies by exactly 1 ulp on ~6% of inputs (spec-allowed for `java.lang.Math`; StrictMath untouched).
+
+
+
+
+### Bug 4 (LOW, hardening): post-dump finalize reopened the dump **by name**, twice — a classic TOCTOU
+
+- **File:** `experiments/heap-dumper-sanitizer/heap_dumper_sanitizer.cpp`
+- **Issue:** `verify_and_repair_dump` and `splice_marker_into_file` each did `open(path)` + `sniff_dump_file(path)` (a third path open) after the JVM had closed the dump. Any process able to `rename()` over the dump path in between would have made the agent rewrite (verification sweep `pwrite`s) or splice a 23-byte marker into an unrelated attacker-chosen file.
+- **Fix:** the finalize path now opens the finished dump exactly once (`O_RDWR`) and performs sniff (content-based, unchanged) + verification sweep + marker splice through that single fd; the fd pins the inode of the file the JVM wrote regardless of path swaps. (`sniff_dump_file(path)` → `sniff_dump_fd(fd)`; verify/splice take the fd.)
+- **Validation:** `make test` PASS (marker + zeroing assertions cover the spliced file), soak battery (5× make test + 2× adversarial/ENOSPC/VMDeath battery) PASS, scoped pytest PASS.
+
+
 ## 2026-09-26 (round 11) — heap-dumper-sanitizer: completion now keyed to the HPROF end record (DumpMerger runs after doit()); marker/sweep no longer destroy jmap/OOM dumps; gzip handling sniffs content, not file names
+### Bug 5 (MEDIUM, shared infra): `hp::build_void_counter_stub` lost increments under concurrency (plain LDR/ADD/STR)
+
+- **File:** `hotpatch/aarch64_method_stubs.h`
+- **Issue:** the emitted counter stub used a plain `LDR/ADD/STR` read-modify-write. When >1 CPU executes the stub concurrently (patched Method* entry stormed under `-Xint`), increments are silently lost (measured by t1: ~80k of 200k calls counted, 16 threads, 3 runs) and the plain STR races with C++ `std::atomic<uint64_t>` readers.
+- **Fix:** stub now emits an `LDXR/ADD/STXR` exclusive retry loop (encodings cross-verified against the system-gc-interceptor local copy which already passed 12/12 storms). Added a doctest regression in `hotpatch/tests/test_robustness.cpp` (asserts the emitted code contains LDXR/STXR and that an 8-thread × 200k fetch_add storm is exact). system-gc-interceptor's local atomic builder can later delegate to this helper (no behavior change there).
+- **Validation:** `make -C hotpatch tests test` → 26283 assertions pass.
+
+
 
 **Class:** "the VM op returned ⇒ the file is complete" assumption; format detection by file suffix; second-phase bytes fed to the wrong parser; per-session vs cumulative counter drift; incomplete strict whitelists.
 
