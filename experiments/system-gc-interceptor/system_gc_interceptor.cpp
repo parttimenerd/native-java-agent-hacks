@@ -39,12 +39,51 @@ static void* g_runtime_stub = nullptr;
 static std::atomic<bool> g_install_attempted{false};
 static std::atomic<bool> g_install_succeeded{false};
 
+// Like hp::build_void_counter_stub but with an EXCLUSIVE (ldxr/stxr) RMW loop:
+// the shared helper's plain ldr/add/str not only races with C++ atomic readers
+// in principle, it measurably loses increments when several threads storm the
+// patched entry under -Xint (observed: ~80 k counted of 200 k calls, 16
+// threads, 3 runs). A retry loop keeps the stub a leaf (no LSE/ldadd
+// dependency).
+static void* build_void_counter_stub_atomic(uint8_t* page, size_t code_off,
+                                            std::atomic<uint64_t>* counter) {
+    auto emit = [](uint32_t** p, uint32_t insn) { *(*p)++ = insn; };
+    auto ldr_x10_lit = [](int offset_words) {
+        return 0x58000000u | ((uint32_t)(offset_words & 0x7ffff) << 5) | 10u;
+    };
+    // 0x04: retry loop
+    constexpr uint32_t kLdxrX9FromX10 = 0xC85F7D49u; // LDXR X9, [X10]
+    constexpr uint32_t kAddX9One = 0x91000529u;      // ADD X9, X9, #1
+    constexpr uint32_t kStxrW11X9X10 = 0xC80B7D49u;  // STXR W11, X9, [X10]
+    constexpr uint32_t kCbnzW11Back3 = 0x35FFFFABu;  // CBNZ W11, -12 (retry)
+    constexpr uint32_t kMovSpFromX19 = 0x9100027Fu;  // ADD SP, X19, #0
+    constexpr uint32_t kRet = 0xD65F03C0u;           // RET
+    constexpr uint32_t kNop = 0xD503201Fu;
+
+    uint32_t* p = reinterpret_cast<uint32_t*>(page + code_off);
+    uint64_t* literal = reinterpret_cast<uint64_t*>(page + code_off + 0x40);
+    *literal = reinterpret_cast<uint64_t>(counter);
+
+    int words =
+        static_cast<int>((reinterpret_cast<uint8_t*>(literal) - reinterpret_cast<uint8_t*>(p)) / 4);
+    emit(&p, ldr_x10_lit(words));
+    emit(&p, kLdxrX9FromX10);
+    emit(&p, kAddX9One);
+    emit(&p, kStxrW11X9X10);
+    emit(&p, kCbnzW11Back3);
+    emit(&p, kMovSpFromX19);
+    emit(&p, kRet);
+    while ((reinterpret_cast<uintptr_t>(p) & 0x7u) != 0)
+        emit(&p, kNop);
+    return page + code_off;
+}
+
 static bool allocate_stubs() {
     g_stub_page = hp::alloc_jit_page(4096);
     if (!g_stub_page) return false;
     hp::jit_write_begin(g_stub_page, 4096);
-    g_system_stub = hp::build_void_counter_stub((uint8_t*)g_stub_page, 0x000, &g_system_calls);
-    g_runtime_stub = hp::build_void_counter_stub((uint8_t*)g_stub_page, 0x100, &g_runtime_calls);
+    g_system_stub = build_void_counter_stub_atomic((uint8_t*)g_stub_page, 0x000, &g_system_calls);
+    g_runtime_stub = build_void_counter_stub_atomic((uint8_t*)g_stub_page, 0x100, &g_runtime_calls);
     hp::jit_write_end(g_stub_page, 4096);
     return true;
 }
@@ -125,13 +164,19 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv* jni, jthread) {
     install_patches(jni);
 }
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
     g_system_patch.revert(g_offsets);
     g_runtime_patch.revert(g_offsets);
-    if (g_stub_page) {
-        hp::free_jit_page(g_stub_page, 4096);
-        g_stub_page = nullptr;
-    }
+    // Deliberately NOT munmap'ing the stub page: daemon threads can still be
+    // executing Java code while VMDeath is delivered, and a daemon that
+    // branched into the stub just before the entry revert would fault with
+    // SEGV_ACCERR in the freed page (reproduced: SgiExitStormT1, 13/64 exit-
+    // storm runs). The kernel reclaims the 4 KB at process exit; the patched
+    // Method* entries themselves are restored above, so the JVM is unmodified.
     HP_INFO("system-gc-interceptor: reverted patches on VMDeath (system=%llu runtime=%llu)",
             (unsigned long long)g_system_calls.load(), (unsigned long long)g_runtime_calls.load());
 }
