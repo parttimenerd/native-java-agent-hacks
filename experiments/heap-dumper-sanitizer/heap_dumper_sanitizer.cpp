@@ -207,9 +207,9 @@ static constexpr size_t kDwStateCap = 128;
 struct DwState {
     void* dw = nullptr;
     HprofState hs = {};
-    int off_buffer = -1;   // per-writer layout: buffer field offset (-1 = not yet found)
-    int off_pos = -1;      // per-writer layout: pos field offset
-    size_t buf_cap = 0;    // per-writer layout: buffer capacity
+    int off_buffer = -1; // per-writer layout: buffer field offset (-1 = not yet found)
+    int off_pos = -1;    // per-writer layout: pos field offset
+    size_t buf_cap = 0;  // per-writer layout: buffer capacity
 };
 static DwState g_dw_states[kDwStateCap];
 static size_t g_dw_writers_seen = 0;                // distinct writers this session (under g_mutex)
@@ -222,8 +222,8 @@ static std::atomic<uint64_t> g_total_zeroed_bytes{0};
 // Returns nullptr when the table is full and the writer is unknown; the caller
 // then fails closed instead of parsing this writer with another writer's state.
 // Must be called with g_mutex held.
-static HprofState* get_dw_state(void* dw, uint8_t first_byte,
-                                int off_buffer, int off_pos, size_t buf_cap) {
+static HprofState* get_dw_state(void* dw, uint8_t first_byte, int off_buffer, int off_pos,
+                                size_t buf_cap) {
     for (size_t i = 0; i < kDwStateCap; i++) {
         if (g_dw_states[i].dw == dw) return &g_dw_states[i].hs;
     }
@@ -1315,7 +1315,7 @@ static void JNICALL replacement_flush(void* self) {
                 if (g_dw_states[i].off_buffer >= 0) {
                     off_buf = g_dw_states[i].off_buffer;
                     off_pos = g_dw_states[i].off_pos;
-                    cap     = g_dw_states[i].buf_cap;
+                    cap = g_dw_states[i].buf_cap;
                 }
                 found_slot = true;
                 break;
@@ -1324,13 +1324,12 @@ static void JNICALL replacement_flush(void* self) {
         if (!found_slot) {
             // New writer: try global offsets first, then fall back to per-scan.
             void* bp = nullptr;
-            if (!safe_probe((char*)self + g_off_buffer, &bp, sizeof(bp)) ||
-                !ptr_plausible(bp)) {
+            if (!safe_probe((char*)self + g_off_buffer, &bp, sizeof(bp)) || !ptr_plausible(bp)) {
                 // Global offsets don't work for this writer — run a fresh scan.
                 LayoutScan ls2;
                 if (scan_layout(self, ls2) && ls2.buffer >= 0 && ls2.npos > 0) {
                     off_buf = ls2.buffer;
-                    cap     = ls2.cap;
+                    cap = ls2.cap;
                     off_pos = ls2.pos_cands[0];
                     HP_INFO("heap-dumper-sanitizer: per-writer layout for %p: "
                             "_buffer=+0x%x _pos=+0x%x cap=%zu",
@@ -1348,8 +1347,7 @@ static void JNICALL replacement_flush(void* self) {
     }
 
     void* buf_raw = nullptr;
-    if (!safe_probe((char*)self + off_buf, &buf_raw, sizeof(buf_raw)) ||
-        !ptr_plausible(buf_raw)) {
+    if (!safe_probe((char*)self + off_buf, &buf_raw, sizeof(buf_raw)) || !ptr_plausible(buf_raw)) {
         g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&g_mutex);
         g_orig_flush(self);
@@ -1467,8 +1465,7 @@ static void JNICALL replacement_flush(void* self) {
         if (first) complete_dump_session();
     }
 
-    if (!g_pos_confirmed.load(std::memory_order_relaxed) &&
-        off_pos == g_off_pos) {
+    if (!g_pos_confirmed.load(std::memory_order_relaxed) && off_pos == g_off_pos) {
         // Confirm the global layout's _pos field only for the main writer
         // (its offsets are the ones stored in g_off_pos).  Segment writers
         // use per-writer offsets and must not corrupt the global confirmation.
