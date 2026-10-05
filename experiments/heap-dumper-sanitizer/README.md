@@ -25,11 +25,6 @@ is not a production redaction tool.
   sanitization cannot be guaranteed.
 - Intercepts `VM_HeapDumper::doit()` (the VM safepoint operation that drives
   the entire heap dump) as a backstop for non-`jcmd` entry paths.
-- Patches the `FileWriter` destructor vtable slots (D0/D1 of `__ZTV10FileWriter`)
-  as the session finalize of last resort: a dump that dies mid-write (ENOSPC)
-  never emits the end record, and the destruction of the main writer is the
-  only lifecycle point that runs on every success and error path (see
-  "Session completion trigger").
 - Patches `DumpWriter::flush` (slot 3 of `__ZTV10DumpWriter`) globally while
   the dump runs.  Every byte that any `DumpWriter` instance flushes to its
   output (whether to a plain `FileWriter` or through `GZipCompressor`) passes
@@ -68,11 +63,10 @@ jcmd GC.heap_dump
         │ → OS file           │ → FileWriter → OS │
         └─────────────────────────────────────────┘
             │
-            │  flush hook sees the HPROF_HEAP_DUMP_END (0x2C) record leave
-            │  the main writer (i.e. after the final DumpMerger flush)
+            │  (after doit() returns — plain dumps only)
             ▼
-        verification sweep, then 0xDE HPROF-REDACT marker splice
-        at byte 31 (right after the HPROF file header; plain dumps only)
+        post-dump file splice — 0xDE HPROF-REDACT marker
+        inserted at byte 31 (right after HPROF file header)
 
     HotSpotDiagnosticMXBean.dumpHeap()
       └─► libmanagement_ext: jmm_interface_management_ext->DumpHeap0
@@ -159,100 +153,6 @@ with no file header.  The state machine is initialised to `FILE_HDR` for the
 metadata stream and directly to `TOP_TAG` for worker streams, based on the
 first byte observed.
 
-### Runtime struct layout discovery
-
-`DumpWriter`/`fileWriter` are **not** exported in `gHotSpotVMStructs`
-(checked against `src/hotspot/share/runtime/vmStructs.cpp`), and no field
-offset is hard-coded either.  On the first intercepted flush (mutex-held, so
-parallel workers cannot race it) the agent resolves the layout from live
-values:
-
-| field     | how it is found |
-|-----------|-----------------|
-| `_buffer` | the object's large malloc-backed pointer field(s); gz-mode `DumpWriter`s carry up to three (`_buffer`, `_out_buffer`, `_tmp_buffer`) |
-| `_pos`    | size_t field whose value fits the buffer capacity |
-| dump path | pointer field whose target's +8 slot is an existing, printable, bounded C string |
-
-When several (buffer, pos) pairs are plausible (gz mode), the same HPROF
-scanner disambiguates by **content**: it dry-runs in strict mode (file-header
-magic, top-level tag whitelist, valid prim-array element types) over each
-candidate pairing of the flush payload — zlib staging bytes never survive
-that.  When the `_pos`/`_size` twins are indistinguishable by value (full
-buffer flush), the remaining candidates are tried in turn and each pick is
-verified empirically: the real `_pos` is reset to 0 by the original
-`flush()`.  An inconsistency that survives all candidates flips the layout
-into the BOGUS state, and **all buffers are zeroed** on every later flush
-(fail closed — the dump is destroyed but nothing leaks).
-
-### Session completion trigger
-
-A heap dump file is *not* finished when `VM_HeapDumper::doit()` returns:
-`HeapDumper::dump()` runs `DumpMerger::do_merge()` afterwards on the caller's
-thread, appending every `<file>.pN` chunk and finally the 9-byte
-`HPROF_HEAP_DUMP_END` (0x2C) record.  Wrapping only `doit` and touching the
-file at that point splices the marker into a half-written file (an earlier
-revision silently corrupted every jmap/OOM dump that way).
-
-So the flush hook watches the *main* writer (the one whose stream began with
-the file header): when the 0x2C record drains out of it — equivalently, when a
-flush carries exactly the 9-byte end record — the file is complete, and the
-session completes right after the original `flush()` returns: patch revert,
-verification sweep, marker splice, claim release.  Entry wrappers that already
-enclose the merge (`HeapDumpDCmd::execute`, JMM `DumpHeap0`) defer to the same
-trigger; their post-call step is only an abort fallback for dumps that errored
-before the end record (writer error, OOM abort).  Doit-only entries (jmap
-attach handler, `HeapDumpOnOutOfMemoryError`, `HeapDumpBeforeFullGC`, ...) run
-in deferred mode: the flush patch stays installed until the end record
-arrives, and the session claim is held so a racing second dump request is
-refused cleanly.
-
-The deferred mode has one hard failure case: when a dump dies mid-write
-(ENOSPC, I/O error), `DumpMerger::merge_done()` skips the end record
-(`merge_error` path), so the flush hook never completes and the claim would be
-held forever — poisoning every later dump in that JVM (refused, or worse,
-cross-completed by a later dump's own end record, which means sweep + marker
-on the dead session's truncated file).  The agent therefore also patches the
-**`FileWriter` destructor vtable slots** (D0/D1): every dump's main writer is
-destroyed exactly once, on every success and error path.  When the destructor
-that owns the captured main-dump path fires with the session still open, the
-agent runs the abort finish (no sweep, no marker, in-stream sanitization
-counts reported) and releases the claim, so the next dump starts clean.
-`FileWriter` identification uses the `_path` field (heapDumperCompression.hpp
-layout, fully probe-validated) so parallel-dump segment writers never
-finalize the session.  Note: the destructor hook is the *finalize* of last
-resort; abort-finished dumps leave a truncated, unmarked file (contents were
-still zeroed in-stream up to the failure point).
-
-In gz mode the merge phase *also* copies the per-segment gzip members through
-the main writer with the compressor off.  Those byte streams start with
-`1F 8B` at a flush boundary (the main writer never splits mid-record), which
-the hook detects and freezes parsing for that stream — otherwise the parser
-might hallucinate prim arrays inside deflate data and zero compressed output.
-
-### Post-dump verification sweep
-
-Once the file is complete (see above), `verify_and_repair_dump` re-parses it
-with the same `HprofState` machine (`FileRepairSink`) and rewrites, via
-`pwrite`, any prim-array element run that still contains non-zero bytes.
-Expected residual count is **0** — a non-zero repair count is treated as a
-bug in the in-stream parser and logged at error level — but the sweep makes
-the dump byte-exact even if `-parallel=N` worker splits or a layout mishap
-raced the interceptor.  The sweep runs before the `0xDE` marker splice so
-offsets are still canonical.
-
-Both the sweep and the marker splice decide **by file content, not by file
-name**: the first bytes must read `JAVA PROFILE 1.0.2`.  A gzip stream
-(`1F 8B`) — including one written to a name without a `.gz` suffix, since
-`jcmd GC.heap_dump -gz=N <any-name>` lets the user pick freely — is skipped
-for both; touching a gzip stream would destroy it.
-
-The JVM has closed the file by the time the sweep runs, so the agent opens
-the finished dump **exactly once** (`O_RDWR`) and performs sniff + sweep +
-splice through that single fd.  Reopening by name per step would be a TOCTOU:
-another process could `rename()` a different file over the dump path between
-the JVM's close and our reopen; the pinned fd guarantees all three steps
-operate on the same inode the JVM wrote.
-
 ### HPROF stream layout (abbreviated)
 
 ```
@@ -293,6 +193,37 @@ fields, `UTF8` strings, and `OBJ_ARRAY_DUMP` records are untouched.
 `hprof-redact`, the `redact` subcommand bundled with hprof-analyzer, performs
 the same array-zeroing in a standalone tool.  This agent does it in-process,
 transparently to the caller, at the moment of the dump.
+
+## Options
+
+Options are comma-separated, passed via `-agentpath:...=<options>` or the `jcmd JVMTI.agent_load` argument string.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `verbose` | off | Print lifecycle messages and stats to stderr |
+| `quiet` | off | Suppress all output except errors |
+| `trace` | off | Enable trace-level logging |
+| `skip_marker` | off | Skip injecting the `0xDE` redaction marker into plain dumps |
+| `no_verify_sweep` | off | Skip the post-dump file verification sweep |
+
+Unknown options cause startup to fail (`JNI_ERR`).
+
+## Dynamic attach
+
+The agent supports dynamic attach to a running JVM via `jcmd JVMTI.agent_load`:
+
+```sh
+# Attach with default settings (info-level logging)
+jcmd <pid> JVMTI.agent_load /abs/path/libheap_dumper_sanitizer.dylib ""
+
+# Attach with verbose logging
+jcmd <pid> JVMTI.agent_load /abs/path/libheap_dumper_sanitizer.dylib verbose
+
+# Attach silently, skip the redaction marker
+jcmd <pid> JVMTI.agent_load /abs/path/libheap_dumper_sanitizer.dylib quiet,skip_marker
+```
+
+After attach, all subsequent heap dumps (via `jcmd GC.heap_dump` or `HotSpotDiagnosticMXBean.dumpHeap()`) are intercepted and sanitized.
 
 ## Building and testing
 
@@ -396,9 +327,8 @@ Tools that understand the marker (hprof-analyzer ≥ 0.3.0) label the dump as
 redacted.  Tools that don't (MAT, jhat) skip the record via the standard
 length-prefixed skip path and open the file normally.
 
-The marker is injected into plain HPROF files only (decided by sniffing the
-file header, not the file name).  For gz-compressed dumps, bytes cannot be
-inserted mid-gzip stream, so no marker is written.
+The marker is injected into plain `.hprof` files only.  For gz-compressed
+dumps, bytes cannot be inserted mid-gzip stream, so no marker is written.
 
 ## Performance
 
@@ -432,30 +362,18 @@ SapMachine 25, aarch64 macOS Sequoia.
 
 ## Constraints and limitations
 
-- G1 GC only — the agent patches `G1CollectedHeap`-adjacent VM operations; not
-  tested with other collectors.
 - SIP and `vm_protect` — the `VtablePatch` approach writes to `__DATA_CONST`
   pages, which requires `vm_protect(RWX)`.  On machines where SIP prevents this
   (locked-down CI runners), the patch will fail and the dump will proceed
   unmodified.
 - Scalar fields are not zeroed — only `PRIM_ARRAY_DUMP` element bytes.
-- Vtable slot numbers are verified on SapMachine 25 aarch64; they may differ
-  on other JVM builds.  `DumpWriter` struct offsets are discovered at runtime
-  (see above) and need no rebuild per JVM.
+- Slot numbers and struct offsets are verified on SapMachine 25 aarch64; they
+  may differ on other JVM builds.
 - Concurrent external dump requests are not assumed to run truly in parallel.
   On this JVM, concurrent `jcmd GC.heap_dump` launches were observed to produce
   either one attach-layer rejection or serialized successful dump sessions.
   The sanitizer regression test enforces that every successful outcome remains
   sanitized.
-- The agent refuses a second in-process heap dump while one sanitized
-  session is still active or still completing its file merge. This prevents
-  mixed `jcmd` / MXBean races from reaching HotSpot merge code with a
-  partially initialized sanitizer session.
-- Loading the agent twice (`-agentpath:...` given twice) is rejected: the
-  second instance cannot find its vtable slots (the first already patched
-  them), reports the failure, rolls back, and the JVM refuses to start.
-  Do not load it twice.
-- `zeroedArrays`/`zeroedBytes` JNI counters are cumulative process-wide
-  totals; only blocks that actually contained non-zero data are counted
-  (the merge phase re-walks already-sanitized chunk bytes without
-  re-counting).
+- The agent now refuses a second in-process heap dump while one sanitized
+  session is already active. This prevents mixed `jcmd` / MXBean races from
+  reaching HotSpot merge code with a partially initialized sanitizer session.
