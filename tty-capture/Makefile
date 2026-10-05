@@ -35,7 +35,7 @@ JFR_EVENT_BYTES = agents/jfr/tty_log_event_bytes.h
         bench-overhead bench-renaissance bench-matrix
 
 all: $(TARGET) $(TARGET_WS) $(TARGET_JFR) \
-     $(TEST_DIR)/Test.class
+     $(TEST_DIR)/Test.class $(TEST_DIR)/GcLogTest.class
 
 # ── Agent builds ──────────────────────────────────────────────────────────────
 
