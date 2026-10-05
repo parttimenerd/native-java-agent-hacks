@@ -1791,6 +1791,61 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     return JNI_OK;
 }
 
+extern "C" JNIEXPORT jint JNICALL Agent_OnAttach(JavaVM* vm, char* options, void*) {
+    // Re-initialize per-run atomics (a prior load may have left them set
+    // if the agent was somehow unloaded and re-attached, though that is
+    // unusual; zeroing is cheap and makes the state well-defined).
+    g_zeroed_arrays.store(0, std::memory_order_relaxed);
+    g_zeroed_bytes.store(0, std::memory_order_relaxed);
+    g_total_zeroed_arrays.store(0, std::memory_order_relaxed);
+    g_total_zeroed_bytes.store(0, std::memory_order_relaxed);
+    g_blocked_requests.store(0, std::memory_order_relaxed);
+    g_degraded_flushes.store(0, std::memory_order_relaxed);
+    g_repaired_arrays.store(0, std::memory_order_relaxed);
+    g_repaired_bytes.store(0, std::memory_order_relaxed);
+    g_cleanup_done.store(false, std::memory_order_relaxed);
+    g_preflight_session_depth.store(0, std::memory_order_relaxed);
+    g_flush_sanitizer_active.store(false, std::memory_order_relaxed);
+    g_dump_session_active.store(false, std::memory_order_relaxed);
+    g_mx_dumpheap_patch_installed.store(false, std::memory_order_relaxed);
+
+    hp::g_log_level = hp::parse_log_level(options);
+    if (!parse_sanitizer_options(options)) return JNI_ERR;
+
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
+
+    auto& exec_patch = g_ctx.patch_vtable(HEAPDUMP_DCMD_EXECUTE, (execute_fn_t)replacement_execute);
+    auto& p          = g_ctx.patch_vtable(VM_HEAP_DUMPER_DOIT,   (doit_fn_t)replacement_doit);
+    auto& fw_d0      = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_DELETING,
+                                          (file_writer_dtor_fn_t)replacement_fw_dtor_deleting);
+    auto& fw_d1      = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_COMPLETE,
+                                          (file_writer_dtor_fn_t)replacement_fw_dtor_complete);
+    g_orig_execute          = exec_patch.orig;
+    g_orig_doit             = p.orig;
+    g_orig_fw_dtor_deleting = fw_d0.orig;
+    g_orig_fw_dtor_complete = fw_d1.orig;
+
+    if (!g_ctx.ok()) {
+        HP_ERR("heap-dumper-sanitizer: patch failed (%.*s) — rolling back",
+               (int)g_ctx.error_message().size(), g_ctx.error_message().data());
+        g_ctx.shutdown();
+        return JNI_ERR;
+    }
+
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath       = cb_vm_death;
+    cbs.ClassPrepare  = cb_class_prepare;
+    if (!hp::setup_events(g_jvmti, "heap-dumper-sanitizer", cbs,
+                          {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+        return JNI_ERR;
+
+    // HotSpotDiagnostic may already be loaded — try the MXBean patch immediately.
+    try_install_mx_dumpheap_patch();
+
+    HP_INFO("heap-dumper-sanitizer: attached — HPROF prim-array stream sanitizer active");
+    return JNI_OK;
+}
+
 extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
     cleanup_agent("Agent_OnUnload");
 }
