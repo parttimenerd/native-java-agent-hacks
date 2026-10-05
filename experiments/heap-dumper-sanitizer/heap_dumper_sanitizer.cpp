@@ -207,6 +207,9 @@ static constexpr size_t kDwStateCap = 128;
 struct DwState {
     void* dw = nullptr;
     HprofState hs = {};
+    int off_buffer = -1;   // per-writer layout: buffer field offset (-1 = not yet found)
+    int off_pos = -1;      // per-writer layout: pos field offset
+    size_t buf_cap = 0;    // per-writer layout: buffer capacity
 };
 static DwState g_dw_states[kDwStateCap];
 static size_t g_dw_writers_seen = 0;                // distinct writers this session (under g_mutex)
@@ -219,7 +222,8 @@ static std::atomic<uint64_t> g_total_zeroed_bytes{0};
 // Returns nullptr when the table is full and the writer is unknown; the caller
 // then fails closed instead of parsing this writer with another writer's state.
 // Must be called with g_mutex held.
-static HprofState* get_dw_state(void* dw, uint8_t first_byte) {
+static HprofState* get_dw_state(void* dw, uint8_t first_byte,
+                                int off_buffer, int off_pos, size_t buf_cap) {
     for (size_t i = 0; i < kDwStateCap; i++) {
         if (g_dw_states[i].dw == dw) return &g_dw_states[i].hs;
     }
@@ -227,6 +231,9 @@ static HprofState* get_dw_state(void* dw, uint8_t first_byte) {
         if (g_dw_states[i].dw == nullptr) {
             g_dw_states[i].dw = dw;
             g_dw_states[i].hs = HprofState{};
+            g_dw_states[i].off_buffer = off_buffer;
+            g_dw_states[i].off_pos = off_pos;
+            g_dw_states[i].buf_cap = buf_cap;
             g_dw_writers_seen++;
             if (first_byte == 0x4a) {
                 g_dw_states[i].hs.is_main = 1;
@@ -1247,6 +1254,8 @@ static void JNICALL replacement_flush(void* self) {
     }
 
     pthread_mutex_lock(&g_mutex);
+
+    // ── Global layout bootstrap (main-writer) ──────────────────────────────
     ensure_layout(self);
     {
         int ls = g_layout.load(std::memory_order_relaxed);
@@ -1279,14 +1288,67 @@ static void JNICALL replacement_flush(void* self) {
         }
     }
 
-    // In parallel mode the vtable patch fires on segment DumpWriter subclasses
-    // whose object layout differs from the main DumpWriter.  Applying the
-    // main-writer offsets to a segment object can read garbage or crash.
-    // Guard with safe_probe before any pointer dereference: if either the
-    // buffer pointer field or the pos field is unreadable, pass through as a
-    // degraded flush so no element data escapes even if we cannot sanitize.
+    // ── Per-writer layout: segment DumpWriters may have a different class ──
+    // In -parallel=N mode the vtable patch fires on segment DumpWriter
+    // subclasses (e.g. GZipDumpWriter) whose object layout may differ from
+    // the main DumpWriter.  Resolve per-writer offsets on the first flush of
+    // each new writer by running scan_layout on it directly, then cache the
+    // result.  Falls back to the global layout when scan is inconclusive
+    // (rare: if a segment writer's first flush is too short to parse).
+
+    // We need to find the DwState slot for this writer BEFORE we can read buf.
+    // To do that we need at least a candidate buf. Try the global layout first;
+    // if plausible use it, otherwise run a fresh per-writer scan.
+    int off_buf = g_off_buffer, off_pos = g_off_pos;
+    size_t cap = g_buf_cap;
+
+    // Look up or allocate a DwState slot for this writer (needed below).
+    // We use a sentinel slot pointer to track the layout for this writer.
+    // To find the right DwState we do a two-phase lookup:
+    //   phase 1: try global offsets for a quick read.
+    //   phase 2: if global offsets don't work, re-discover per-writer.
+    {
+        // Check if per-writer layout has been cached already.
+        bool found_slot = false;
+        for (size_t i = 0; i < kDwStateCap; i++) {
+            if (g_dw_states[i].dw == self) {
+                if (g_dw_states[i].off_buffer >= 0) {
+                    off_buf = g_dw_states[i].off_buffer;
+                    off_pos = g_dw_states[i].off_pos;
+                    cap     = g_dw_states[i].buf_cap;
+                }
+                found_slot = true;
+                break;
+            }
+        }
+        if (!found_slot) {
+            // New writer: try global offsets first, then fall back to per-scan.
+            void* bp = nullptr;
+            if (!safe_probe((char*)self + g_off_buffer, &bp, sizeof(bp)) ||
+                !ptr_plausible(bp)) {
+                // Global offsets don't work for this writer — run a fresh scan.
+                LayoutScan ls2;
+                if (scan_layout(self, ls2) && ls2.buffer >= 0 && ls2.npos > 0) {
+                    off_buf = ls2.buffer;
+                    cap     = ls2.cap;
+                    off_pos = ls2.pos_cands[0];
+                    HP_INFO("heap-dumper-sanitizer: per-writer layout for %p: "
+                            "_buffer=+0x%x _pos=+0x%x cap=%zu",
+                            self, off_buf, off_pos, cap);
+                    // Cache in DwState for this writer (will be done below in get_dw_state).
+                } else {
+                    // Cannot determine layout for this writer — pass through.
+                    // The post-dump verification sweep will catch residuals.
+                    pthread_mutex_unlock(&g_mutex);
+                    g_orig_flush(self);
+                    return;
+                }
+            }
+        }
+    }
+
     void* buf_raw = nullptr;
-    if (!safe_probe((char*)self + g_off_buffer, &buf_raw, sizeof(buf_raw)) ||
+    if (!safe_probe((char*)self + off_buf, &buf_raw, sizeof(buf_raw)) ||
         !ptr_plausible(buf_raw)) {
         g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&g_mutex);
@@ -1295,19 +1357,19 @@ static void JNICALL replacement_flush(void* self) {
     }
     uint8_t* buf = (uint8_t*)buf_raw;
     size_t len = 0;
-    if (!safe_probe((char*)self + g_off_pos, &len, sizeof(len))) {
+    if (!safe_probe((char*)self + off_pos, &len, sizeof(len))) {
         g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&g_mutex);
         g_orig_flush(self);
         return;
     }
-    if (len == 0 || len > g_buf_cap) {
+    if (len == 0 || len > cap) {
         pthread_mutex_unlock(&g_mutex);
         g_orig_flush(self);
         return;
     }
 
-    HprofState* sp = get_dw_state(self, buf[0]);
+    HprofState* sp = get_dw_state(self, buf[0], off_buf, off_pos, cap);
     if (sp == nullptr) {
         // Fail closed: more than kDwStateCap distinct DumpWriters in one dump
         // session means we cannot track this writer's stream position, and an
@@ -1385,10 +1447,10 @@ static void JNICALL replacement_flush(void* self) {
         // We hold g_mutex and layout is L_OK here, so g_off_pos and g_buf_cap
         // are valid.  The buffer is at least 1 MB; 9+23 = 32 bytes always fits.
         if (!g_sanitizer_config.skip_marker && g_layout.load(std::memory_order_relaxed) == L_OK &&
-            g_buf_cap >= MARKER_LEN + sizeof(kEndRec)) {
+            cap >= MARKER_LEN + sizeof(kEndRec)) {
             memmove(buf + MARKER_LEN, buf, sizeof(kEndRec));
             memcpy(buf, MARKER_RECORD, MARKER_LEN);
-            *(size_t*)((char*)self + g_off_pos) = MARKER_LEN + sizeof(kEndRec);
+            *(size_t*)((char*)self + off_pos) = MARKER_LEN + sizeof(kEndRec);
             g_marker_injected = true;
             HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker before HEAP_DUMP_END");
         }
@@ -1405,7 +1467,11 @@ static void JNICALL replacement_flush(void* self) {
         if (first) complete_dump_session();
     }
 
-    if (!g_pos_confirmed.load(std::memory_order_relaxed)) {
+    if (!g_pos_confirmed.load(std::memory_order_relaxed) &&
+        off_pos == g_off_pos) {
+        // Confirm the global layout's _pos field only for the main writer
+        // (its offsets are the ones stored in g_off_pos).  Segment writers
+        // use per-writer offsets and must not corrupt the global confirmation.
         size_t after = *(size_t*)((char*)self + g_off_pos);
         if (after == 0) {
             // The original flush reset the field: this is the real _pos.  The
