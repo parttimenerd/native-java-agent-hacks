@@ -292,3 +292,37 @@ def test_tty_hijack_empty_logdir_errors(tmp_path):
     ], cwd=tmp_path, timeout=60)
     assert code != 0, f"expected non-zero exit for empty logdir=, got {code}:\n{out}"
     assert "hs_err" not in out, f"crash:\n{out}"
+
+
+def test_tty_compressor_captures_ul_gc_output(tmp_path):
+    """UL -Xlog:gc output (routed to stdout, not tty) is captured in the gz
+    when capture_ul is set."""
+    out, code = run([
+        "java",
+        f"-agentpath:{_compressor()}=capture_ul",
+        "-Xlog:gc:stdout",
+        *_TEST_CP, "GcLogTest",
+    ], cwd=tmp_path, timeout=60)
+    assert code == 0, f"run failed ({code}):\n{out}"
+    gz_files = list(tmp_path.glob("log_file_*.gz"))
+    assert gz_files, f"No gz written:\n{out}"
+    data = gzip.decompress(gz_files[0].read_bytes())
+    assert len(data) > 0, "gz is empty"
+    assert b"GC(" in data, \
+        f"GC log not captured (capture_ul hook missing?): {data[:300]!r}"
+
+
+def test_tty_ws_captures_ul_gc_output(tmp_path):
+    """UL -Xlog:gc output is forwarded to the gz backup when capture_ul is set."""
+    out, code = run([
+        "java",
+        f"-agentpath:{_ws()}=capture_ul",
+        "-Xlog:gc:stdout",
+        *_TEST_CP, "GcLogTest",
+    ], cwd=tmp_path, timeout=60)
+    assert code == 0, f"run failed ({code}):\n{out}"
+    gz_files = list(tmp_path.glob("log_file_*.gz"))
+    assert gz_files, f"No gz backup written:\n{out}"
+    data = gzip.decompress(gz_files[0].read_bytes())
+    assert b"GC(" in data, \
+        f"GC log not in gz backup (capture_ul hook missing?): {data[:300]!r}"

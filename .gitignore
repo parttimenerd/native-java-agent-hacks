@@ -24,3 +24,6 @@ __pycache__/
 
 # hotpatch standalone test harness (built by hotpatch/tests/Makefile)
 hotpatch/tests/hotpatch_standalone_tests
+
+# tty-jfr: build-generated class embedding header (generated from TtyLogEvent.class)
+tty-capture/agents/jfr/tty_log_event_bytes.h

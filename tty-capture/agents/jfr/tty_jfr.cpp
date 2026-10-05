@@ -36,18 +36,17 @@
 #include "hotpatch/hotpatch.h"
 #include "hotpatch/hotpatch_jni.h"
 #include "agents/common/agent_common.h"
+#include "agents/jfr/tty_log_event_bytes.h"
 
 #include <jvmti.h>
 #include <jni.h>
 
-#include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <string_view>
 
 // ── Agent identity ─────────────────────────────────────────────────────────────
@@ -369,26 +368,24 @@ static void stop_drain_thread() {
     g_drain_tid = 0;
 }
 
-// ── Agent directory (for JAR lookup) ─────────────────────────────────────────
-
-static std::string agent_dir() {
-    Dl_info info;
-    if (dladdr(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(Agent_OnLoad)), &info) &&
-        info.dli_fname) {
-        std::string p(info.dli_fname);
-        const auto s = p.rfind('/');
-        if (s != std::string::npos) return p.substr(0, s);
-    }
-    return ".";
-}
-
 // ── JNI init (once, from VMInit) ─────────────────────────────────────────────
 
 static bool init_jni(JNIEnv* env) {
+    // Define TtyLogEvent on the bootstrap classloader using the embedded bytes.
+    jclass def =
+        env->DefineClass("TtyLogEvent", nullptr,
+                         reinterpret_cast<const jbyte*>(kTtyLogEventClass), kTtyLogEventClassLen);
+    if (def) {
+        env->DeleteLocalRef(def);
+    } else if (env->ExceptionCheck()) {
+        // Already defined (e.g. double-loaded agent) — clear and continue to FindClass.
+        env->ExceptionClear();
+    }
+
     jclass cls = env->FindClass("TtyLogEvent");
     if (!cls || env->ExceptionCheck()) {
         env->ExceptionClear();
-        ERR("TtyLogEvent class not found (is tty-jfr-events.jar on the classpath?)");
+        ERR("TtyLogEvent class not found after DefineClass");
         return false;
     }
     jclass ref = static_cast<jclass>(env->NewGlobalRef(cls));
@@ -523,6 +520,8 @@ static bool parse_options(const char* options) {
             g_config.verbose = true;
         } else if (option == "quiet") {
             // no-op: default is already non-verbose; accepted for compatibility
+        } else if (option == "capture_ul") {
+            // no-op: tty_jfr always captures UL stdout/stderr
         } else if (!option.empty()) {
             ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
             return false;
@@ -553,20 +552,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (!g_log_tag_names)
         INFO(g_config.verbose, "LogTag::_name not found — area field will be empty");
 
-    // Add TtyLogEvent.class to bootstrap classpath.
     jvmtiEnv* jvmti = nullptr;
-    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2) == JNI_OK && jvmti) {
-        const std::string jar = agent_dir() + "/tty-jfr-events.jar";
-        const jvmtiError err = jvmti->AddToBootstrapClassLoaderSearch(jar.c_str());
-        if (err == JVMTI_ERROR_NONE)
-            INFO(g_config.verbose, "added %s to bootstrap classpath", jar.c_str());
-        else
-            ERR("AddToBootstrapClassLoaderSearch(%s) failed: %d", jar.c_str(),
-                static_cast<int>(err));
-    }
-
-    jvmtiEnv* jvmti2 = nullptr;
-    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti2), JVMTI_VERSION_1_2) != JNI_OK) {
+    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2) != JNI_OK) {
         ERR("GetEnv failed");
         return JNI_ERR;
     }
@@ -575,7 +562,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
 
-    if (!hp::setup_events(jvmti2, "tty-jfr", cbs, {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
+    if (!hp::setup_events(jvmti, "tty-jfr", cbs, {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
         return JNI_ERR;
 
     INFO(g_config.verbose, "loaded — buffering writes until VMInit");

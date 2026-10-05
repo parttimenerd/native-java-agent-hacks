@@ -60,17 +60,27 @@ Anything written through HotSpot's global `tty` (`defaultStream`):
 | `-XX:+PrintTieredEvents` | ✓ |
 | SIGQUIT / `kill -3` thread dumps | ✓ |
 | `-Xlog:*::tty` (any UL tag routed to tty) | ✓ |
-| `-Xlog:gc` (UL to stdout, not tty) | ✗ compressor/ws · ✓ jfr |
-| `-Xlog:gc::stderr` (UL to stderr) | ✗ compressor/ws · ✓ jfr |
+| `-Xlog:gc` (UL to stdout, not tty) | ✗ by default · ✓ with `capture_ul` (compressor/ws) · ✓ jfr |
+| `-Xlog:gc::stderr` (UL to stderr) | ✗ by default · ✓ with `capture_ul` (compressor/ws) · ✓ jfr |
 | `System.out` / `System.err` | ✗ |
 
-Route Unified Logging through `tty` with the third `-Xlog` field:
+Route Unified Logging through `tty` with the third `-Xlog` field for selective capture:
 
 ```sh
-# GC + safepoints into the gz:
+# GC + safepoints into the gz (only these tags captured):
 java -agentpath:libtty_compressor.dylib \
      -XX:+PrintCompilation \
      -Xlog:gc*,safepoint::tty \
+     -cp . MyApp
+```
+
+Or use `capture_ul` to capture **all** UL stdout/stderr output automatically:
+
+```sh
+# Capture everything including -Xlog:gc (stdout) and -Xlog:gc::stderr:
+java -agentpath:libtty_compressor.dylib=capture_ul \
+     -XX:+PrintCompilation \
+     -Xlog:gc \
      -cp . MyApp
 ```
 
@@ -96,6 +106,7 @@ Output: `log_file_20260930_121530_12345.gz` — gzip level 9, ~3.9× compression
 | `verbose` | off | Print lifecycle messages and capture stats to stderr |
 | `skip_original_write` | off | Capture without forwarding (silences JVM tty output) |
 | `soft_install` | off | Load even if the vtable hook fails |
+| `capture_ul` | off | Also capture UL output routed to stdout/stderr (e.g. `-Xlog:gc`) |
 
 Unknown or empty-value options fail startup (`JNI_ERR`).
 
@@ -129,6 +140,7 @@ backup on VM exit (same naming convention as tty_compressor).
 | `verbose` | off | Lifecycle messages to stderr |
 | `skip_original_write` | off | Capture without forwarding |
 | `soft_install` | off | Load even if the hook fails |
+| `capture_ul` | off | Also capture UL output routed to stdout/stderr |
 
 ---
 
