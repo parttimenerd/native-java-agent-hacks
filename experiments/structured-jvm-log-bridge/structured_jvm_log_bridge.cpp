@@ -18,17 +18,26 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
-#include <string>
 #include <time.h>
 #include <unistd.h>
 
 using write_fn_t = void (*)(void* self, const char* str, size_t len);
 
+// hooked_write runs from within defaultStream::write — while the caller may
+// hold the tty lock (JVM-internal). AGENTS.md rule 8: no heap allocation on
+// that path, so fields are fixed-size POD buffers (truncate-on-overflow),
+// the tty-hijack pre-allocation pattern.
 struct LogEntry {
-    std::string level;
-    std::string area;
-    std::string message;
+    char level[32];
+    char area[32];
+    char message[512];
 };
+
+static void copy_field(char* dst, size_t cap, const char* src, size_t n) {
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
 
 static constexpr size_t kBufferCapacity = 2048;
 
@@ -52,36 +61,39 @@ static std::atomic<uint64_t> g_unstructured{0};
 static jclass g_demo_class = nullptr;
 static jmethodID g_emit_method = nullptr;
 
-static bool parse_xlog(const char* str, size_t len, std::string& out_level, std::string& out_area,
-                       std::string& out_message) {
+static bool parse_xlog(const char* str, size_t len, LogEntry& out) {
     if (!str || len == 0 || str[0] != '[') return false;
 
     const char* p = str;
     const char* end = str + len;
-    std::string fields[3];
+
+    const char* fields[3]; // (begin, len) pairs — no allocation
+    size_t lens[3];
     int found = 0;
     while (p < end && *p == '[' && found < 3) {
         const char* close = (const char*)memchr(p, ']', (size_t)(end - p));
         if (!close) return false;
-        fields[found++] = std::string(p + 1, close);
+        fields[found] = p + 1;
+        lens[found] = (size_t)(close - (p + 1));
+        found++;
         p = close + 1;
     }
     if (found < 3) return false;
     while (p < end && (*p == ' ' || *p == '\t'))
         p++;
 
-    out_level = fields[1];
-    out_area = fields[2];
-    out_message.assign(p, end);
-    return !out_level.empty() || !out_area.empty() || !out_message.empty();
+    copy_field(out.level, sizeof(out.level), fields[1], lens[1]);
+    copy_field(out.area, sizeof(out.area), fields[2], lens[2]);
+    copy_field(out.message, sizeof(out.message), p, (size_t)(end - p));
+    return out.level[0] || out.area[0] || out.message[0];
 }
 
-static void push_entry(LogEntry&& entry) {
+static void push_entry(const LogEntry& entry) {
     pthread_mutex_lock(&g_buffer_lock);
     size_t w = g_write_index.load(std::memory_order_relaxed);
     size_t r = g_read_index.load(std::memory_order_relaxed);
     if (w - r < kBufferCapacity) {
-        g_buffer[w % kBufferCapacity] = std::move(entry);
+        g_buffer[w % kBufferCapacity] = entry;
         g_write_index.store(w + 1, std::memory_order_release);
     } else {
         g_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -92,16 +104,16 @@ static void push_entry(LogEntry&& entry) {
 static void hooked_write(void* self, const char* str, size_t len) {
     g_seen.fetch_add(1, std::memory_order_relaxed);
 
-    LogEntry entry;
-    if (parse_xlog(str, len, entry.level, entry.area, entry.message)) {
+    LogEntry entry{}; // POD — zero-init keeps level/area valid on the fallback path
+    if (parse_xlog(str, len, entry)) {
         g_structured.fetch_add(1, std::memory_order_relaxed);
     } else {
         g_unstructured.fetch_add(1, std::memory_order_relaxed);
         // Guard: string(const char*, len) would read past the "" literal when
         // str is null — a literal isn't len bytes wide.
-        if (str && len > 0) entry.message.assign(str, len);
+        if (str && len > 0) copy_field(entry.message, sizeof(entry.message), str, len);
     }
-    push_entry(std::move(entry));
+    push_entry(entry); // plain struct copy under lock; no heap traffic
     g_orig_write(self, str, len);
 }
 
@@ -137,9 +149,9 @@ static size_t drain_buffer(JNIEnv* env) {
         size_t w = g_write_index.load(std::memory_order_acquire);
         if (r == w) break;
         LogEntry& e = g_buffer[r % kBufferCapacity];
-        jstring level = env->NewStringUTF(e.level.c_str());
-        jstring area = env->NewStringUTF(e.area.c_str());
-        jstring message = env->NewStringUTF(e.message.c_str());
+        jstring level = env->NewStringUTF(e.level);
+        jstring area = env->NewStringUTF(e.area);
+        jstring message = env->NewStringUTF(e.message);
         if (level && area && message && !env->ExceptionCheck()) {
             env->CallStaticVoidMethod(g_demo_class, g_emit_method, level, area, message);
         }

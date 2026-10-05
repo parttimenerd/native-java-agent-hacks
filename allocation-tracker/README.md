@@ -32,7 +32,13 @@ asserts that a zero counter fails the test.
 
 ## Notes
 
-- G1-specific: both intercepted methods belong to `G1CollectedHeap`.
+- G1-specific: both intercepted methods belong to `G1CollectedHeap`. Under
+  Serial/Parallel/ZGC the agent still loads and reverts cleanly on VMDeath but
+  counters stay zero (its patched code paths never execute).
+- Loading the agent twice (`-agentpath:` twice) fails VM startup deliberately:
+  the vtable slots already contain the replacements, so the second load's slot
+  scan finds nothing and `Agent_OnLoad` fails the patches (`failed to patch
+  G1CollectedHeap::mem_allocate()`).
 - The fast path is counted per *TLAB chunk*, not per Java object — object-level
   statistics are not knowable at this hook.
 - Verified on: SapMachine 25 aarch64 macOS Sequoia.

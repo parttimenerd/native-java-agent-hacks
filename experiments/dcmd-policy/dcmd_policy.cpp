@@ -159,8 +159,11 @@ static bool parse_policy(CommandState& state, const char* spec, const char* valu
         if (value[10] == ':') {
             const char* num = value + 11;
             char* end = nullptr;
-            unsigned long long v = strtoull(num, &end, 10);
-            if (end == num || *end != '\0' || v == 0) {
+            // Reject a leading '-' explicitly: strtoull would otherwise parse the
+            // sign and wrap a negative window to a huge positive one.
+            unsigned long long v = 0;
+            if (*num != '-') v = strtoull(num, &end, 10);
+            if (*num == '-' || end == num || *end != '\0' || v == 0) {
                 HP_ERR("dcmd-policy: invalid rate-limit window '%s' for %s — ignoring command",
                        value, spec);
                 return false;

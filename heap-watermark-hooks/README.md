@@ -9,7 +9,13 @@ After every GC the agent reads the heap's `used()` and `capacity()` and calls
 back into Java for any registered hook whose threshold has been crossed and
 whose cooldown has elapsed.  Each hook independently controls:
 
-- **threshold** — fraction of max heap (e.g. `0.80` = 80 %)
+- **threshold** — fraction of the *committed* heap measured right after a GC
+  (e.g. `0.80` = 80 % of `used()/capacity()`). Note the denominator is the
+  committed size, **not** `-Xmx`: with a small `-Xms` relative to `-Xmx`,
+  high thresholds can fire at a small fraction of max heap while the GC has
+  not yet grown its committed regions. Pin `-Xms=-Xmx` if you want committed
+  and max to coincide. The `Listener` variant also receives the committed
+  capacity, so the reported `pct`/`capBytes` are always consistent.
 - **fullGcFirst** — optionally trigger a full GC and re-check before firing
 - **cooldown** — minimum seconds between consecutive firings (default: 60 s)
 
@@ -59,14 +65,20 @@ after every GC while the `Heap_lock` is still held and heap state is stable.
 
 The agent patches 28 vtable slots (one per concrete GC operation class) using
 `hp::VtablePatch`.  Four per-group trampolines call the right original
-`doit_epilogue` then run shared hook-dispatch logic:
+`doit_epilogue` then publish a seq-locked single-slot snapshot (pct/used/cap)
+into a pre-allocated mailbox and signal a dedicated worker thread; **no Java
+work happens on the VMThread** (AGENTS.md rule 8 — a listener that allocates
+from inside `doit_epilogue` crashes the JVM outright, see CAUGHT_BUGS round 6).
+
+The worker thread (attached at VMInit via `AttachCurrentThreadAsDaemon`)
+drains the mailbox and runs the hook pipeline from a normal attached Java
+thread, where allocation and nested GC scheduling are safe:
 
 ```
-After every GC:
-  1. Call original doit_epilogue (releases Heap_lock)
-  2. Read heap used/capacity via CollectedHeap vtable
-  3. Call HeapWatermark.checkWatermarks(pct) → int[] of triggered hook IDs
-  4. For each hook ID:
+After every GC (worker thread, latest snapshot):
+  1. Read heap used/capacity via CollectedHeap vtable (already snapshotted)
+  2. Call HeapWatermark.checkWatermarks(pct) → int[] of triggered hook IDs
+  3. For each hook ID:
        a. If fullGcFirst: call JVM_GC, re-check — skip if now below threshold
        b. Call HeapWatermark.fire(hookId, pct, usedBytes, capBytes)
 ```
@@ -103,6 +115,15 @@ allocates until all three fire, then asserts:
 - `DEMO-PASS`
 
 The pytest suite also runs the demo under SerialGC and ParallelGC.
+
+## Limitations
+
+- Loading the agent twice (`-agentpath:` twice with the same library) fails VM
+  startup deliberately: the second `Agent_OnLoad` cannot find its vtable slots
+  (already patched by the first) and refuses with `no vtable patches succeeded`.
+- Shutdown cost is bounded: during teardown the agent waits at most 3 s for
+  its hook-dispatch worker; a worker wedged in user callback code is abandoned
+  (it is a daemon and dies with the process) rather than hanging JVM shutdown.
 
 ## Platform
 

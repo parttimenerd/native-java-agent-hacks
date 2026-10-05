@@ -33,9 +33,10 @@ dispatch mechanism. Use `-Xint` for universal coverage.
 
 Registers for `JVMTI_EVENT_EXCEPTION`. When the thrown object is an NPE,
 the agent mutates the exception OOP's klass field in-place using `sun.misc.Unsafe`
-to read/write the mark word at offset 0. The narrow-klass bits (bits `[63:44]`
-on JDK 25 with compact object headers) are replaced with those of
-`IllegalStateException`.
+to read/write the mark word at offset 0. The narrow-klass bits (bits `[63:42]`
+of the markWord on JDK 25 with compact object headers — the 22-bit
+narrowKlass field with `klass_shift = 42`, see JEP 450 / `markWord.hpp`)
+are replaced with those of `IllegalStateException`.
 
 Since `NullPointerException` and `IllegalStateException` both extend
 `RuntimeException → Exception → Throwable` with identical inherited field
@@ -117,11 +118,40 @@ TestNPE finished normally
 
 - Mode 0 requires `-Xint` (interpreter-only) to guarantee the stub pointer is
   consulted. The JIT compiles its own NPE dispatch that does not use this pointer.
-- Mode 1 works in both interpreted and compiled modes because `JVMTI_EVENT_EXCEPTION`
-  fires before any handler is searched, regardless of execution tier.
-- Klass bits offset (44) is verified for JDK 25 compact object headers. Check
-  with `jhsdb` or `Unsafe` introspection on other JVM versions.
+- Mode 1 works in both interpreted and compiled modes for exceptions that are
+  caught in a *caller* frame: the real handler search runs after the
+  `JVMTI_EVENT_EXCEPTION` callback returns, so the re-klassed object matches the
+  new type. Verified with 50k NPEs thrown from a JIT-compiled throw site
+  (`TestNPEEdge stress`).
+- Mode 1 limitation — **same-frame catches dispatch by the original type**:
+  when the `try`/`catch` is in the *same* frame that throws (implicit NPE or
+  explicit `throw`), the interpreter selects the catch handler (using the
+  original NPE type) *before* the Exception event posts. The `catch
+  (NullPointerException)` block then receives an object whose class is
+  `IllegalStateException`. No memory unsafety — NPE/ISE are field-less siblings
+  — but catch blocks see the post-mutation class, so keep throwing code and
+  catch blocks in separate frames when demoing translation
+  (`TestNPEEdge sameframe`, `TestNPEEdge throwx` characterize this).
+- The surgery replaces only the narrowKlass bits: an identity hash installed
+  before the throw (markWord bits `[38:8]`) is preserved
+  (`TestNPEEdge hash` asserts `HASH_PRESERVED`), and throwing out of a
+  `synchronized` block on the exception object does not revert the mutation on
+  SapMachine 25 (`TestNPEEdge monitorunwind`). On a JVM with header-displacing
+  monitor locking, `monitorexit` during unwind restores the displaced header
+  and would silently revert the surgery.
+- The narrowKlass field is bits `[63:42]` of the markWord (JDK 25 compact object
+  headers, `klass_shift = 42`). An earlier revision used shift 44, which dropped
+  klass-id bits `[43:42]` and crashed the JVM on builds where the NPE/ISE
+  narrowKlass ids differ in those bits. The agent now captures both classes'
+  klass bits at `VMInit` and refuses to mutate on any layout mismatch
+  (fail-closed) rather than writing a corrupt object header. That guard also
+  refuses NPE *subclasses*, whose klass bits legitimately differ from exact-NPE
+  (`TestNPEEdge subclass`). Check with `jhsdb` or `Unsafe` introspection on
+  other JVM versions.
+- With `-XX:-UseCompactObjectHeaders` the markWord carries no klass bits at
+  all: the cached ISE klass bits read as 0 and mode 1 disengages silently
+  (NPEs propagate unchanged, no header is ever written).
 
 ## Verified on
 
-SapMachine 25 · aarch64 · macOS Sequoia.
+SapMachine 25 · aarch64 · macOS Sequoia and macOS 26.

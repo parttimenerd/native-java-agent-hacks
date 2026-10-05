@@ -1,5 +1,44 @@
 # CAUGHT_BUGS
 
+## 2026-09-26 (round 15) — dcmd-policy: a negative rate-limit window silently wrapped to ~584 million years
+
+Found while expanding the test suite (the round-14 per-agent split) to cover option-parser edge cases.
+
+- **File:** `experiments/dcmd-policy/dcmd_policy.cpp`
+- **Repro:** `java -agentpath:libdcmd_policy.dylib=system_gc=rate-limit:-5 -version`
+- **Observed (pre-fix):** the agent accepted the option and logged `policy=rate-limit window_ms=18446744073709551611` — the "strict, typo-proof" parser let a negative window through as a huge positive one.
+- **Root cause:** `strtoull("-5", …)` parses the sign and wraps modulo 2⁶⁴, yielding a non-zero value with a clean `end` pointer — so it passed all three existing guards (`end == num`, `*end != '\0'`, `v == 0`).
+- **Fix:** reject a leading `-` before calling `strtoull`; the command is now reported as an invalid rate-limit window and not enforced. (The guard is ordered so the `*end` dereference is short-circuited whenever `strtoull` was skipped.)
+- **Validation:** `tests/agents/test_dcmd_policy.py` gained 8 no-crash parser edge cases (typos like `refuse2`/`audi`, empty value, `rate-limit:-5`, `rate-limit:0`, `rate-limit:12x`, unknown command name, a 300-char oversized token) plus 3 strictness-reporting assertions; all pass post-fix, and `rate-limit:-5` now logs `invalid rate-limit window … ignoring command`.
+
+### Round-15 suite-wide edge-case expansion (no new bugs, robustness confirmed)
+
+Beyond the dcmd-policy fix above, the same sweep added behavioral edge-case coverage across every option-reading and dispatch-patching agent. All passed against current sources (no further bugs surfaced):
+
+- **Universal contracts** (`tests/agents/test_revert.py`, `test_bogus_options.py`): double-load ×18 (second `Agent_OnLoad` must chain rc 0 or refuse rc 1, never crash), bare `-version` load-marker ×10, optionless agents surviving bogus option strings ×15. Added a shared `conftest.assert_no_crash` (rc ∈ {0,1}, no `hs_err`/fatal) to keep the assertions readable.
+- **method-call-counter**: malformed `method=` targets (`NoDot`, `.m`, `C.`, empty) are reported and skipped; the 17th `method=` past the 16-slot cap is refused with an explicit log line.
+- **thread-namer / thread-hider**: a targeted name (`=main`) scopes the patch to that thread; a non-matching name patches nothing without crashing.
+- **jfr-gz-writer**: `compress=bogus` and `level=abc/-3/999` (atoi-fed) are tolerated.
+- **vmstructs-probe**: no-match filter, empty filter (falls back to default), and >16-token truncation all resolve cleanly.
+- **Readability:** applied the existing `conftest.stop()` helper to the duplicated `terminate/communicate/TimeoutExpired/kill` proc-cleanup blocks in `test_math_live.py` and `test_tty_hijack.py`.
+
+### Round-16 cross-agent interaction contract (documented limitation, now pinned)
+
+`tests/agents/test_agent_interactions.py` pins the behaviour when two agents contest the **same** vtable slot. `heap-dumper-sanitizer` and `dcmd-policy` both patch `HeapDumpDCmd::execute`; `hp::find_vtable_slot` locates a slot by scanning the vtable for the target method's function pointer, so once one agent has swapped that pointer for its replacement the other agent can no longer find the slot. This is a documented, deliberate limitation (heap-dumper-sanitizer README: a second loader "cannot find its vtable slots (the first already patched them)"). The robust contract, verified for **both** load orders: the second loader refuses cleanly (`Agent_OnLoad` → JNI_ERR → exit 1, no crash, no hang) while the first agent survives; disjoint agents (dcmd-policy + method-call-counter) coexist and the JVM runs to completion. No code change — the behaviour was already correct, it just had no test.
+
+### Round-17 tty-hijack graceful-degradation error paths (no new bugs)
+
+The tty-hijack base agent takes `logdir=<path>`; the capture is flushed at VMDeath via `gzopen()`. Two error paths had no test:
+
+- **`logdir=` nonexistent directory** — `gzopen` fails with ENOENT; the agent logs `gzopen(...) failed` and the JVM shuts down normally (rc 0). Added `test_tty_hijack_logdir_nonexistent_degrades_cleanly`, and the same contract for the ws variant (`test_tty_hijack_ws_logdir_nonexistent_degrades_cleanly`, asserted as no-crash since the sleeper is SIGTERM-stopped).
+- **Over-long `logdir=` (> 1024-byte buffer)** — `strncpy` truncates to a path longer than NAME_MAX, `gzopen` fails with ENAMETOOLONG, no buffer overflow, JVM exits cleanly. Added `test_tty_hijack_logdir_oversized_path_truncates_safely`.
+
+All three passed against current sources. Also applied `conftest.stop()` to the last raw `terminate/communicate/TimeoutExpired/kill` loop in `test_tty_hijack.py` (the two-JVM port-conflict cleanup).
+
+### Round-18 format-violation fix (jit-suppressor)
+
+`jit-suppressor/jit_suppressor.cpp:136` wrapped a `auto* flags = reinterpret_cast<...>` declaration that clang-format wants on a single line (it fits within the column limit). Collapsed it. Verified: `make format-check` → PASS (56 files), `make tidy` → PASS (40 TUs), agent rebuilds and runs (suppresses, exits 0), and the full agent suite stays green. This was the only clang-format non-conformant file among all modified sources — a targeted one-line fix rather than a broad `make format`, to avoid touching unrelated in-flight work.
+
 ## 2026-09-26 (round 12) — heap-dumper-sanitizer: mid-dump I/O failure leaked the session claim forever (next dumps refused or cross-completed) → FileWriter-dtor finalize of last resort; TOCTOU fd-binding in post-dump finalize; plus two shared-infra fixes (NativeRegistrar exception leak, stale-header rebuilds)
 
 Full adversarial robustness sweep, concentrated this round on heap-dumper-sanitizer with three parallel streams (GC matrix/memory pressure; sessions/concurrency/lifecycle/signals; parser edges/adversarial files/TOCTOU), plus follow-through of round-12 teammate findings on other agents.
@@ -636,3 +675,189 @@ guard sees already-translated classes and refuses).
 - Root cause: `InlinePatch::revert()` deactivated the registry entry by `fn_saved_`, while `InlinePatch::apply()` restored patch state without reactivating the existing registry record.
 - Fix: invoked `registry_reactivate_by_slot(fn_saved_)` from `InlinePatch::apply()` after rebuilding the trampoline/bounce state.
 - Validation: `/Users/i560383_1/code/experiments/native-java-agent-hacks/hotpatch/build/hotpatch_standalone_tests --success` and `make -C /Users/i560383_1/code/experiments/native-java-agent-hacks/hotpatch test` both passed after the fix.
+
+## 2026-09-26 — Round 14: test-suite readability refactor (no bug — hygiene)
+
+### Refactor: split the 2268-line `tests/test_agents.py` monolith into per-agent modules
+- File(s): `tests/test_agents.py` → `tests/conftest.py` + `tests/agents/*.py` (25 modules).
+- Motivation: the single file had grown organically over 13 rounds — mid-file imports
+  (`gzip`/`socket`/`time` at line ~1162), misleadingly generic heap-watermark constants
+  (`EXP_DIR`/`AGENT`/`API_JAR`/`CLASSES`), and mixed concerns (source-hygiene gates,
+  build smoke tests, and 19 per-agent behaviour suites interleaved).
+- What changed:
+  - Shared helpers (`REPO`, `agent_sources`, `lib_ext`, `run`, `agent`,
+    `_run_agent_demo`, `_gc_supported`, `_start_sleeper`) moved to `tests/conftest.py`;
+    agent modules import them via `from conftest import ...`.
+  - One module per agent under `tests/agents/`; aggregate gates split into
+    `test_meta.py` (unload/slot/HP-macro gates), `test_hygiene_gates.py` (rules 9/10 +
+    their self-tests + the hs_err repo safety net), `test_build.py` (agent builds +
+    vtable-slot verification), `test_revert.py` (universal VMDeath revert proof),
+    `test_bogus_options.py` (cross-agent option robustness).
+  - heap-watermark module constants renamed `EXP_DIR→HW_EXP_DIR`, `AGENT→HW_AGENT`,
+    `API_JAR→HW_API_JAR`, `CLASSES→HW_CLASSES` (the generic names were misleading once
+    the file was no longer the only context).
+  - CI invocation updated: `pytest tests/test_agents.py -v` → `pytest tests/agents -v`.
+- Verification (refactor discipline — the 153 passing tests are the spec):
+  - Froze the exact collected test-ID set before the move; asserted byte-identical
+    test-ID equality (153/153, zero loss, zero duplication) after the split.
+  - Full suite green after the move: `153 passed in 111.31s`.
+  - No test logic changed — pure move + import/constant cleanup.
+
+### Readability pass (same round, still zero behaviour change)
+- Centralised four helpers in `tests/conftest.py` and used them across the HTTP/
+  source-launcher tests: `write_sleeper()` (one canonical `Sleeper.java` body,
+  replacing six inline copies), `wait_for_port()` (one poll-until-listening loop),
+  `post_control()` (one hand-built POST), and `stop()` (terminate→kill finally).
+- Hoisted the remaining function-local imports (`gzip`, `socket`, `time`,
+  `glob`, `signal`) to module tops; dropped the `import glob as _glob` alias.
+- `tests/agents/test_math_live.py::test_math_live_control_plane_race_under_load`:
+  folded the three near-identical `hammer()` body branches into one list-indexed
+  selection and replaced the duplicated POST-building loops with `post_control`.
+- Thorough validation of the refactor: full suite green twice (111.31s, 111.32s),
+  **order-independence** proven by running all modules in reverse (`153 passed`),
+  and **per-module isolation** proven by running each of the 29 modules alone
+  (every one `rc=0`). Import-hygiene sweep found no unused imports.
+
+### Round-19 crash/rule-8 audit (clean) + pyflakes cosmetic fixes
+
+**Crash / rule-8 audit (re-entrant JVM calls from hot paths): clean.** Swept
+every agent's hot-path replacement function for banned operations. All JVMTI/JNI
+calls sit in safe contexts, not hot paths: structured-jvm-log-bridge's
+`NewStringUTF`/`CallStaticVoidMethod` run on a dedicated `pthread_create` drain
+thread (off the JVM hot path); intrinsic-killer's `GetClassSignature` is inside
+the sanctioned `ClassPrepare` JVMTI event callback; exception-suppressor's
+`GetAllThreads`/`GetThreadInfo` are in a setup helper. Every lock used adjacent
+to a hook is an agent-owned `pthread_mutex` (async-signal-safe), never a JVM
+`Mutex`/`Monitor`. No crash or rule-8 violations found — nothing to fix.
+
+**Cosmetic (pyflakes, 2 real issues):**
+- `test_allocation_tracker.py:6` imported `agent` and `run` but used neither
+  (only `_run_agent_demo`/`_gc_supported`) → dropped the two unused imports.
+- `test_npe_stub.py:201` had a leftover duplicate local `_gc_supported` that
+  redefined the one imported from `conftest` at line 7 → removed the dead local.
+- Verified: pyflakes clean across all test files, both modules pass (30 tests),
+  full suite green.
+
+### Round-20 heap-dump-sanitizer + log-redirector (tty-hijack) findings
+
+**Audit of the heap-dump-sanitizer interceptor: no in-stream parser bug found.**
+The PRIM_ARRAY_DUMP walker uses the correct 4-byte element-count field for
+HotSpot's HPROF (instance dump 0x21, obj-array 0x22 and prim-array 0x23 all use
+u32 lengths/counts; id_size=8 uncompressed).  Verified by cross-reading the
+state machine and by generating real dumps — element bytes are zeroed, string
+content survives, the 0xDE redact marker is spliced TOCTOU-safely, and the
+post-dump file-verify sweep stays 0.  Rule-8: the flush hook allocates
+(`new[]`/resize) only inside `VM_HeapDumper::doit` (its own VM operation) while
+holding only its own `pthread_mutex` — never a JVM `Mutex`/`Monitor` — so the
+rule-8 `malloc`-under-JVM-lock ban is not violated.  The agent is unusually
+well-defended (fail-closed BOGUS path, parallel-worker handling, overlap
+serialization, TOCTOU fd pinning); no source-level bug warranted a change.
+
+**Real bug found (Demo scaffolding, exposed by the new test): cwd-dependency.**
+`Demo.java` forked child JVMs that re-load `OverlapTarget` with a literal
+`-cp .` + `.directory(Path.of("."))`, tying the child classpath to the
+*invoker's* working directory.  The demo only worked when run from its own
+directory and silently broke (`Could not find or load main class OverlapTarget`)
+when invoked from any other cwd.  Added `childClasspath()` which resolves the
+classpath from `Demo.class`'s own code-source location (falling back to `.`),
+and used it for all three child-spawn sites.  The demo is now cwd-independent.
+
+**Coverage gap closed: `-XX:+UseCompressedOops`.**  The suite exercised plain /
+gz / MXBean / overlap / parallel / fail-closed dumps but never the compressed-
+oops HPROF layout (`id_size==4`, boolean `elem_size==1`, narrower references).
+Added `test_heap_dumper_sanitizer_compressed_oops`, which runs the demo under
+`-XX:+UseCompressedOops` from a clean tmp cwd and asserts the dump is still
+sanitized (`arraySecretPresent=false`, `gzArraySecretPresent=false`,
+`markerPresent=true`) and the JVM stays stable.  Verified the agent sanitizes
+correctly under this layout (element bytes zeroed, no corruption).
+
+**Log-redirector (tty-hijack) hygiene fix.**  The `make test` / `test-ws` /
+`test-quiet` demo targets wrote default-cwd `tty_hijack*.log.gz` into the repo
+working directory and never removed them (13 stray artifacts accumulated, only
+cleared by `make clean`).  Appended `rm -f tty_hijack*.log.gz` to the three
+targets so the demos clean up after themselves; removed the existing strays.
+The pytest suite was already clean (uses `cwd=tmp_path`); only the make demos
+polluted.  `.gitignore` already covers `*.log.gz`, so these were ignored-but-
+cluttering files, not committed content.
+
+Verification: compressed-oops test + full heap-dumper-sanitizer module pass
+(2/2); `make -C experiments/heap-dumper-sanitizer test` still passes (cwd path
+preserved); no stray `.log.gz`/`.log` artifacts remain after the demo targets.
+
+### Round-20 follow-up: usability + documentation improvements
+
+**Usability (tty-hijack option parser — all three variants).**  The option
+parsers silently misbehaved in two ways, both now fixed:
+
+- **Unknown options were silently ignored.**  A typo like `logdr=/tmp` (instead
+  of `logdir=`) would parse to nothing, so the agent ran with the default logdir
+  and gave no hint the user's setting was dropped.  Both the base agent
+  (`tty_hijack.cpp`) and the WebSocket agent (`tty_hijack_ws.cpp`) now print a
+  loud `[tty-hijack(-ws)] WARNING: unknown option '<tok>' (ignored)` to stderr.
+  The agent never aborts on a bad option — it warns and continues.
+- **Empty `logdir=` left the buffer empty.**  `logdir=` (no value) `strncpy`ed an
+  empty string into `g_logdir`, which would later make `gzopen` fail and lose
+  the capture.  An empty value is now treated as "not specified" and falls back
+  to the default `.`.
+- **JFR agent option match was substring-based.**  `strstr(options, "quiet")`
+  would falsely enable quiet mode on any token *containing* `quiet`.  Switched
+  to exact comma-token matching (`strcmp(tok, "quiet") == 0`), consistent with
+  the other two agents.
+
+These are pure `Agent_OnLoad`-time setup changes — no hot-path or rule-8
+sensitive code touched.  Locked in with two new tests:
+`test_tty_hijack_unknown_option_warns_but_does_not_abort` and
+`test_tty_hijack_empty_logdir_falls_back_to_default`.
+
+**Documentation.**
+- `tty-hijack/README.md`: added an "Option-parser behaviour" subsection
+  documenting whole-token matching, the unknown-option warning, empty-`logdir`
+  fallback, and the non-fatal bad-`logdir` semantics.
+- `heap-dumper-sanitizer/README.md`: added "Running from any working directory"
+  (the round-20 cwd-independence fix) and "Compressed-oops coverage" (the new
+  `-XX:+UseCompressedOops` test) notes to the Building-and-testing section.
+
+Verification: all 12 tty-hijack tests pass; heap-dumper-sanitizer 2/2 pass;
+`make format-check` PASS (56 files).
+
+### Round-21: option-parser sweep across agents (substring matching + unvalidated numeric ports)
+
+A repo-wide audit of `Agent_OnLoad` option parsers found three more real bugs,
+all in the same family as the tty-hijack fixes above — substring matching where
+whole-token matching is required, and unvalidated `atoi` on a numeric port.
+
+**1. thread-namer / thread-hider dropped target names containing a log keyword.**
+Both agents treat the *entire* option string as the target thread name, but
+guarded it with `!strstr(options, "quiet") && !strstr(options, "verbose")`.
+Because `strstr` is a substring match, a legitimate target thread named
+`quiet-worker` (or `verbose`, `trace-foo`, ...) was silently dropped and the
+agent fell back to renaming/hiding *all* threads — the exact opposite of what
+the user asked.  Verified live: `=quiet-worker` renamed every worker before the
+fix and none after.  Fixed by adding `hp::is_log_keyword()` to `hotpatch.h`
+(whole-string match on `quiet`/`verbose`/`trace`) and using it in both agents'
+`Agent_OnLoad`.  Locked in with
+`test_target_name_containing_log_keyword_is_not_dropped`.
+
+**2. math-live / tty-hijack-ws accepted unvalidated numeric ports.**
+`g_http_port = atoi(options + 5)` (math-live) and `g_port = atoi(tok + 5)`
+(tty-hijack-ws) trusted the option value: `port=abc` → `atoi` returns 0
+(binds an ephemeral port, confusing), `port=99999` / `port=-1` wrap through
+`htons((uint16_t)port)` to an unrelated port.  Both now validate
+`1 <= p <= 65535` and fall back to the default (7654 / 7655) with a clear
+`invalid port '<x>'` message.  Locked in with
+`test_math_live_invalid_port_falls_back_to_default` (covers `abc`, `99999`,
+`-1`).
+
+**3. jfr-gz-writer `parse_option` / `compress=` matched keys mid-string.**
+`parse_option` located a key with bare `strstr(options, key)`, so a key
+embedded in another option's *value* (e.g. the path `output=/tmp/level=3/x`)
+would make `level=` misfire.  Rewrote `parse_option` to match the key only at
+a comma-token boundary, and replaced the `compress=zstdmax|zstd|gz9|gz`
+`strstr` ladder with a boundary-aware `has_token(key, value)` that requires the
+full `key=value` token.  (`compress=gz9` no longer relies on if/else ordering
+to avoid matching the `gz` branch.)
+
+Verification: targeted tests pass (thread-namer 5/5, thread-hider 7/7,
+tty-hijack 12/12, math-live invalid-port, jfr-gz-writer 6/6 + `make test`),
+`make format-check` PASS (56 files), `make tidy` PASS (40 translation units),
+full suite green.

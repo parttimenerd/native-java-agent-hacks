@@ -1,5 +1,6 @@
 AGENTS = gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
 	allocation-tracker method-call-counter \
+	jit-cost osr-detector handshake-watch metaspace-grow-shrink-watch \
 	experiments/suspend-immunity experiments/intrinsic-killer \
 	experiments/exception-suppressor experiments/jit-logger experiments/thread-dump-spy \
 	experiments/jfr-throttle-override experiments/memory-pool-faker \
@@ -30,6 +31,7 @@ check:
 	@for d in $(AGENTS); do \
 	  $(MAKE) -C $$d check || exit 1; \
 	done
+	$(MAKE) -C math-live check
 	@echo "=== All checks passed ==="
 
 clean:
@@ -38,7 +40,7 @@ clean:
 	done
 
 # Convenience: build + test a single agent
-gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks:
+gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks jit-cost osr-detector handshake-watch:
 	$(MAKE) -C $@ all
 	$(MAKE) -C $@ test
 

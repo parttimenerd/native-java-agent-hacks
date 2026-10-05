@@ -72,19 +72,22 @@ run_check "Thread.getName() returns random adjective-noun names" \
 
 # ── tty-hijack ─────────────────────────────────────────────────────────────────
 echo "[tty-hijack]"
-PREV_GZ=$(ls "$REPO/tty-hijack/"tty_hijack_*.log.gz 2>/dev/null | wc -l || true)
-java -agentpath:"$REPO/tty-hijack/libtty_hijack.dylib=quiet" \
+# Pin the capture to an isolated logdir: the agent writes the gz into the
+# JVM's cwd by default, so checking "$REPO/tty-hijack" without logdir= only
+# passed by accident via stale files left in that directory.
+GZDIR=$(mktemp -d)
+java -agentpath:"$REPO/tty-hijack/libtty_hijack.dylib=quiet,logdir=$GZDIR" \
      -XX:+PrintCompilation -Xlog:disable \
      -cp "$REPO/tty-hijack" Test 2>&1 | head -1 >/dev/null || true
-NEW_GZ=$(ls "$REPO/tty-hijack/"tty_hijack_*.log.gz 2>/dev/null | wc -l || true)
 printf "  %-55s" "tty-hijack .gz file created ... "
-if [ "$NEW_GZ" -gt "$PREV_GZ" ] 2>/dev/null || ls "$REPO/tty-hijack/"tty_hijack_*.log.gz 2>/dev/null | head -1 >/dev/null; then
+if ls "$GZDIR"/tty_hijack_*.log.gz >/dev/null 2>&1; then
     echo "PASS"
     PASS=$((PASS+1))
 else
     echo "FAIL (no .gz file found)"
     FAIL=$((FAIL+1))
 fi
+rm -rf "$GZDIR"
 
 # ── npe-stub ───────────────────────────────────────────────────────────────────
 echo "[npe-stub]"
@@ -100,6 +103,43 @@ if [ -f "$REPO/npe-stub/libnpe_hijack_mode1.dylib" ]; then
     echo "PASS"; PASS=$((PASS+1))
 else
     echo "FAIL"; FAIL=$((FAIL+1))
+fi
+
+# Mode-1 runtime checks — mirrors the pytest mode-1 suite. Mode 1 requires
+# compact object headers (JDK 25+, JEP 450); probe once and SKIP the block on
+# other JVMs instead of failing.
+NPE_MODE1="$REPO/npe-stub/libnpe_hijack_mode1.dylib"
+NPE_MODE1_PROBE=$(java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPE 1 2>&1 || true)
+if [[ $NPE_MODE1_PROBE == *"Caught IllegalStateException"* ]]; then
+    run_check "mode 1: NPE translated to IllegalStateException" \
+        "Caught IllegalStateException" \
+        java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPE 1
+    run_check "mode 1 edge: subclass refusal (fail-closed guard)" \
+        "OK: subclass kept its type" \
+        java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPEEdge subclass
+    run_check "mode 1 edge: identity hashCode preserved" \
+        "HASH_PRESERVED" \
+        java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPEEdge hash
+    run_check "mode 1 edge: same-frame catch keeps synthetic ISE" \
+        "NPE_HANDLER caught=java.lang.IllegalStateException" \
+        java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPEEdge sameframe
+    run_check "mode 1 edge: explicit throw same-frame quirk" \
+        "throwx: NPE_HANDLER caught=java.lang.IllegalStateException" \
+        java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPEEdge throwx
+    run_check "mode 1 edge: rethrown ISE keeps its type" \
+        "OK: rethrow stayed java.lang.IllegalStateException" \
+        java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPEEdge rethrow
+    # Main-frame escape reaches the uncaught handler (rc=1) — run_check
+    # accepts a non-zero exit as long as the expected output is present.
+    run_check "mode 1 edge: main-frame escape exits 1 with ISE" \
+        'Exception in thread "main" java.lang.IllegalStateException' \
+        java -agentpath:"$NPE_MODE1" -cp "$REPO/npe-stub" TestNPEEdge escape
+    run_check "mode 1: legacy headers make surgery fail-closed" \
+        "Caught NullPointerException" \
+        java -XX:-UseCompactObjectHeaders -agentpath:"$NPE_MODE1" \
+             -cp "$REPO/npe-stub" TestNPE 1
+else
+    echo "  mode 1 runtime checks: SKIP (JVM lacks compact object headers)"
 fi
 
 # ── gc-toggle ──────────────────────────────────────────────────────────────────

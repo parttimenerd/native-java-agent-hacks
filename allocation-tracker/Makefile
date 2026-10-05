@@ -10,7 +10,7 @@ Demo.class: Demo.java
 	javac Demo.java
 
 test: liballocation_tracker.dylib Demo.class
-	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/liballocation_tracker.dylib -cp . Demo 2>&1); \
+	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/liballocation_tracker.dylib -cp . Demo 2>&1); \
 	printf '%s\n' "$$output" | head -50; \
 	printf '%s\n' "$$output" | grep -q 'successfully patched G1CollectedHeap::mem_allocate()'; \
 	printf '%s\n' "$$output" | grep -q 'successfully patched G1CollectedHeap::allocate_new_tlab()'; \

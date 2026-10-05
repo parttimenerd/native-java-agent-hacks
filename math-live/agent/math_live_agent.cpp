@@ -672,7 +672,12 @@ static void handle_request(int fd) {
     http_respond(fd, 404, "text/plain", e, strlen(e));
 }
 
-static void* http_server_thread(void*) {
+// Port is passed in as the thread argument, captured at Agent_OnLoad time.
+// Never read the g_http_port global here: with a double dlopen (macOS caches
+// by path, so one shared image), the second Agent_OnLoad would overwrite the
+// global before the first server thread reached the bind — a lost-bind race.
+static void* http_server_thread(void* arg) {
+    const int my_port = (int)(intptr_t)arg;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         perror("socket");
@@ -682,7 +687,7 @@ static void* http_server_thread(void*) {
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)g_http_port);
+    addr.sin_port = htons((uint16_t)my_port);
     addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(sock, (sockaddr*)&addr, sizeof(addr)) < 0) {
         perror("bind");
@@ -739,7 +744,18 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     fprintf(stderr, "math_live: agent loaded (pid=%d)\n", (int)getpid());
 
-    if (options && strncmp(options, "port=", 5) == 0) g_http_port = atoi(options + 5);
+    if (options && strncmp(options, "port=", 5) == 0) {
+        int p = atoi(options + 5);
+        // Reject non-numeric / out-of-range ports (atoi maps "abc"→0, and
+        // >65535 or negative values wrap through htons(uint16_t)). Fall back
+        // to the default rather than silently binding a wrong/ephemeral port.
+        if (p >= 1 && p <= 65535) {
+            g_http_port = p;
+        } else {
+            fprintf(stderr, "math_live: invalid port '%s' — keeping default %d\n", options + 5,
+                    g_http_port);
+        }
+    }
 
     // Step 1: Read Method field offsets from gHotSpotVMStructs
     if (!read_vm_structs()) return JNI_ERR;
@@ -772,7 +788,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     // Step 4: Start HTTP server
     g_http_running.store(true);
-    pthread_create(&g_http_thread, nullptr, http_server_thread, nullptr);
+    pthread_create(&g_http_thread, nullptr, http_server_thread, (void*)(intptr_t)g_http_port);
 
     return JNI_OK;
 }

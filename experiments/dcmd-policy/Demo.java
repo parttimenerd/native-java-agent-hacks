@@ -75,15 +75,25 @@ public class Demo {
         jcmd("Thread.print");
         jcmd("Thread.print");
 
-        jcmd("JFR.start", "name=dcmdPolicyDemo", "settings=default", "duration=5s");
-        jcmd("JFR.start", "name=dcmdPolicyDemo2", "settings=default", "duration=5s");
+        // Without filename=, a disk recording pre-creates a 0-byte
+        // "hotspot-pid-<pid>-*.jfr" in the CWD at start time — keep the repo clean.
+        jcmd("JFR.start", "name=dcmdPolicyDemo", "settings=default", "duration=5s",
+             "filename=/tmp/dcmd-policy-demo-rec.jfr");
+        jcmd("JFR.start", "name=dcmdPolicyDemo2", "settings=default", "duration=5s",
+             "filename=/tmp/dcmd-policy-demo-rec2.jfr");
 
         String recs = jcmd("JFR.check");
         System.out.println("JFR.check reply: " + (recs.isEmpty() ? "<empty>" : recs));
         ok &= check(recs.contains("dcmdPolicyDemo"), "first JFR.start created a recording");
         ok &= check(!recs.contains("dcmdPolicyDemo2"), "second JFR.start inside window blocked");
 
-        jcmd("JFR.stop", "name=dcmdPolicyDemo"); // unconfigured command — must flow through
+        // JFR.stop without a filename parameter dumps the recording to
+        // "hotspot-pid-<pid>-id-<id>-<ts>.jfr" in the CWD — always pass /tmp so
+        // test runs never deposit artifacts in the repo directory.
+        Path jfrDump = Path.of("/tmp/dcmd-policy-demo.jfr");
+        Files.deleteIfExists(jfrDump);
+        jcmd("JFR.stop", "name=dcmdPolicyDemo", "filename=" + jfrDump); // unconfigured command — must flow through
+        Files.deleteIfExists(jfrDump);
 
         String summary = policySummary();
         System.out.println(summary);

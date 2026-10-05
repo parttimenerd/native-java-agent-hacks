@@ -21,7 +21,7 @@ test: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
 	     -cp . JitSuppressorDemo 2>&1
 
 check: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
-	@set -o pipefail; output=$$(java -XX:+PrintCompilation \
+	@set -o pipefail; set -e; output=$$(java -XX:+PrintCompilation \
 	     -agentpath:$(CURDIR)/$(TARGET) -cp . JitSuppressorDemo 2>&1); \
 	printf '%s\n' "$$output" | grep -q 'suppressed: true' \
 	  && printf '%s\n' "$$output" | grep -q 're-allowed: true' \

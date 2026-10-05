@@ -1,0 +1,6 @@
+[0.007s][info][gc] Using G1
+[0.178s][info][gc] GC(0) Pause Full (System.gc()) 4M->1M(56M) 3.399ms
+[0.181s][info][gc] GC(1) Pause Full (System.gc()) 4M->1M(32M) 2.357ms
+[0.184s][info][gc] GC(2) Pause Full (System.gc()) 3M->1M(32M) 1.985ms
+[0.186s][info][gc] GC(3) Pause Full (System.gc()) 3M->1M(32M) 1.813ms
+[0.188s][info][gc] GC(4) Pause Full (System.gc()) 3M->1M(32M) 1.858ms

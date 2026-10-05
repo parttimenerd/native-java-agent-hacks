@@ -1,8 +1,9 @@
 # suspend-immunity
 
 JVMTI agent that makes a chosen Java thread immune to JVMTI `SuspendThread`
-— debuggers and profilers can no longer pause it, while `SuspendThread`
-still returns `JVMTI_ERROR_NONE` to the caller.
+— debuggers and profilers can no longer pause it. (Suspend calls on the
+immune thread return `JVMTI_ERROR_THREAD_SUSPENDED` on SapMachine 25 — the
+no-op is caller-visible, see Limitations.)
 
 ## Technique
 
@@ -15,8 +16,9 @@ the stock implementation marks the thread suspended and spins until
 Our replacement compares the target against a "protected" `JavaThread*`
 (captured from the `eetop` field of a `java.lang.Thread` — the one
 AGENTS.md-sanctioned field-name access) and silently **drops** the handshake
-for that one thread. JVMTI callers believe the suspend succeeded; the thread
-keeps running.
+for that one thread; the thread keeps running. The JVMTI caller observes the
+no-op as `JVMTI_ERROR_THREAD_SUSPENDED` (the op reports `did_suspend() ==
+false`).
 
 JVM-internal machinery (GC, JFR, attach) never uses this handshake — only
 JVMTI `SuspendThread`/`SuspendThreadList` does — so the VM stays healthy.
@@ -46,6 +48,20 @@ make -C experiments/suspend-immunity check   # PASS: suspend-immunity
   about debugger suspension" declaration.
 - Immunity is selective per thread — VM-internal handshakes
   (`AsyncExceptionHandshake`, GC barriers) are untouched.
+- **Caller-visible (not stealth) on SapMachine 25:** suspending the immune
+  thread returns `JVMTI_ERROR_THREAD_SUSPENDED (14)` — the dropped handshake
+  leaves `SuspendThreadHandshake::did_suspend()` false, so the JVMTI caller
+  sees its request had no effect (`ResumeThread` likewise returns
+  `THREAD_NOT_SUSPENDED (13)`). A debugger can notice; the "returns
+  `JVMTI_ERROR_NONE`" illusion does not hold on this JVM.
+- **Self-suspend bypasses immunity:** `SuspendThread(Thread.currentThread())`
+  short-circuits the handshake in `HandshakeState::suspend` (`_handshakee ==
+  self` → direct `do_self_suspend()`), so an immune thread can suspend
+  *itself*. Immunity covers suspension by *other* callers only.
+- **Immune-thread death auto-clears immunity** via JVMTI `ThreadEnd` (the dying
+  thread's JavaThread is still alive then) — without this, `g_immune` went
+  stale and any later thread whose JavaThread recycled the freed address was
+  spuriously immune (measured ~0.4-0.5% of churned threads pre-fix).
 - **JDK ≥ 26 port needed (source-verified against jdk-28+13):** the class was
   renamed to `SuspendThreadHandshakeClosure`
   (`__ZTV29SuspendThreadHandshakeClosure`) and `do_thread()` now delegates to
