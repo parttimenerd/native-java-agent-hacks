@@ -984,36 +984,6 @@ static const uint8_t MARKER_RECORD[] = {
     0x00  // reserved
 };
 static constexpr size_t MARKER_LEN = sizeof(MARKER_RECORD); // 23 bytes
-static constexpr size_t HPROF_FILE_HDR_LEN = 31;
-
-// Splices the redact marker into the fd pinned by the caller (TOCTOU-safe —
-// see sniff_dump_fd).  Caller guarantees the fd refers to a PLAIN_HPROF file.
-static void splice_marker_into_fd(const char* path, int fd) {
-    struct stat st;
-    if (fstat(fd, &st) < 0 || st.st_size < (off_t)(HPROF_FILE_HDR_LEN + 1)) return;
-    off_t orig_size = st.st_size;
-
-    if (ftruncate(fd, orig_size + (off_t)MARKER_LEN) < 0) return;
-
-    static const size_t BLK = 65536;
-    uint8_t* tmp = (uint8_t*)malloc(BLK);
-    if (!tmp) return;
-
-    off_t src = orig_size;
-    bool ok = true;
-    while (src > (off_t)HPROF_FILE_HDR_LEN && ok) {
-        off_t start = src - (off_t)BLK;
-        if (start < (off_t)HPROF_FILE_HDR_LEN) start = (off_t)HPROF_FILE_HDR_LEN;
-        size_t sz = (size_t)(src - start);
-        ok = (pread(fd, tmp, sz, start) == (ssize_t)sz) &&
-             (pwrite(fd, tmp, sz, start + (off_t)MARKER_LEN) == (ssize_t)sz);
-        src = start;
-    }
-    free(tmp);
-
-    if (ok) pwrite(fd, MARKER_RECORD, MARKER_LEN, (off_t)HPROF_FILE_HDR_LEN);
-    if (ok) HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker into %s", path);
-}
 
 // Zeroes the non-zero element runs found in a prim-array span of the finished
 // dump file via pwrite.  The in-stream sanitizer should never leave any
@@ -1194,8 +1164,8 @@ static void complete_dump_session() {
         } else {
             if (!g_sanitizer_config.no_verify_sweep)
                 verify_and_repair_dump_fd(ffd);
-            if (!g_sanitizer_config.skip_marker)
-                splice_marker_into_fd(path, ffd);
+            // Marker is prepended inline in the flush buffer before HEAP_DUMP_END;
+            // no post-dump file splice needed.
         }
         close(ffd);
     }
@@ -1309,8 +1279,23 @@ static void JNICALL replacement_flush(void* self) {
     // the parser froze on merged gzip bytes.  This flush carries the last
     // bytes HeapDumper::dump() will ever write; complete right after it lands.
     static const uint8_t kEndRec[9] = {0x2c, 0, 0, 0, 0, 0, 0, 0, 0};
-    if (main_writer && len == sizeof(kEndRec) && memcmp(buf, kEndRec, sizeof(kEndRec)) == 0)
+    if (main_writer && len == sizeof(kEndRec) && memcmp(buf, kEndRec, sizeof(kEndRec)) == 0) {
         end_now = true;
+        // Prepend the 0xDE redaction marker into this flush buffer so it lands
+        // in the HPROF stream BEFORE HEAP_DUMP_END.  pass1 stops at the end
+        // record, so any marker appended after it would never be seen.
+        // We hold g_mutex and layout is L_OK here, so g_off_pos and g_buf_cap
+        // are valid.  The buffer is at least 1 MB; 9+23 = 32 bytes always fits.
+        if (!g_sanitizer_config.skip_marker &&
+                g_layout.load(std::memory_order_relaxed) == L_OK &&
+                g_buf_cap >= MARKER_LEN + sizeof(kEndRec)) {
+            memmove(buf + MARKER_LEN, buf, sizeof(kEndRec));
+            memcpy(buf, MARKER_RECORD, MARKER_LEN);
+            *(size_t*)((char*)self + g_off_pos) = MARKER_LEN + sizeof(kEndRec);
+            len = MARKER_LEN + sizeof(kEndRec);
+            HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker before HEAP_DUMP_END");
+        }
+    }
     pthread_mutex_unlock(&g_mutex);
 
     g_orig_flush(self);

@@ -9,6 +9,27 @@ import java.util.zip.GZIPInputStream;
 import com.sun.management.HotSpotDiagnosticMXBean;
 
 public class Demo {
+
+    /** Directory containing Demo.class / OverlapTarget.class.  The demo forks
+     *  child JVMs that re-load OverlapTarget via {@code -cp}; using a literal
+     *  "." would tie that to the *invoker's* working directory, so the demo
+     *  would break when run from anywhere but its own directory.  Resolve the
+     *  classpath from Demo's own location instead. */
+    private static String childClasspath() {
+        try {
+            Path loc = Path.of(Demo.class.getProtectionDomain()
+                    .getCodeSource().getLocation().toURI());
+            // URL points at .../<dir>/ for a directory classpath (class-file
+            // root); fall back to the parent when it names the .class file.
+            if (loc.getFileName() != null
+                    && loc.getFileName().toString().endsWith(".class")) {
+                loc = loc.getParent();
+            }
+            if (loc != null && Files.isDirectory(loc)) return loc.toString();
+        } catch (Exception ignored) {
+        }
+        return "."; // fall back to cwd (make test / normal demo run)
+    }
     static native long zeroedArrays();
     static native long zeroedBytes();
     static native long blockedRequests();
@@ -210,12 +231,12 @@ public class Demo {
             "-Xmx768m",
             "-agentpath:" + agentPath,
             "-cp",
-            ".",
+            childClasspath(),
             "OverlapTarget",
             "384",
             triggerPath.toString(),
             mxDump.toString())
-            .directory(Path.of(".").toFile())
+            .directory(Path.of(childClasspath()).toFile())
             .redirectErrorStream(true)
             .redirectOutput(childLogPath.toFile())
             .start();
@@ -354,10 +375,10 @@ public class Demo {
                 "-Xmx768m",
                 "-agentpath:" + agentPath,
                 "-cp",
-                ".",
+                childClasspath(),
                 "OverlapTarget",
                 "384")
-                .directory(Path.of(".").toFile())
+                .directory(Path.of(childClasspath()).toFile())
                 .redirectErrorStream(true)
                 .redirectOutput(childLogPath.toFile())
                 .start();
@@ -480,10 +501,10 @@ public class Demo {
                 "-Xmx512m",
                 "-agentpath:" + agentPath,
                 "-cp",
-                ".",
+                childClasspath(),
                 "OverlapTarget",
                 "256")
-                .directory(Path.of(".").toFile())
+                .directory(Path.of(childClasspath()).toFile())
                 .redirectErrorStream(true)
                 .redirectOutput(childLogPath.toFile())
                 .start();
@@ -639,12 +660,33 @@ public class Demo {
                 + " aliasPresent=" + aliasPresent
                 + " markerPresent=" + markerPresent);
 
+        // Verify the redaction marker with hprof-analyzer check-redacted.
+        // toolCheckPass is true when: the tool is absent (skip), or the tool confirms redacted.
+        boolean toolCheckPass = true;
+        String toolCheckDetail = "skipped (tool not found)";
+        String analyzerBin = System.getProperty("java.home") + "/../bin/hprof-analyzer";
+        if (!new java.io.File(analyzerBin).canExecute()) analyzerBin = "hprof-analyzer";
+        if (exists) {
+            try {
+                Process chk = new ProcessBuilder(analyzerBin, "check-redacted", requested.toString())
+                        .redirectErrorStream(true).start();
+                String chkOut = new String(chk.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+                int chkCode = chk.waitFor();
+                toolCheckPass = chkCode == 0 && chkOut.equals("redacted");
+                toolCheckDetail = "exit=" + chkCode + " output=" + chkOut;
+            } catch (Exception e) {
+                // tool not installed — skip but don't fail
+                toolCheckDetail = "skipped (tool not found)";
+            }
+        }
+        System.out.println("CHECK-REDACTED " + toolCheckDetail);
+
         // Arrays are sanitized (zeroed in HPROF stream), fields and strings are not.
         boolean pass = exists && size > 32L && replyLooksReal
                 && arrays > 0 && bytes > 0
                 && !arraySecretPresent
                 && ownerPresent && aliasPresent
-                && markerPresent;
+                && markerPresent && toolCheckPass;
         System.out.println();
         System.out.println(pass ? "DEMO-PASS" : "DEMO-FAIL");
         if (!pass) System.exit(1);

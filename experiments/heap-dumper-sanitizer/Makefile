@@ -42,6 +42,7 @@ test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
 	  && grep -Eq "FAIL-CLOSED-SCENARIO jcmdExit=[0-9]+ requestedExists=false requestedSize=-1 blockedRequests=1 zeroedArrays=0 zeroedBytes=0 claimedCreated=(true|false)" $(OUT) \
 	  && grep -Eq "MXBEAN-FAIL-CLOSED-SCENARIO threw=true requestedExists=false requestedSize=-1 blockedRequests=1 zeroedArrays=0 zeroedBytes=0 failure=.*" $(OUT) \
 	  && grep -Eq "MXBEAN-HEAP-DUMPER-SANITIZER zeroedArrays=[1-9][0-9]* zeroedBytes=[1-9][0-9]* requestedExists=true requestedSize=[1-9][0-9]* arraySecretPresent=false ownerPresent=true markerPresent=true" $(OUT) \
+	  && grep -Eq "CHECK-REDACTED (exit=0 output=redacted|skipped)" $(OUT) \
 	  && grep -Eq "HEAP-DUMPER-SANITIZER zeroedArrays=[1-9][0-9]* zeroedBytes=[1-9][0-9]* requestedExists=true requestedSize=[1-9][0-9]* replyLooksReal=true tokenPresent=(true|false) pinPresent=(true|false) arraySecretPresent=false ownerPresent=true aliasPresent=true markerPresent=true" $(OUT) \
 	  && grep -Eq "GZ-HEAP-DUMPER-SANITIZER zeroedArrays=[1-9][0-9]* zeroedBytes=[1-9][0-9]* gzExists=true decompressedSize=[1-9][0-9]* replyLooksReal=true gzArraySecretPresent=false gzOwnerPresent=true gzAliasPresent=true counterScopeLooksRight=true" $(OUT) \
 	  && grep -q "patched VM_HeapDumper::doit" $(OUT) \
