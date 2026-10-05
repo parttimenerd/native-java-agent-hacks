@@ -38,7 +38,7 @@
 #include <jni.h>
 #include <zlib.h>
 
-#include <CommonCrypto/CommonDigest.h>  // SHA-1, ships with macOS
+#include <CommonCrypto/CommonDigest.h> // SHA-1, ships with macOS
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -61,8 +61,8 @@
 
 static constexpr std::string_view kAgent = "tty-ws";
 
-#define ERR(...)          tty_agents::log_error(kAgent, __VA_ARGS__)
-#define INFO(v, ...)      tty_agents::log_info((v), kAgent, __VA_ARGS__)
+#define ERR(...) tty_agents::log_error(kAgent, __VA_ARGS__)
+#define INFO(v, ...) tty_agents::log_info((v), kAgent, __VA_ARGS__)
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -70,30 +70,30 @@ using WriteFn = void (*)(void*, const char*, size_t);
 
 struct Config {
     std::filesystem::path path{"."};
-    bool path_is_file        = false;
-    int  port                = 7655;
-    bool verbose             = false;
+    bool path_is_file = false;
+    int port = 7655;
+    bool verbose = false;
     bool skip_original_write = false;
-    bool soft_install        = false;
+    bool soft_install = false;
 };
 
 static Config g_config;
 
 // ── Global state ──────────────────────────────────────────────────────────────
 
-static tty_agents::LogBuffer<>  g_log;
-static tty_agents::Stats        g_stats;
-static hp::InstanceVtablePatch  g_patch;
-static std::atomic<WriteFn>     g_orig_write  = nullptr;
-static std::atomic_bool         g_uninstalled = false;
+static tty_agents::LogBuffer<> g_log;
+static tty_agents::Stats g_stats;
+static hp::InstanceVtablePatch g_patch;
+static std::atomic<WriteFn> g_orig_write = nullptr;
+static std::atomic_bool g_uninstalled = false;
 
 // ── WebSocket server state ────────────────────────────────────────────────────
 
-static std::mutex            g_ws_mutex;
-static std::vector<int>      g_ws_clients;
-static int                   g_server_fd      = -1;
-static pthread_t             g_server_thread  = 0;
-static std::atomic_bool      g_server_running = false;
+static std::mutex g_ws_mutex;
+static std::vector<int> g_ws_clients;
+static int g_server_fd = -1;
+static pthread_t g_server_thread = 0;
+static std::atomic_bool g_server_running = false;
 
 // ── Line ring buffer (pump thread side) ───────────────────────────────────────
 // hooked_write assembles incoming bytes into lines in fixed buffers (rule 8:
@@ -101,20 +101,20 @@ static std::atomic_bool      g_server_running = false;
 // thread drains the ring and calls ws_broadcast() off the hot path.
 
 static constexpr size_t kPendingCap = 8192;
-static constexpr size_t kLineCap    = 1024;
-static constexpr size_t kRingLines  = 512;
-static constexpr size_t kPumpBatch  = 32;
+static constexpr size_t kLineCap = 1024;
+static constexpr size_t kRingLines = 512;
+static constexpr size_t kPumpBatch = 32;
 
-static char   g_pending[kPendingCap];
+static char g_pending[kPendingCap];
 static size_t g_pending_len = 0;
-static char   g_ring[kRingLines][kLineCap];
+static char g_ring[kRingLines][kLineCap];
 static size_t g_ring_lens[kRingLines];
 static size_t g_ring_r = 0, g_ring_w = 0;
 
 static std::atomic<uint64_t> g_dropped_lines{0};
-static std::mutex            g_line_mutex;
-static std::atomic_bool      g_pump_stop{false};
-static pthread_t             g_pump_thread = 0;
+static std::mutex g_line_mutex;
+static std::atomic_bool g_pump_stop{false};
+static pthread_t g_pump_thread = 0;
 
 // ── Base64 (RFC 4648, no line breaks) ─────────────────────────────────────────
 
@@ -148,8 +148,8 @@ static std::string ws_accept_key(const std::string& key) {
 
 static void ws_send_text(int fd, const char* data, size_t len) {
     uint8_t header[10];
-    size_t  hlen;
-    header[0] = 0x81;  // FIN + text opcode
+    size_t hlen;
+    header[0] = 0x81; // FIN + text opcode
     if (len < 126) {
         header[1] = static_cast<uint8_t>(len);
         hlen = 2;
@@ -164,7 +164,7 @@ static void ws_send_text(int fd, const char* data, size_t len) {
             header[2 + i] = (len >> (56 - 8 * i)) & 0xff;
         hlen = 10;
     }
-    ::write(fd, header, hlen);  // best-effort; ignore EPIPE
+    ::write(fd, header, hlen); // best-effort; ignore EPIPE
     ::write(fd, data, len);
 }
 
@@ -175,8 +175,7 @@ static void ws_broadcast(const char* data, size_t len) {
     for (int fd : g_ws_clients) {
         ws_send_text(fd, data, len);
         char tmp;
-        const int r = static_cast<int>(
-            recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT));
+        const int r = static_cast<int>(recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT));
         if (r == 0)
             ::close(fd);
         else
@@ -267,14 +266,14 @@ struct HttpRequest {
         if (eol == std::string_view::npos) return r;
 
         const auto line = s.substr(0, eol);
-        const auto sp1  = line.find(' ');
-        const auto sp2  = line.rfind(' ');
+        const auto sp1 = line.find(' ');
+        const auto sp2 = line.rfind(' ');
         if (sp1 == std::string_view::npos || sp2 == sp1) return r;
 
         r.method = std::string(line.substr(0, sp1));
-        r.path   = std::string(line.substr(sp1 + 1, sp2 - sp1 - 1));
+        r.path = std::string(line.substr(sp1 + 1, sp2 - sp1 - 1));
 
-        for (size_t pos = eol + 2; pos < s.size(); ) {
+        for (size_t pos = eol + 2; pos < s.size();) {
             const auto end = s.find("\r\n", pos);
             if (end == std::string_view::npos) break;
             const auto h = s.substr(pos, end - pos);
@@ -286,21 +285,19 @@ struct HttpRequest {
 
             std::string key(h.substr(0, colon));
             std::transform(key.begin(), key.end(), key.begin(),
-                           [](unsigned char c){ return std::tolower(c); });
+                           [](unsigned char c) { return std::tolower(c); });
 
             size_t vpos = colon + 1;
             while (vpos < h.size() && (h[vpos] == ' ' || h[vpos] == '\t'))
                 ++vpos;
             const std::string val(h.substr(vpos));
 
-            if (key == "sec-websocket-key")
-                r.ws_key = val;
+            if (key == "sec-websocket-key") r.ws_key = val;
             if (key == "upgrade") {
                 std::string v = val;
                 std::transform(v.begin(), v.end(), v.begin(),
-                               [](unsigned char c){ return std::tolower(c); });
-                if (v.find("websocket") != std::string::npos)
-                    r.is_ws_upgrade = true;
+                               [](unsigned char c) { return std::tolower(c); });
+                if (v.find("websocket") != std::string::npos) r.is_ws_upgrade = true;
             }
         }
         return r;
@@ -312,21 +309,24 @@ struct HttpRequest {
 static void handle_client(int fd) {
     char buf[4096];
     const ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) { ::close(fd); return; }
+    if (n <= 0) {
+        ::close(fd);
+        return;
+    }
     buf[n] = '\0';
 
     const auto req = HttpRequest::parse(buf, static_cast<size_t>(n));
 
     if (req.is_ws_upgrade && req.path == "/ws") {
-        const std::string resp =
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " + ws_accept_key(req.ws_key) + "\r\n\r\n";
+        const std::string resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                                 "Upgrade: websocket\r\n"
+                                 "Connection: Upgrade\r\n"
+                                 "Sec-WebSocket-Accept: " +
+                                 ws_accept_key(req.ws_key) + "\r\n\r\n";
         ::write(fd, resp.data(), resp.size());
         std::lock_guard lock(g_ws_mutex);
         g_ws_clients.push_back(fd);
-        return;  // fd owned by broadcast loop
+        return; // fd owned by broadcast loop
     }
 
     if (req.method == "GET") {
@@ -340,8 +340,7 @@ static void handle_client(int fd) {
         ::write(fd, header, std::strlen(header));
         ::write(fd, INDEX_HTML, sizeof(INDEX_HTML) - 1);
     } else {
-        static constexpr char r404[] =
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        static constexpr char r404[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         ::write(fd, r404, sizeof(r404) - 1);
     }
     ::close(fd);
@@ -360,9 +359,9 @@ static void* server_thread_fn(void*) {
     ::setsockopt(g_server_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
     sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
+    addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port        = htons(static_cast<uint16_t>(g_config.port));
+    addr.sin_port = htons(static_cast<uint16_t>(g_config.port));
 
     if (::bind(g_server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         ERR("bind() on port %d failed", g_config.port);
@@ -379,7 +378,10 @@ static void* server_thread_fn(void*) {
         if (client < 0) continue;
 
         int* fdp = new (std::nothrow) int(client);
-        if (!fdp) { ::close(client); continue; }
+        if (!fdp) {
+            ::close(client);
+            continue;
+        }
 
         pthread_t t;
         pthread_create(
@@ -424,8 +426,8 @@ static void line_feed(const char* str, size_t len) noexcept {
             g_pending_len = 0;
             room = kPendingCap;
         }
-        const char* nl   = static_cast<const char*>(std::memchr(str, '\n', len));
-        size_t      take = nl ? static_cast<size_t>(nl - str) + 1 : len;
+        const char* nl = static_cast<const char*>(std::memchr(str, '\n', len));
+        size_t take = nl ? static_cast<size_t>(nl - str) + 1 : len;
         if (take > room) take = room;
         std::memcpy(g_pending + g_pending_len, str, take);
         g_pending_len += take;
@@ -442,7 +444,7 @@ static void line_feed(const char* str, size_t len) noexcept {
 
 static void* pump_thread_fn(void*) {
     for (;;) {
-        char   popped[kPumpBatch][kLineCap];
+        char popped[kPumpBatch][kLineCap];
         size_t popped_lens[kPumpBatch];
         size_t np = 0;
 
@@ -460,7 +462,7 @@ static void* pump_thread_fn(void*) {
         for (size_t i = 0; i < np; i++)
             ws_broadcast(popped[i], popped_lens[i]);
 
-        if (np == kPumpBatch) continue;  // more queued — drain without sleeping
+        if (np == kPumpBatch) continue; // more queued — drain without sleeping
 
         if (g_pump_stop.load(std::memory_order_acquire)) {
             // Final drain on shutdown.
@@ -477,7 +479,7 @@ static void* pump_thread_fn(void*) {
             break;
         }
 
-        constexpr struct timespec kSleep{0, 20 * 1000 * 1000};  // 20 ms
+        constexpr struct timespec kSleep{0, 20 * 1000 * 1000}; // 20 ms
         nanosleep(&kSleep, nullptr);
     }
     return nullptr;
@@ -492,8 +494,7 @@ static void hooked_write(void* self, const char* str, size_t len) noexcept {
     g_log.append({str, len});
 
     if (!g_config.skip_original_write)
-        if (const auto orig = g_orig_write.load(std::memory_order_acquire))
-            orig(self, str, len);
+        if (const auto orig = g_orig_write.load(std::memory_order_acquire)) orig(self, str, len);
 
     line_feed(str, len);
 }
@@ -507,33 +508,50 @@ static bool parse_options(const char* options) {
     std::string_view input{options};
 
     while (!input.empty()) {
-        const auto      comma  = input.find(',');
-        const auto      option = input.substr(0, comma);
+        const auto comma = input.find(',');
+        const auto option = input.substr(0, comma);
 
         if (option.starts_with("logdir=")) {
             const auto v = option.substr(7);
-            if (v.empty()) { ERR("logdir= requires a non-empty path"); return false; }
-            g_config.path         = v;
+            if (v.empty()) {
+                ERR("logdir= requires a non-empty path");
+                return false;
+            }
+            g_config.path = v;
             g_config.path_is_file = false;
 
         } else if (option.starts_with("path=") || option.starts_with("file=")) {
             const auto v = option.substr(5);
-            if (v.empty()) { ERR("path=/file= requires a non-empty value"); return false; }
-            g_config.path         = v;
+            if (v.empty()) {
+                ERR("path=/file= requires a non-empty value");
+                return false;
+            }
+            g_config.path = v;
             g_config.path_is_file = tty_agents::has_gz_extension(g_config.path);
 
         } else if (option.starts_with("port=")) {
             const auto v = option.substr(5);
-            if (v.empty()) { ERR("port= requires a value"); return false; }
+            if (v.empty()) {
+                ERR("port= requires a value");
+                return false;
+            }
             // Convert without strtol to avoid locale dependency.
             int p = 0;
             for (const char c : v) {
-                if (c < '0' || c > '9') { ERR("invalid port '%.*s'",
-                    static_cast<int>(v.size()), v.data()); return false; }
+                if (c < '0' || c > '9') {
+                    ERR("invalid port '%.*s'", static_cast<int>(v.size()), v.data());
+                    return false;
+                }
                 p = p * 10 + (c - '0');
-                if (p > 65535) { ERR("port out of range: %d", p); return false; }
+                if (p > 65535) {
+                    ERR("port out of range: %d", p);
+                    return false;
+                }
             }
-            if (p < 1) { ERR("port must be 1–65535"); return false; }
+            if (p < 1) {
+                ERR("port must be 1–65535");
+                return false;
+            }
             g_config.port = p;
 
         } else if (option == "verbose") {
@@ -546,8 +564,7 @@ static bool parse_options(const char* options) {
             g_config.soft_install = true;
 
         } else if (!option.empty()) {
-            ERR("unknown option '%.*s'",
-                static_cast<int>(option.size()), option.data());
+            ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
             return false;
         }
 
@@ -566,24 +583,28 @@ static bool install() {
     if (g_installed) return true;
 
     void* tty_symbol = hp::find_symbol("libjvm", hp::syms::tty);
-    if (!tty_symbol) { ERR("_tty not found in libjvm"); return false; }
+    if (!tty_symbol) {
+        ERR("_tty not found in libjvm");
+        return false;
+    }
 
     void* stream = *static_cast<void**>(tty_symbol);
-    if (!stream)  { ERR("_tty is null"); return false; }
+    if (!stream) {
+        ERR("_tty is null");
+        return false;
+    }
 
     void** vtable = *static_cast<void***>(stream);
 
     const int write_slot =
-        hp::find_vtable_slot(
-            HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
+        hp::find_vtable_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
     if (write_slot < 0) {
         ERR("could not find defaultStream::write slot");
         return false;
     }
 
     const auto class_vtable_name = hp::make_vtable_sym("defaultStream");
-    auto** class_vtable = static_cast<void**>(
-        hp::find_symbol("libjvm", class_vtable_name.c_str()));
+    auto** class_vtable = static_cast<void**>(hp::find_symbol("libjvm", class_vtable_name.c_str()));
 
     if (!class_vtable) {
         ERR("defaultStream vtable not found");
@@ -595,22 +616,17 @@ static bool install() {
         return false;
     }
 
-    if (!g_patch.prepare(
-            stream,
-            HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
+    if (!g_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
         ERR("vtable patch prepare failed");
         return false;
     }
 
-    g_orig_write.store(
-        reinterpret_cast<WriteFn>(vtable[write_slot]),
-        std::memory_order_release);
+    g_orig_write.store(reinterpret_cast<WriteFn>(vtable[write_slot]), std::memory_order_release);
 
     g_patch.patch_slot(write_slot, reinterpret_cast<void*>(hooked_write));
     g_patch.commit(stream);
 
-    INFO(g_config.verbose,
-         "hook installed at vtable slot %d", write_slot);
+    INFO(g_config.verbose, "hook installed at vtable slot %d", write_slot);
     g_installed = true;
     return true;
 }
@@ -635,14 +651,14 @@ static void uninstall() {
     // Close all WS clients.
     {
         std::lock_guard lock(g_ws_mutex);
-        for (const int fd : g_ws_clients) ::close(fd);
+        for (const int fd : g_ws_clients)
+            ::close(fd);
         g_ws_clients.clear();
     }
 
     g_log.close();
 
-    INFO(g_config.verbose,
-         "closed  captured=%llu writes / %llu bytes  ws-lines-dropped=%llu",
+    INFO(g_config.verbose, "closed  captured=%llu writes / %llu bytes  ws-lines-dropped=%llu",
          static_cast<unsigned long long>(g_stats.writes.load()),
          static_cast<unsigned long long>(g_stats.bytes.load()),
          static_cast<unsigned long long>(g_dropped_lines.load()));
@@ -687,8 +703,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
         }
     }
 
-    INFO(g_config.verbose, "log file: %s  port: %d",
-         log_path->string().c_str(), g_config.port);
+    INFO(g_config.verbose, "log file: %s  port: %d", log_path->string().c_str(), g_config.port);
 
     if (!g_log.open(*log_path)) {
         ERR("failed to open log");
@@ -703,7 +718,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     }
 
     jvmtiEventCallbacks callbacks{};
-    callbacks.VMInit  = cb_vm_init;
+    callbacks.VMInit = cb_vm_init;
     callbacks.VMDeath = cb_vm_death;
 
     if (!hp::setup_events(jvmti, "tty-ws", callbacks,

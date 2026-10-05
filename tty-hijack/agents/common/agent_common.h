@@ -35,9 +35,9 @@
 #include <zlib.h>
 
 #ifdef _WIN32
-#  include <process.h>   // _getpid()
+#include <process.h> // _getpid()
 #else
-#  include <unistd.h>    // getpid()
+#include <unistd.h> // getpid()
 #endif
 
 namespace tty_agents {
@@ -53,8 +53,7 @@ namespace tty_agents {
 //   #define INFO(verbose, ...) tty_agents::log_info(verbose, kAgent, __VA_ARGS__)
 
 inline void log_error(std::string_view agent, const char* fmt, ...) {
-    std::fprintf(stderr, "[%.*s] ERROR: ",
-                 static_cast<int>(agent.size()), agent.data());
+    std::fprintf(stderr, "[%.*s] ERROR: ", static_cast<int>(agent.size()), agent.data());
     va_list ap;
     va_start(ap, fmt);
     std::vfprintf(stderr, fmt, ap);
@@ -64,8 +63,7 @@ inline void log_error(std::string_view agent, const char* fmt, ...) {
 
 inline void log_info(bool verbose, std::string_view agent, const char* fmt, ...) {
     if (!verbose) return;
-    std::fprintf(stderr, "[%.*s] ",
-                 static_cast<int>(agent.size()), agent.data());
+    std::fprintf(stderr, "[%.*s] ", static_cast<int>(agent.size()), agent.data());
     va_list ap;
     va_start(ap, fmt);
     std::vfprintf(stderr, fmt, ap);
@@ -105,24 +103,21 @@ inline bool has_gz_extension(const std::filesystem::path& p) {
 //   <abs_dir>/log_file_YYYYMMDD_HHMMSS_<pid>.gz
 //
 // Returns nullopt if strftime fails (pathological system clock condition).
-inline std::optional<std::filesystem::path>
-make_log_path(const std::filesystem::path& dir) {
+inline std::optional<std::filesystem::path> make_log_path(const std::filesystem::path& dir) {
     std::error_code ec;
     auto base = std::filesystem::absolute(dir, ec);
     if (ec) base = dir;
 
-    const auto now =
-        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
     std::tm tm{};
     if (!safe_localtime(now, tm)) return std::nullopt;
 
     std::array<char, 32> ts{};
-    if (std::strftime(ts.data(), ts.size(), "%Y%m%d_%H%M%S", &tm) == 0)
-        return std::nullopt;
+    if (std::strftime(ts.data(), ts.size(), "%Y%m%d_%H%M%S", &tm) == 0) return std::nullopt;
 
-    return base / ("log_file_" + std::string(ts.data()) + "_" +
-                   std::to_string(current_pid()) + ".gz");
+    return base /
+           ("log_file_" + std::string(ts.data()) + "_" + std::to_string(current_pid()) + ".gz");
 }
 
 // ── Write statistics ──────────────────────────────────────────────────────────
@@ -154,15 +149,14 @@ struct alignas(64) Stats {
 // Template parameter Capacity must be ≤ UINT_MAX (gzwrite takes unsigned).
 // 64 KiB is the production default; smaller values are used in tests.
 
-template <size_t Capacity = 64 * 1024>
-class LogBuffer {
+template <size_t Capacity = 64 * 1024> class LogBuffer {
     static_assert(Capacity > 0 && Capacity <= static_cast<size_t>(UINT_MAX),
                   "Capacity must be in (0, UINT_MAX]");
 
     std::array<char, Capacity> buf_{};
-    size_t size_      = 0;
-    bool   failed_    = false;  // permanent once set; drops silently after
-    bool   wrote_any_ = false;  // true after the first successful gzwrite
+    size_t size_ = 0;
+    bool failed_ = false;    // permanent once set; drops silently after
+    bool wrote_any_ = false; // true after the first successful gzwrite
 
     gzFile file_ = nullptr;
     std::filesystem::path path_;
@@ -177,10 +171,10 @@ class LogBuffer {
         if (w != static_cast<int>(size_)) {
             int gz_errno = Z_OK;
             const char* msg = gzerror(file_, &gz_errno);
-            std::fprintf(stderr, "[tty-agent] gzwrite failed: %d of %zu bytes%s%s\n",
-                         w, size_, msg ? ": " : "", msg ? msg : "");
+            std::fprintf(stderr, "[tty-agent] gzwrite failed: %d of %zu bytes%s%s\n", w, size_,
+                         msg ? ": " : "", msg ? msg : "");
             failed_ = true;
-            size_   = 0;
+            size_ = 0;
             return false;
         }
         wrote_any_ = true;
@@ -188,7 +182,7 @@ class LogBuffer {
         return true;
     }
 
-public:
+  public:
     bool open(const std::filesystem::path& path) {
         std::lock_guard lock(mutex_);
         path_ = path;
@@ -218,7 +212,7 @@ public:
             const size_t n = std::min(data.size(), buf_.size() - size_);
             std::memcpy(buf_.data() + size_, data.data(), n);
             size_ += n;
-            data   = data.subspan(n);
+            data = data.subspan(n);
         }
     }
 
@@ -228,14 +222,13 @@ public:
         std::lock_guard lock(mutex_);
         if (!file_) return;
 
-        const bool flush_ok    = flush_locked();
-        const int  close_result = gzclose(file_);
+        const bool flush_ok = flush_locked();
+        const int close_result = gzclose(file_);
         file_ = nullptr;
         size_ = 0;
 
         if (close_result != Z_OK)
-            std::fprintf(stderr, "[tty-agent] gzclose failed for '%s'\n",
-                         path_.string().c_str());
+            std::fprintf(stderr, "[tty-agent] gzclose failed for '%s'\n", path_.string().c_str());
 
         // Remove the file if it is empty (wrote_any_ == false) or corrupt.
         if (!flush_ok || close_result != Z_OK || !wrote_any_) {
@@ -245,7 +238,7 @@ public:
     }
 
     // True while the gzip file is open and healthy.
-    bool is_open()    const noexcept { return file_ != nullptr; }
+    bool is_open() const noexcept { return file_ != nullptr; }
     bool has_failed() const noexcept { return failed_; }
 };
 

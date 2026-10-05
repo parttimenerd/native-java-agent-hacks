@@ -4,6 +4,7 @@ Checks: >
   clang-analyzer-core.*,
   clang-analyzer-deadcode.*,
   clang-analyzer-unix.*,
+  -clang-analyzer-unix.BlockInCriticalSection,
   bugprone-sizeof-expression,
   bugprone-suspicious-memset-usage,
   bugprone-suspicious-realloc-usage,

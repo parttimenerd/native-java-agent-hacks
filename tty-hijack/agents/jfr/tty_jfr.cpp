@@ -54,8 +54,8 @@
 
 static constexpr std::string_view kAgent = "tty-jfr";
 
-#define ERR(...)      tty_agents::log_error(kAgent, __VA_ARGS__)
-#define INFO(v, ...)  tty_agents::log_info((v), kAgent, __VA_ARGS__)
+#define ERR(...) tty_agents::log_error(kAgent, __VA_ARGS__)
+#define INFO(v, ...) tty_agents::log_info((v), kAgent, __VA_ARGS__)
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -68,12 +68,12 @@ static Config g_config;
 // ── Global state ──────────────────────────────────────────────────────────────
 
 static tty_agents::Stats g_stats;
-static std::atomic_bool  g_uninstalled = false;
+static std::atomic_bool g_uninstalled = false;
 
 // ── LogLevel / LogTag symbol names ────────────────────────────────────────────
 
 HP_MANGLE(log_level_names, "__ZN8LogLevel5_nameE");
-HP_MANGLE(log_tag_names,   "__ZN6LogTag5_nameE");
+HP_MANGLE(log_tag_names, "__ZN6LogTag5_nameE");
 
 // ── Ring buffer ────────────────────────────────────────────────────────────────
 // Written by hooks on any thread (no JNI, no alloc).
@@ -87,17 +87,17 @@ struct LogEntry {
 
 static constexpr size_t kBufCap = 8192;
 
-static LogEntry          g_buf[kBufCap];
+static LogEntry g_buf[kBufCap];
 static std::atomic<size_t> g_buf_write{0};
 static std::atomic<size_t> g_buf_read{0};
-static pthread_mutex_t   g_buf_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void push_entry(const LogEntry& e) noexcept {
     pthread_mutex_lock(&g_buf_lock);
     const size_t w = g_buf_write.load(std::memory_order_relaxed);
     const size_t r = g_buf_read.load(std::memory_order_relaxed);
     if (w - r < kBufCap) {
-        g_buf[w % kBufCap] = e;  // plain struct copy — no heap
+        g_buf[w % kBufCap] = e; // plain struct copy — no heap
         g_buf_write.store(w + 1, std::memory_order_release);
     }
     // Drop silently if full rather than block.
@@ -113,14 +113,16 @@ static void copy_field(char* dst, size_t cap, const char* src, size_t n) noexcep
 }
 
 static void copy_cstr(char* dst, size_t cap, const char* src) noexcept {
-    if (!src) { dst[0] = '\0'; return; }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
     copy_field(dst, cap, src, std::strlen(src));
 }
 
 static void trim_right(char* s) noexcept {
     size_t n = std::strlen(s);
-    while (n > 0 &&
-           (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' '))
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' '))
         s[--n] = '\0';
 }
 
@@ -131,15 +133,18 @@ static bool parse_xlog(const char* str, size_t len, LogEntry& out) noexcept {
     if (!str || len == 0 || str[0] != '[') return false;
 
     const char* end = str + len;
-    struct Field { const char* s; size_t n; };
+    struct Field {
+        const char* s;
+        size_t n;
+    };
     Field fields[8];
-    int   nf    = 0;
+    int nf = 0;
 
     const char* scan = str;
     while (scan < end && *scan == '[' && nf < 8) {
-        const char* open  = scan + 1;
-        const char* close = static_cast<const char*>(
-            std::memchr(open, ']', static_cast<size_t>(end - open)));
+        const char* open = scan + 1;
+        const char* close =
+            static_cast<const char*>(std::memchr(open, ']', static_cast<size_t>(end - open)));
         if (!close) break;
         fields[nf++] = {open, static_cast<size_t>(close - open)};
         scan = close + 1;
@@ -147,10 +152,8 @@ static bool parse_xlog(const char* str, size_t len, LogEntry& out) noexcept {
     if (nf < 2) return false;
 
     auto is_level = [](const char* s, size_t n) noexcept {
-        return (n == 4 && !std::memcmp(s, "info",    4)) ||
-               (n == 5 && !std::memcmp(s, "error",   5)) ||
-               (n == 5 && !std::memcmp(s, "debug",   5)) ||
-               (n == 5 && !std::memcmp(s, "trace",   5)) ||
+        return (n == 4 && !std::memcmp(s, "info", 4)) || (n == 5 && !std::memcmp(s, "error", 5)) ||
+               (n == 5 && !std::memcmp(s, "debug", 5)) || (n == 5 && !std::memcmp(s, "trace", 5)) ||
                (n == 7 && !std::memcmp(s, "warning", 7));
     };
 
@@ -158,24 +161,22 @@ static bool parse_xlog(const char* str, size_t len, LogEntry& out) noexcept {
     for (int i = 0; i < nf; i++) {
         if (is_level(fields[i].s, fields[i].n)) {
             li = i;
-            if (i + 1 < nf && !is_level(fields[i+1].s, fields[i+1].n))
-                ti = i + 1;
+            if (i + 1 < nf && !is_level(fields[i + 1].s, fields[i + 1].n)) ti = i + 1;
             break;
         }
     }
     if (li < 0) return false;
 
     copy_field(out.level, sizeof(out.level), fields[li].s, fields[li].n);
-    if (ti >= 0)
-        copy_field(out.area, sizeof(out.area), fields[ti].s, fields[ti].n);
+    if (ti >= 0) copy_field(out.area, sizeof(out.area), fields[ti].s, fields[ti].n);
 
     const char* ms = scan;
-    while (ms < end && *ms == ' ') ++ms;
+    while (ms < end && *ms == ' ')
+        ++ms;
     const char* me = end;
     while (me > ms && (me[-1] == '\n' || me[-1] == '\r' || me[-1] == ' '))
         --me;
-    copy_field(out.message, sizeof(out.message), ms,
-               static_cast<size_t>(me - ms));
+    copy_field(out.message, sizeof(out.message), ms, static_cast<size_t>(me - ms));
     return true;
 }
 
@@ -185,27 +186,26 @@ static bool parse_xlog(const char* str, size_t len, LogEntry& out) noexcept {
 //   +0x28 (40): LogTagSet*
 
 enum LogLevelType : int {
-    LL_OFF     = 0,
-    LL_TRACE   = 1,
-    LL_DEBUG   = 2,
-    LL_INFO    = 3,
+    LL_OFF = 0,
+    LL_TRACE = 1,
+    LL_DEBUG = 2,
+    LL_INFO = 3,
     LL_WARNING = 4,
-    LL_ERROR   = 5,
+    LL_ERROR = 5,
 };
 
 struct LogTagSetView {
-    void*    _next;
-    size_t   _ntags;
-    uint32_t _tags[5];  // LogTag::type (enum, 32-bit on aarch64)
+    void* _next;
+    size_t _ntags;
+    uint32_t _tags[5]; // LogTag::type (enum, 32-bit on aarch64)
 };
 
-static constexpr uint32_t kMaxTagId = 512;  // guard against corrupt data
+static constexpr uint32_t kMaxTagId = 512; // guard against corrupt data
 
 static const char* const* g_log_level_names = nullptr;
-static const char* const* g_log_tag_names   = nullptr;
+static const char* const* g_log_tag_names = nullptr;
 
-static void tags_from_tagset(void* tagset_ptr,
-                              char* dst, size_t cap) noexcept {
+static void tags_from_tagset(void* tagset_ptr, char* dst, size_t cap) noexcept {
     dst[0] = '\0';
     if (!tagset_ptr || !g_log_tag_names) return;
     const LogTagSetView* ts = static_cast<const LogTagSetView*>(tagset_ptr);
@@ -217,7 +217,7 @@ static void tags_from_tagset(void* tagset_ptr,
         if (tag_id == 0 || tag_id > kMaxTagId) break;
         const char* name = g_log_tag_names[tag_id];
         if (!name) break;
-        const size_t nl   = std::strlen(name);
+        const size_t nl = std::strlen(name);
         const size_t need = nl + (off > 0 ? 1 : 0);
         if (off + need >= cap) break;
         if (off > 0) dst[off++] = ',';
@@ -237,23 +237,22 @@ static const char* level_name(int level) noexcept {
 
 using XlogWriteFn = void (*)(void*, const void*, const char*);
 
-static XlogWriteFn                  g_orig_xlog_stdout = nullptr;
-static XlogWriteFn                  g_orig_xlog_stderr = nullptr;
+static XlogWriteFn g_orig_xlog_stdout = nullptr;
+static XlogWriteFn g_orig_xlog_stderr = nullptr;
 static hp::VtablePatch<XlogWriteFn> g_patch_stdout;
 static hp::VtablePatch<XlogWriteFn> g_patch_stderr;
 
-static void hooked_xlog_write(void* self, const void* decorations,
-                               const char* msg,
-                               XlogWriteFn orig) noexcept {
+static void hooked_xlog_write(void* self, const void* decorations, const char* msg,
+                              XlogWriteFn orig) noexcept {
     if (orig) orig(self, decorations, msg);
     if (!msg) return;
 
     g_stats.writes.fetch_add(1, std::memory_order_relaxed);
     g_stats.bytes.fetch_add(std::strlen(msg), std::memory_order_relaxed);
 
-    const auto*  dec       = static_cast<const uint8_t*>(decorations);
-    const int    level_val = dec ? *reinterpret_cast<const int*>(dec + 0x20) : 0;
-    void* const  tagset    = dec ? *reinterpret_cast<void* const*>(dec + 0x28) : nullptr;
+    const auto* dec = static_cast<const uint8_t*>(decorations);
+    const int level_val = dec ? *reinterpret_cast<const int*>(dec + 0x20) : 0;
+    void* const tagset = dec ? *reinterpret_cast<void* const*>(dec + 0x28) : nullptr;
 
     LogEntry e{};
     copy_cstr(e.level, sizeof(e.level), level_name(level_val));
@@ -274,7 +273,7 @@ static void hooked_xlog_stderr(void* self, const void* d, const char* msg) noexc
 
 using TtyWriteFn = void (*)(void*, const char*, size_t);
 
-static TtyWriteFn              g_orig_tty_write = nullptr;
+static TtyWriteFn g_orig_tty_write = nullptr;
 static hp::InstanceVtablePatch g_tty_patch;
 
 static void hooked_tty_write(void* self, const char* str, size_t len) noexcept {
@@ -287,7 +286,7 @@ static void hooked_tty_write(void* self, const char* str, size_t len) noexcept {
 
     LogEntry e{};
     copy_field(e.message, sizeof(e.message), str, len);
-    parse_xlog(str, len, e);  // overwrites level/area/message if structured
+    parse_xlog(str, len, e); // overwrites level/area/message if structured
     push_entry(e);
 }
 
@@ -296,20 +295,20 @@ static void hooked_tty_write(void* self, const char* str, size_t len) noexcept {
 enum JniState : int { UNINIT = 0, READY = 1, FAILED = 2 };
 
 static std::atomic<int> g_jni_state{UNINIT};
-static JavaVM*          g_jvm      = nullptr;
-static jclass           g_cls      = nullptr;
-static jmethodID        g_emit_mid = nullptr;
+static JavaVM* g_jvm = nullptr;
+static jclass g_cls = nullptr;
+static jmethodID g_emit_mid = nullptr;
 
 static void emit_entry(JNIEnv* env, const LogEntry& e) {
     jstring jlevel = env->NewStringUTF(e.level);
-    jstring jarea  = env->NewStringUTF(e.area);
-    jstring jmsg   = env->NewStringUTF(e.message);
+    jstring jarea = env->NewStringUTF(e.area);
+    jstring jmsg = env->NewStringUTF(e.message);
     if (jlevel && jarea && jmsg && !env->ExceptionCheck())
         env->CallStaticVoidMethod(g_cls, g_emit_mid, jlevel, jarea, jmsg);
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (jlevel) env->DeleteLocalRef(jlevel);
-    if (jarea)  env->DeleteLocalRef(jarea);
-    if (jmsg)   env->DeleteLocalRef(jmsg);
+    if (jarea) env->DeleteLocalRef(jarea);
+    if (jmsg) env->DeleteLocalRef(jmsg);
 }
 
 static size_t drain_buffer(JNIEnv* env) {
@@ -328,14 +327,14 @@ static size_t drain_buffer(JNIEnv* env) {
 
 // ── Drain thread ──────────────────────────────────────────────────────────────
 
-static pthread_t        g_drain_tid  = 0;
+static pthread_t g_drain_tid = 0;
 static std::atomic_bool g_drain_stop = false;
 
 static void* drain_thread_fn(void*) {
     JNIEnv* env = nullptr;
     JavaVMAttachArgs args{JNI_VERSION_1_8, (char*)"tty-jfr-drain", nullptr};
-    if (g_jvm->AttachCurrentThreadAsDaemon(
-            reinterpret_cast<void**>(&env), &args) != JNI_OK || !env) {
+    if (g_jvm->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env), &args) != JNI_OK ||
+        !env) {
         ERR("drain thread failed to attach");
         return nullptr;
     }
@@ -343,7 +342,7 @@ static void* drain_thread_fn(void*) {
 
     while (!g_drain_stop.load(std::memory_order_acquire)) {
         drain_buffer(env);
-        constexpr struct timespec kSleep{0, 10 * 1000 * 1000};  // 10 ms
+        constexpr struct timespec kSleep{0, 10 * 1000 * 1000}; // 10 ms
         nanosleep(&kSleep, nullptr);
     }
     drain_buffer(env);
@@ -374,9 +373,8 @@ static void stop_drain_thread() {
 
 static std::string agent_dir() {
     Dl_info info;
-    if (dladdr(reinterpret_cast<void*>(
-                   reinterpret_cast<uintptr_t>(Agent_OnLoad)),
-               &info) && info.dli_fname) {
+    if (dladdr(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(Agent_OnLoad)), &info) &&
+        info.dli_fname) {
         std::string p(info.dli_fname);
         const auto s = p.rfind('/');
         if (s != std::string::npos) return p.substr(0, s);
@@ -398,8 +396,7 @@ static bool init_jni(JNIEnv* env) {
     if (!ref) return false;
 
     jmethodID mid = env->GetStaticMethodID(
-        ref, "emit",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+        ref, "emit", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     if (!mid || env->ExceptionCheck()) {
         env->ExceptionClear();
         ERR("TtyLogEvent.emit method not found");
@@ -407,7 +404,7 @@ static bool init_jni(JNIEnv* env) {
         return false;
     }
 
-    g_cls      = ref;
+    g_cls = ref;
     g_emit_mid = mid;
     g_jni_state.store(READY, std::memory_order_release);
     INFO(g_config.verbose, "JNI bridge ready");
@@ -424,24 +421,19 @@ static bool install() {
     if (tty_sym) {
         void* stream = *static_cast<void**>(tty_sym);
         if (stream) {
-            void** vtable    = *static_cast<void***>(stream);
-            const int slot   = hp::find_vtable_slot(
+            void** vtable = *static_cast<void***>(stream);
+            const int slot = hp::find_vtable_slot(
                 HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
-            auto** cls_vtab  = static_cast<void**>(hp::find_symbol(
-                "libjvm", hp::make_vtable_sym("defaultStream").c_str()));
-            const bool free  = slot >= 0 && cls_vtab &&
-                               vtable[slot] == cls_vtab[2 + slot];
+            auto** cls_vtab = static_cast<void**>(
+                hp::find_symbol("libjvm", hp::make_vtable_sym("defaultStream").c_str()));
+            const bool free = slot >= 0 && cls_vtab && vtable[slot] == cls_vtab[2 + slot];
 
-            if (slot >= 0 && !free)
-                ERR("defaultStream::write already redirected — not chaining");
+            if (slot >= 0 && !free) ERR("defaultStream::write already redirected — not chaining");
 
-            if (free && g_tty_patch.prepare(
-                    stream,
-                    HP_SLOT_ARGS(defaultStream, write,
-                                 char const*, unsigned long))) {
+            if (free && g_tty_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write, char const*,
+                                                                 unsigned long))) {
                 g_orig_tty_write = reinterpret_cast<TtyWriteFn>(vtable[slot]);
-                g_tty_patch.patch_slot(slot,
-                    reinterpret_cast<void*>(hooked_tty_write));
+                g_tty_patch.patch_slot(slot, reinterpret_cast<void*>(hooked_tty_write));
                 g_tty_patch.commit(stream);
                 INFO(g_config.verbose, "_tty hook installed (slot %d)", slot);
                 any_hook = true;
@@ -453,8 +445,7 @@ static bool install() {
 
     // Hook 2: LogStdoutOutput::write ────────────────────────────────────────────
     if (g_patch_stdout._init(
-            HP_SLOT_INHERITED_ARGS(LogStdoutOutput, LogFileStreamOutput,
-                                   write, LogDecorations),
+            HP_SLOT_INHERITED_ARGS(LogStdoutOutput, LogFileStreamOutput, write, LogDecorations),
             hooked_xlog_stdout)) {
         g_orig_xlog_stdout = g_patch_stdout.orig;
         INFO(g_config.verbose, "LogStdoutOutput::write hooked");
@@ -463,8 +454,7 @@ static bool install() {
 
     // Hook 3: LogStderrOutput::write ────────────────────────────────────────────
     if (g_patch_stderr._init(
-            HP_SLOT_INHERITED_ARGS(LogStderrOutput, LogFileStreamOutput,
-                                   write, LogDecorations),
+            HP_SLOT_INHERITED_ARGS(LogStderrOutput, LogFileStreamOutput, write, LogDecorations),
             hooked_xlog_stderr)) {
         g_orig_xlog_stderr = g_patch_stderr.orig;
         INFO(g_config.verbose, "LogStderrOutput::write hooked");
@@ -487,15 +477,13 @@ static void uninstall() {
 
     if (g_cls) {
         JNIEnv* env = nullptr;
-        if (g_jvm &&
-            g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) == JNI_OK &&
+        if (g_jvm && g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) == JNI_OK &&
             env)
             env->DeleteGlobalRef(g_cls);
         g_cls = nullptr;
     }
 
-    INFO(g_config.verbose,
-         "uninstalled  captured=%llu writes / %llu bytes",
+    INFO(g_config.verbose, "uninstalled  captured=%llu writes / %llu bytes",
          static_cast<unsigned long long>(g_stats.writes.load()),
          static_cast<unsigned long long>(g_stats.bytes.load()));
 }
@@ -506,8 +494,7 @@ static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv* env, jthread) {
     if (init_jni(env)) {
         install();
         const size_t flushed = drain_buffer(env);
-        INFO(g_config.verbose,
-             "flushed %zu pre-init buffered writes", flushed);
+        INFO(g_config.verbose, "flushed %zu pre-init buffered writes", flushed);
         start_drain_thread();
     } else {
         ERR("JNI init failed — JFR events will not be emitted; hooks still installed");
@@ -517,8 +504,7 @@ static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv* env, jthread) {
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv* env) {
     stop_drain_thread();
-    if (env && g_jni_state.load(std::memory_order_acquire) == READY)
-        drain_buffer(env);
+    if (env && g_jni_state.load(std::memory_order_acquire) == READY) drain_buffer(env);
     uninstall();
 }
 
@@ -530,14 +516,13 @@ static bool parse_options(const char* options) {
     std::string_view input{options};
 
     while (!input.empty()) {
-        const auto comma  = input.find(',');
+        const auto comma = input.find(',');
         const auto option = input.substr(0, comma);
 
         if (option == "verbose") {
             g_config.verbose = true;
         } else if (!option.empty()) {
-            ERR("unknown option '%.*s'",
-                static_cast<int>(option.size()), option.data());
+            ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
             return false;
         }
 
@@ -549,8 +534,7 @@ static bool parse_options(const char* options) {
 
 // ── Agent entry ───────────────────────────────────────────────────────────────
 
-JNIEXPORT jint JNICALL Agent_OnLoad(
-    JavaVM* vm, char* options, void* /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
 
     if (!parse_options(options)) return JNI_ERR;
 
@@ -559,48 +543,40 @@ JNIEXPORT jint JNICALL Agent_OnLoad(
     g_jvm = vm;
 
     // Resolve LogLevel::_name[] and LogTag::_name[] for structured extraction.
-    g_log_level_names = static_cast<const char* const*>(
-        hp::find_symbol("libjvm", log_level_names));
-    g_log_tag_names = static_cast<const char* const*>(
-        hp::find_symbol("libjvm", log_tag_names));
+    g_log_level_names = static_cast<const char* const*>(hp::find_symbol("libjvm", log_level_names));
+    g_log_tag_names = static_cast<const char* const*>(hp::find_symbol("libjvm", log_tag_names));
 
     if (!g_log_level_names)
-        INFO(g_config.verbose,
-             "LogLevel::_name not found — level field will be empty");
+        INFO(g_config.verbose, "LogLevel::_name not found — level field will be empty");
     if (!g_log_tag_names)
-        INFO(g_config.verbose,
-             "LogTag::_name not found — area field will be empty");
+        INFO(g_config.verbose, "LogTag::_name not found — area field will be empty");
 
     // Add TtyLogEvent.class to bootstrap classpath.
     jvmtiEnv* jvmti = nullptr;
-    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2)
-            == JNI_OK && jvmti) {
+    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2) == JNI_OK && jvmti) {
         const std::string jar = agent_dir() + "/tty-jfr-events.jar";
-        const jvmtiError  err = jvmti->AddToBootstrapClassLoaderSearch(jar.c_str());
+        const jvmtiError err = jvmti->AddToBootstrapClassLoaderSearch(jar.c_str());
         if (err == JVMTI_ERROR_NONE)
             INFO(g_config.verbose, "added %s to bootstrap classpath", jar.c_str());
         else
-            ERR("AddToBootstrapClassLoaderSearch(%s) failed: %d",
-                jar.c_str(), static_cast<int>(err));
+            ERR("AddToBootstrapClassLoaderSearch(%s) failed: %d", jar.c_str(),
+                static_cast<int>(err));
     }
 
     jvmtiEnv* jvmti2 = nullptr;
-    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti2), JVMTI_VERSION_1_2)
-            != JNI_OK) {
+    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti2), JVMTI_VERSION_1_2) != JNI_OK) {
         ERR("GetEnv failed");
         return JNI_ERR;
     }
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit  = cb_vm_init;
+    cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
 
-    if (!hp::setup_events(jvmti2, "tty-jfr", cbs,
-                          {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
+    if (!hp::setup_events(jvmti2, "tty-jfr", cbs, {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
         return JNI_ERR;
 
-    INFO(g_config.verbose,
-         "loaded — buffering writes until VMInit");
+    INFO(g_config.verbose, "loaded — buffering writes until VMInit");
     return JNI_OK;
 }
 

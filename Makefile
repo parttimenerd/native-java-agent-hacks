@@ -76,7 +76,8 @@ ZSTD_PREFIX  ?= /opt/homebrew/opt/zstd
 # No-op on Linux (xcrun absent) and for clang-tidy that finds headers natively.
 TIDY_SDK := $(shell xcrun -sdk macosx --show-sdk-path 2>/dev/null)
 
-TIDY_INCLUDES := -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) -I$(REPO_ROOT) -I$(REPO_ROOT)/hotpatch
+TIDY_INCLUDES := -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) -I$(REPO_ROOT) -I$(REPO_ROOT)/hotpatch \
+                 -I$(REPO_ROOT)/tty-hijack
 ifneq ($(strip $(TIDY_SDK)),)
 TIDY_INCLUDES += -isysroot $(TIDY_SDK)
 endif
@@ -103,5 +104,5 @@ tidy:
 	  exit 1; \
 	fi
 	@echo "$(TIDY_FILES)" | tr ' ' '\n' | xargs -P $(TIDY_JOBS) -n 1 \
-	  sh -c '"$(CLANG_TIDY)" "$$0" -- -std=c++17 $(TIDY_INCLUDES)' \
+	  sh -c '"$(CLANG_TIDY)" "$$0" -- -std=c++20 $(TIDY_INCLUDES)' \
 	  && echo "PASS: clang-tidy ($(words $(TIDY_FILES)) translation units)"

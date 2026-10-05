@@ -50,17 +50,17 @@ using WriteFn = void (*)(void*, const char*, size_t);
 
 static constexpr std::string_view kAgent = "tty-compressor";
 
-#define ERR(...)     tty_agents::log_error(kAgent, __VA_ARGS__)
+#define ERR(...) tty_agents::log_error(kAgent, __VA_ARGS__)
 #define INFO(v, ...) tty_agents::log_info((v), kAgent, __VA_ARGS__)
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 struct Config {
     std::filesystem::path path{"."};
-    bool path_is_file        = false;
-    bool verbose             = false;
+    bool path_is_file = false;
+    bool verbose = false;
     bool skip_original_write = false;
-    bool soft_install        = false;
+    bool soft_install = false;
 };
 
 static Config g_config;
@@ -68,10 +68,10 @@ static Config g_config;
 // ── Global state ──────────────────────────────────────────────────────────────
 
 static tty_agents::LogBuffer<> g_log;
-static tty_agents::Stats       g_stats;
+static tty_agents::Stats g_stats;
 static hp::InstanceVtablePatch g_patch;
-static std::atomic<WriteFn>    g_orig_write  = nullptr;
-static std::atomic_bool        g_uninstalled = false;
+static std::atomic<WriteFn> g_orig_write = nullptr;
+static std::atomic_bool g_uninstalled = false;
 
 // ── Hook ──────────────────────────────────────────────────────────────────────
 
@@ -82,8 +82,7 @@ void hooked_write(void* self, const char* str, size_t len) noexcept {
     g_log.append({str, len});
 
     if (!g_config.skip_original_write)
-        if (const auto orig = g_orig_write.load(std::memory_order_acquire))
-            orig(self, str, len);
+        if (const auto orig = g_orig_write.load(std::memory_order_acquire)) orig(self, str, len);
 }
 
 // ── Option parser ─────────────────────────────────────────────────────────────
@@ -94,19 +93,25 @@ static bool parse_options(const char* options) {
     std::string_view input{options};
 
     while (!input.empty()) {
-        const auto comma  = input.find(',');
+        const auto comma = input.find(',');
         const auto option = input.substr(0, comma);
 
         if (option.starts_with("logdir=")) {
             const auto v = option.substr(7);
-            if (v.empty()) { ERR("logdir= requires a non-empty path"); return false; }
-            g_config.path         = v;
+            if (v.empty()) {
+                ERR("logdir= requires a non-empty path");
+                return false;
+            }
+            g_config.path = v;
             g_config.path_is_file = false;
 
         } else if (option.starts_with("path=") || option.starts_with("file=")) {
             const auto v = option.substr(5);
-            if (v.empty()) { ERR("path=/file= requires a non-empty value"); return false; }
-            g_config.path         = v;
+            if (v.empty()) {
+                ERR("path=/file= requires a non-empty value");
+                return false;
+            }
+            g_config.path = v;
             g_config.path_is_file = tty_agents::has_gz_extension(g_config.path);
 
         } else if (option == "verbose") {
@@ -119,8 +124,7 @@ static bool parse_options(const char* options) {
             g_config.soft_install = true;
 
         } else if (!option.empty()) {
-            ERR("unknown option '%.*s'",
-                static_cast<int>(option.size()), option.data());
+            ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
             return false;
         }
 
@@ -139,16 +143,21 @@ static bool install() {
     if (g_installed) return true;
 
     void* tty_symbol = hp::find_symbol("libjvm", hp::syms::tty);
-    if (!tty_symbol) { ERR("_tty not found in libjvm"); return false; }
+    if (!tty_symbol) {
+        ERR("_tty not found in libjvm");
+        return false;
+    }
 
     void* stream = *static_cast<void**>(tty_symbol);
-    if (!stream)  { ERR("_tty is null (stream not yet initialised)"); return false; }
+    if (!stream) {
+        ERR("_tty is null (stream not yet initialised)");
+        return false;
+    }
 
     void** vtable = *static_cast<void***>(stream);
 
     const int write_slot =
-        hp::find_vtable_slot(
-            HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
+        hp::find_vtable_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
 
     if (write_slot < 0) {
         ERR("could not find defaultStream::write slot "
@@ -157,9 +166,7 @@ static bool install() {
     }
 
     const auto class_vtable_name = hp::make_vtable_sym("defaultStream");
-    auto** class_vtable =
-        static_cast<void**>(
-            hp::find_symbol("libjvm", class_vtable_name.c_str()));
+    auto** class_vtable = static_cast<void**>(hp::find_symbol("libjvm", class_vtable_name.c_str()));
 
     if (!class_vtable) {
         ERR("defaultStream vtable not found");
@@ -173,9 +180,7 @@ static bool install() {
         return false;
     }
 
-    if (!g_patch.prepare(
-            stream,
-            HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
+    if (!g_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
         ERR("failed to prepare vtable patch");
         return false;
     }
@@ -185,9 +190,8 @@ static bool install() {
     g_patch.patch_slot(write_slot, reinterpret_cast<void*>(hooked_write));
     g_patch.commit(stream);
 
-    INFO(g_config.verbose,
-         "installed hook at vtable slot %d (original=%p)",
-         write_slot, reinterpret_cast<void*>(original));
+    INFO(g_config.verbose, "installed hook at vtable slot %d (original=%p)", write_slot,
+         reinterpret_cast<void*>(original));
 
     g_installed = true;
     return true;
@@ -203,8 +207,7 @@ static void uninstall() {
 
     g_log.close();
 
-    INFO(g_config.verbose,
-         "captured %llu write(s), %llu bytes raw",
+    INFO(g_config.verbose, "captured %llu write(s), %llu bytes raw",
          static_cast<unsigned long long>(g_stats.writes.load(std::memory_order_relaxed)),
          static_cast<unsigned long long>(g_stats.bytes.load(std::memory_order_relaxed)));
 
@@ -249,8 +252,8 @@ static jint open_log_and_jvmti(JavaVM* vm, jvmtiEnv** out_jvmti) {
         return JNI_ERR;
     }
 
-    if (vm->GetEnv(reinterpret_cast<void**>(out_jvmti), JVMTI_VERSION_1_2) != JNI_OK
-            || !*out_jvmti) {
+    if (vm->GetEnv(reinterpret_cast<void**>(out_jvmti), JVMTI_VERSION_1_2) != JNI_OK ||
+        !*out_jvmti) {
         ERR("GetEnv failed");
         g_log.close();
         return JNI_ERR;
@@ -277,12 +280,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     {
         void* sym = hp::find_symbol("libjvm", hp::syms::tty);
         if (sym && *static_cast<void**>(sym)) {
-            (void)install();  // best-effort; errors logged inside install()
+            (void)install(); // best-effort; errors logged inside install()
         }
     }
 
     jvmtiEventCallbacks callbacks{};
-    callbacks.VMInit  = cb_vm_init;  // fallback if early install failed
+    callbacks.VMInit = cb_vm_init; // fallback if early install failed
     callbacks.VMDeath = cb_vm_death;
 
     if (!hp::setup_events(jvmti, "tty-compressor", callbacks,
@@ -317,8 +320,7 @@ JNIEXPORT jint JNICALL Agent_OnAttach(JavaVM* vm, char* options, void*) {
     jvmtiEventCallbacks callbacks{};
     callbacks.VMDeath = cb_vm_death;
 
-    if (!hp::setup_events(jvmti, "tty-compressor", callbacks,
-                          {JVMTI_EVENT_VM_DEATH})) {
+    if (!hp::setup_events(jvmti, "tty-compressor", callbacks, {JVMTI_EVENT_VM_DEATH})) {
         ERR("failed to install VMDeath callback on attach");
         uninstall();
         return JNI_ERR;

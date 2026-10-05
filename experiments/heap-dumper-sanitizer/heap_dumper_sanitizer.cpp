@@ -68,8 +68,8 @@ static hp::AgentContext g_ctx("heap-dumper-sanitizer");
 static jvmtiEnv* g_jvmti = nullptr;
 
 struct SanitizerConfig {
-    bool skip_marker       = false;
-    bool no_verify_sweep   = false;
+    bool skip_marker = false;
+    bool no_verify_sweep = false;
 };
 static SanitizerConfig g_sanitizer_config;
 
@@ -80,7 +80,7 @@ static bool parse_sanitizer_options(const char* options) {
     std::string_view input{options};
 
     while (!input.empty()) {
-        const auto comma  = input.find(',');
+        const auto comma = input.find(',');
         const auto option = input.substr(0, comma);
 
         if (option == "skip_marker") {
@@ -90,8 +90,8 @@ static bool parse_sanitizer_options(const char* options) {
         } else if (option == "verbose" || option == "quiet" || option == "trace") {
             // Log level — handled by hp::parse_log_level (substring match).
         } else if (!option.empty()) {
-            HP_ERR("heap-dumper-sanitizer: unknown option '%.*s'",
-                   static_cast<int>(option.size()), option.data());
+            HP_ERR("heap-dumper-sanitizer: unknown option '%.*s'", static_cast<int>(option.size()),
+                   option.data());
             return false;
         }
 
@@ -1082,12 +1082,15 @@ static void capture_path_from_dcmd(void* self) {
             bool printable = true;
             for (size_t i = 0; i < L; i++) {
                 unsigned char ch = (unsigned char)pathbuf[i];
-                if (ch < 0x20 || ch > 0x7e) { printable = false; break; }
+                if (ch < 0x20 || ch > 0x7e) {
+                    printable = false;
+                    break;
+                }
             }
             if (printable && pathbuf[0] == '/') {
                 strncpy(g_pending_path, pathbuf, sizeof(g_pending_path) - 1);
-                HP_INFO("heap-dumper-sanitizer: captured dump path from dcmd (+0x%zx): %s",
-                        o, g_pending_path);
+                HP_INFO("heap-dumper-sanitizer: captured dump path from dcmd (+0x%zx): %s", o,
+                        g_pending_path);
                 return;
             }
         }
@@ -1100,12 +1103,15 @@ static void capture_path_from_dcmd(void* self) {
         bool printable = true;
         for (size_t i = 0; i < L; i++) {
             unsigned char ch = (unsigned char)pathbuf[i];
-            if (ch < 0x20 || ch > 0x7e) { printable = false; break; }
+            if (ch < 0x20 || ch > 0x7e) {
+                printable = false;
+                break;
+            }
         }
         if (printable && pathbuf[0] == '/') {
             strncpy(g_pending_path, pathbuf, sizeof(g_pending_path) - 1);
-            HP_INFO("heap-dumper-sanitizer: captured dump path from dcmd obj (+0x%zx+8): %s",
-                    o, g_pending_path);
+            HP_INFO("heap-dumper-sanitizer: captured dump path from dcmd obj (+0x%zx+8): %s", o,
+                    g_pending_path);
             return;
         }
     }
@@ -1162,8 +1168,7 @@ static void complete_dump_session() {
                     "(%s); relying on in-stream sanitization only",
                     path, kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
         } else {
-            if (!g_sanitizer_config.no_verify_sweep)
-                verify_and_repair_dump_fd(ffd);
+            if (!g_sanitizer_config.no_verify_sweep) verify_and_repair_dump_fd(ffd);
             // Marker is prepended inline in the flush buffer before HEAP_DUMP_END;
             // no post-dump file splice needed.
         }
@@ -1253,20 +1258,24 @@ static void JNICALL replacement_flush(void* self) {
                 void* q = *(void**)((char*)self + o);
                 if (!ptr_plausible(q)) continue;
                 void* name = nullptr;
-                if (!safe_probe((const char*)q + 8, &name, sizeof(name)) || !ptr_plausible(name)) continue;
+                if (!safe_probe((const char*)q + 8, &name, sizeof(name)) || !ptr_plausible(name))
+                    continue;
                 char pbuf[1024];
                 size_t L = safe_read_cstr((const char*)name, pbuf, sizeof(pbuf));
                 if (L == SIZE_MAX || L == 0 || L >= 1024) continue;
                 bool printable = true;
                 for (size_t i = 0; i < L; i++) {
                     unsigned char ch = (unsigned char)pbuf[i];
-                    if (ch < 0x20 || ch > 0x7e) { printable = false; break; }
+                    if (ch < 0x20 || ch > 0x7e) {
+                        printable = false;
+                        break;
+                    }
                 }
                 if (!printable) continue;
                 if (access(pbuf, F_OK) != 0) continue;
                 strncpy(g_dump_path, pbuf, sizeof(g_dump_path) - 1);
-                HP_INFO("heap-dumper-sanitizer: captured dump path via field scan (+0x%zx): %s",
-                        o, g_dump_path);
+                HP_INFO("heap-dumper-sanitizer: captured dump path via field scan (+0x%zx): %s", o,
+                        g_dump_path);
                 break;
             }
         }
@@ -1286,13 +1295,11 @@ static void JNICALL replacement_flush(void* self) {
         // record, so any marker appended after it would never be seen.
         // We hold g_mutex and layout is L_OK here, so g_off_pos and g_buf_cap
         // are valid.  The buffer is at least 1 MB; 9+23 = 32 bytes always fits.
-        if (!g_sanitizer_config.skip_marker &&
-                g_layout.load(std::memory_order_relaxed) == L_OK &&
-                g_buf_cap >= MARKER_LEN + sizeof(kEndRec)) {
+        if (!g_sanitizer_config.skip_marker && g_layout.load(std::memory_order_relaxed) == L_OK &&
+            g_buf_cap >= MARKER_LEN + sizeof(kEndRec)) {
             memmove(buf + MARKER_LEN, buf, sizeof(kEndRec));
             memcpy(buf, MARKER_RECORD, MARKER_LEN);
             *(size_t*)((char*)self + g_off_pos) = MARKER_LEN + sizeof(kEndRec);
-            len = MARKER_LEN + sizeof(kEndRec);
             HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker before HEAP_DUMP_END");
         }
     }
@@ -1800,13 +1807,13 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnAttach(JavaVM* vm, char* options, void
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
     auto& exec_patch = g_ctx.patch_vtable(HEAPDUMP_DCMD_EXECUTE, (execute_fn_t)replacement_execute);
-    auto& p          = g_ctx.patch_vtable(VM_HEAP_DUMPER_DOIT,   (doit_fn_t)replacement_doit);
-    auto& fw_d0      = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_DELETING,
-                                          (file_writer_dtor_fn_t)replacement_fw_dtor_deleting);
-    auto& fw_d1      = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_COMPLETE,
-                                          (file_writer_dtor_fn_t)replacement_fw_dtor_complete);
-    g_orig_execute          = exec_patch.orig;
-    g_orig_doit             = p.orig;
+    auto& p = g_ctx.patch_vtable(VM_HEAP_DUMPER_DOIT, (doit_fn_t)replacement_doit);
+    auto& fw_d0 = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_DELETING,
+                                     (file_writer_dtor_fn_t)replacement_fw_dtor_deleting);
+    auto& fw_d1 = g_ctx.patch_vtable("libjvm", FILEWRITER_VTABLE, FILEWRITER_DTOR_COMPLETE,
+                                     (file_writer_dtor_fn_t)replacement_fw_dtor_complete);
+    g_orig_execute = exec_patch.orig;
+    g_orig_doit = p.orig;
     g_orig_fw_dtor_deleting = fw_d0.orig;
     g_orig_fw_dtor_complete = fw_d1.orig;
 
@@ -1818,8 +1825,8 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnAttach(JavaVM* vm, char* options, void
     }
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMDeath       = cb_vm_death;
-    cbs.ClassPrepare  = cb_class_prepare;
+    cbs.VMDeath = cb_vm_death;
+    cbs.ClassPrepare = cb_class_prepare;
     if (!hp::setup_events(g_jvmti, "heap-dumper-sanitizer", cbs,
                           {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
         return JNI_ERR;
