@@ -933,6 +933,31 @@ static void ensure_layout(void* self) {
     if (g_layout.load(std::memory_order_relaxed) != L_UNKNOWN) return;
     LayoutScan ls;
     if (!scan_layout(self, ls)) {
+        // In parallel mode the first flushes come from segment DumpWriters whose
+        // buffers contain raw heap-body bytes, not the HPROF file header.  Two
+        // simultaneously-live large buffers often make the content scan
+        // ambiguous (buf=-2).  We must not lock in L_BOGUS for a segment flush;
+        // instead check whether any candidate buffer starts with 'J' (0x4a),
+        // the HPROF magic — if none does this is a segment worker, so stay
+        // L_UNKNOWN and retry on the next flush (the main writer's header flush
+        // will be unambiguous).  Only mark L_BOGUS when the scan is inconclusive
+        // AND we are already on the main-writer header flush (buf[0]=='J' in at
+        // least one candidate), meaning no retry would help.
+        BufCand bufs[8];
+        int nb = collect_buf_cands(self, bufs, 8);
+        bool main_writer_present = false;
+        for (int i = 0; i < nb; i++) {
+            void* bp = *(void**)((char*)self + bufs[i].off);
+            uint8_t first = 0;
+            if (safe_probe(bp, &first, 1) && first == 0x4a) {
+                main_writer_present = true;
+                break;
+            }
+        }
+        if (!main_writer_present) {
+            // Segment worker flush — defer layout discovery.
+            return;
+        }
         g_layout.store(L_BOGUS, std::memory_order_relaxed);
         HP_ERR("heap-dumper-sanitizer: DumpWriter layout inconclusive "
                "(buf=%d size=%d posCand=%d) — blinding flushes for this JVM",
