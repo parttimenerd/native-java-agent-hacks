@@ -372,9 +372,9 @@ static void stop_drain_thread() {
 
 static bool init_jni(JNIEnv* env) {
     // Define TtyLogEvent on the bootstrap classloader using the embedded bytes.
-    jclass def =
-        env->DefineClass("TtyLogEvent", nullptr,
-                         reinterpret_cast<const jbyte*>(kTtyLogEventClass), kTtyLogEventClassLen);
+    jclass def = env->DefineClass("TtyLogEvent", nullptr,
+                                  reinterpret_cast<const jbyte*>(kTtyLogEventClass),
+                                  kTtyLogEventClassLen);
     if (def) {
         env->DeleteLocalRef(def);
     } else if (env->ExceptionCheck()) {
