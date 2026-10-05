@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <string_view>
 
 // JMM interface struct exported by libmanagement_ext:
 HP_CSYM(jmm_management_ext_interface, "jmm_interface_management_ext");
@@ -65,6 +66,41 @@ HP_MANGLE(FILEWRITER_DTOR_COMPLETE, "__ZN10FileWriterD1Ev"); // ~FileWriter() [c
 
 static hp::AgentContext g_ctx("heap-dumper-sanitizer");
 static jvmtiEnv* g_jvmti = nullptr;
+
+struct SanitizerConfig {
+    bool skip_marker       = false;
+    bool no_verify_sweep   = false;
+};
+static SanitizerConfig g_sanitizer_config;
+
+// Returns false on unknown or malformed options → Agent_OnLoad returns JNI_ERR.
+static bool parse_sanitizer_options(const char* options) {
+    if (!options || *options == '\0') return true;
+
+    std::string_view input{options};
+
+    while (!input.empty()) {
+        const auto comma  = input.find(',');
+        const auto option = input.substr(0, comma);
+
+        if (option == "skip_marker") {
+            g_sanitizer_config.skip_marker = true;
+        } else if (option == "no_verify_sweep") {
+            g_sanitizer_config.no_verify_sweep = true;
+        } else if (option == "verbose" || option == "quiet" || option == "trace") {
+            // Log level — handled by hp::parse_log_level (substring match).
+        } else if (!option.empty()) {
+            HP_ERR("heap-dumper-sanitizer: unknown option '%.*s'",
+                   static_cast<int>(option.size()), option.data());
+            return false;
+        }
+
+        if (comma == std::string_view::npos) break;
+        input.remove_prefix(comma + 1);
+    }
+
+    return true;
+}
 
 // Standalone patch for DumpWriter::flush — applied/reverted dynamically
 // inside replacement_doit, so cannot be owned by g_ctx.
@@ -1181,8 +1217,10 @@ static void complete_dump_session() {
                     "(%s); relying on in-stream sanitization only",
                     path, kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
         } else {
-            verify_and_repair_dump_fd(ffd);
-            splice_marker_into_fd(path, ffd);
+            if (!g_sanitizer_config.no_verify_sweep)
+                verify_and_repair_dump_fd(ffd);
+            if (!g_sanitizer_config.skip_marker)
+                splice_marker_into_fd(path, ffd);
         }
         close(ffd);
     }
@@ -1699,6 +1737,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_dump_session_active.store(false, std::memory_order_relaxed);
     g_mx_dumpheap_patch_installed.store(false, std::memory_order_relaxed);
     hp::g_log_level = hp::parse_log_level(options);
+    if (!parse_sanitizer_options(options)) return JNI_ERR;
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 
     auto& exec_patch = g_ctx.patch_vtable(HEAPDUMP_DCMD_EXECUTE, (execute_fn_t)replacement_execute);
