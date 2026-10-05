@@ -96,6 +96,9 @@ jobs:
       - name: Test allocation-tracker
         run: make -C allocation-tracker test
 
+      - name: Install hprof-analyzer (heap dump redaction check tool)
+        run: brew install parttimenerd/hprof-analyzer/hprof-analyzer
+
       - name: Run make check (all agents)
         run: make check
 
@@ -103,7 +106,7 @@ jobs:
         run: pip install pytest
 
       - name: Run pytest harness
-        run: pytest tests/test_agents.py -v
+        run: pytest tests/agents -v
 
       # math-live Playwright tests need a running server — skip in CI for now
       # To run locally: make -C math-live run  (in one terminal)
