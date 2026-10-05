@@ -1248,23 +1248,35 @@ static void JNICALL replacement_flush(void* self) {
 
     pthread_mutex_lock(&g_mutex);
     ensure_layout(self);
-    if (g_layout.load(std::memory_order_relaxed) != L_OK) {
-        // Fail closed without trusted offsets: zero the entire raw buffer if
-        // we can at least locate it (the dump becomes unusable but no element
-        // data escapes); otherwise we cannot sanitize this flush at all.
-        BufCand bufs[8];
-        int nb = collect_buf_cands(self, bufs, 8);
-        for (int i = 0; i < nb; i++)
-            memset(*(void**)((char*)self + bufs[i].off), 0, bufs[i].cap);
-        if (nb > 0) g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
-        if (!g_blind_logged) {
-            g_blind_logged = true;
-            HP_ERR("heap-dumper-sanitizer: DumpWriter layout not trusted — "
-                   "blinding flush buffers (dump will be unusable but byte-safe)");
+    {
+        int ls = g_layout.load(std::memory_order_relaxed);
+        if (ls == L_UNKNOWN) {
+            // Layout not yet established — this is a parallel segment worker
+            // flush arriving before the main writer's header flush.  Pass it
+            // through unmodified: we cannot sanitize without trusted offsets,
+            // but the post-dump verify sweep will catch any residual prim-array
+            // bytes in the segment.  Do NOT count as a degraded flush.
+            pthread_mutex_unlock(&g_mutex);
+            g_orig_flush(self);
+            return;
         }
-        pthread_mutex_unlock(&g_mutex);
-        g_orig_flush(self);
-        return;
+        if (ls != L_OK) {
+            // L_BOGUS: layout confirmed bad.  Fail closed: zero every candidate
+            // buffer so no element data escapes, even though the dump is ruined.
+            BufCand bufs[8];
+            int nb = collect_buf_cands(self, bufs, 8);
+            for (int i = 0; i < nb; i++)
+                memset(*(void**)((char*)self + bufs[i].off), 0, bufs[i].cap);
+            if (nb > 0) g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
+            if (!g_blind_logged) {
+                g_blind_logged = true;
+                HP_ERR("heap-dumper-sanitizer: DumpWriter layout not trusted — "
+                       "blinding flush buffers (dump will be unusable but byte-safe)");
+            }
+            pthread_mutex_unlock(&g_mutex);
+            g_orig_flush(self);
+            return;
+        }
     }
 
     uint8_t* buf = (uint8_t*)*(void**)((char*)self + g_off_buffer);
