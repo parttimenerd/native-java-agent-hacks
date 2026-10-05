@@ -80,6 +80,9 @@ static std::unordered_set<std::string> g_suppressed_classes;
 static std::unordered_set<std::string> g_suppressed_methods;
 
 static bool is_class_suppressed(const std::string& klass) {
+    // Must lock: java_allow() erases from this set on other threads; an unlocked
+    // concurrent find() walks torn hash buckets (observed SIGSEGV, toggle storm).
+    std::lock_guard<std::mutex> lk(g_mu);
     return g_suppressed_classes.count(klass) > 0;
 }
 
@@ -128,10 +131,17 @@ static void apply_class_suppression(JNIEnv* jni, jclass klass) {
         if (suppress_this) {
             void* method_ptr = jmethodid_to_method(mid);
             if (method_ptr) {
+                // Count only real transitions: repeated suppress() calls must not
+                // inflate the VMDeath tally (bits are idempotent).
+                auto* flags = reinterpret_cast<std::atomic<uint32_t>*>((char*)method_ptr + 0x30);
+                bool already = (flags->load(std::memory_order_relaxed) & NOT_COMPILABLE_BITS) ==
+                               NOT_COMPILABLE_BITS;
                 g_set_not_compilable(method_ptr, "jit-suppressor", -1, false);
-                g_suppressed_count.fetch_add(1, std::memory_order_relaxed);
-                HP_INFO("jit-suppressor: marked not-compilable %s (method_ptr=%p)",
-                        klass_name.c_str(), method_ptr);
+                if (!already) {
+                    g_suppressed_count.fetch_add(1, std::memory_order_relaxed);
+                    HP_INFO("jit-suppressor: marked not-compilable %s (method_ptr=%p)",
+                            klass_name.c_str(), method_ptr);
+                }
             }
         }
     }
@@ -188,8 +198,18 @@ static void apply_allow_by_name(JNIEnv* jni, const std::string& klass_name) {
 
 // ── Java native API ───────────────────────────────────────────────────────────
 
+// All entry points must reject null jstrings: GetStringUTFChars(nullptr) crashes
+// the JVM (SIGSEGV in jni_GetStringUTFChars — reproduced). Throw NPE instead.
+static bool null_check(JNIEnv* env, jstring s, const char* what) {
+    if (s) return false;
+    env->ThrowNew(env->FindClass("java/lang/NullPointerException"), what);
+    return true;
+}
+
 static void JNICALL java_suppress1(JNIEnv* env, jclass, jstring cls) {
+    if (null_check(env, cls, "classInternalName")) return;
     const char* c = env->GetStringUTFChars(cls, nullptr);
+    if (!c) return; // OOM pending
     std::string klass_name(c);
     env->ReleaseStringUTFChars(cls, c);
     {
@@ -201,8 +221,15 @@ static void JNICALL java_suppress1(JNIEnv* env, jclass, jstring cls) {
 }
 
 static void JNICALL java_suppress2(JNIEnv* env, jclass, jstring cls, jstring meth) {
+    if (null_check(env, cls, "classInternalName")) return;
+    if (null_check(env, meth, "methodName")) return;
     const char* c = env->GetStringUTFChars(cls, nullptr);
+    if (!c) return; // OOM pending
     const char* m = env->GetStringUTFChars(meth, nullptr);
+    if (!m) { // OOM pending
+        env->ReleaseStringUTFChars(cls, c);
+        return;
+    }
     std::string klass_name(c);
     std::string key = klass_name + "/" + std::string(m);
     env->ReleaseStringUTFChars(cls, c);
@@ -224,7 +251,9 @@ static void JNICALL java_suppress2(JNIEnv* env, jclass, jstring cls, jstring met
 }
 
 static void JNICALL java_allow(JNIEnv* env, jclass, jstring cls) {
+    if (null_check(env, cls, "classInternalName")) return;
     const char* c = env->GetStringUTFChars(cls, nullptr);
+    if (!c) return; // OOM pending
     std::string klass_name(c);
     env->ReleaseStringUTFChars(cls, c);
     {
@@ -244,7 +273,9 @@ static void JNICALL java_allow(JNIEnv* env, jclass, jstring cls) {
 }
 
 static jboolean JNICALL java_is_suppressed(JNIEnv* env, jclass, jstring cls) {
+    if (null_check(env, cls, "classInternalName")) return JNI_FALSE;
     const char* c = env->GetStringUTFChars(cls, nullptr);
+    if (!c) return JNI_FALSE; // OOM pending
     bool result;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -264,6 +295,9 @@ static const JNINativeMethod kMethods[] = {
      (void*)java_is_suppressed},
 };
 
+static hp::NativeRegistrar g_natives("LJitSuppressor;", kMethods,
+                                     (int)(sizeof(kMethods) / sizeof(kMethods[0])));
+
 // ── JVMTI callbacks ───────────────────────────────────────────────────────────
 
 static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass klass) {
@@ -275,10 +309,11 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass kla
     if (!klass_name.empty() && klass_name[0] == 'L') klass_name = klass_name.substr(1);
     if (!klass_name.empty() && klass_name.back() == ';') klass_name.pop_back();
 
-    // Check if this is JitSuppressor itself — register natives
+    // Check if this is JitSuppressor itself — register natives (checked helper:
+    // leaves no pending exception on failure, logs HP_ERR).
     if (klass_name == "JitSuppressor") {
         HP_INFO("jit-suppressor: registering JitSuppressor natives");
-        jni->RegisterNatives(klass, kMethods, sizeof(kMethods) / sizeof(kMethods[0]));
+        g_natives.on_class_prepare(g_jvmti, jni, klass);
         return;
     }
 

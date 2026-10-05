@@ -39,13 +39,23 @@
 #include <stdint.h>
 #include <string>
 #include <mutex>
+#include <atomic>
 #include <unordered_map>
 
 // ---------------------------------------------------------------------------
 // Per-thread vtable patches
 // ---------------------------------------------------------------------------
 static std::mutex g_hidden_lock;
-static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_hidden_threads;
+
+// Per-thread patch plus a global ref to the Java thread. The ref lets VMDeath
+// distinguish live threads (safe to revert) from dead-but-unmissed ones (the
+// JVM may already have freed the JavaThread object — writing the original
+// vptr back would be a use-after-free; GuardMalloc turns this into SIGSEGV).
+struct HiddenThread {
+    hp::InstanceVtablePatch* patch;
+    jobject jref;
+};
+static std::unordered_map<uintptr_t, HiddenThread> g_hidden_threads;
 
 static bool replacement_is_hidden(void* /*self*/) {
     return true;
@@ -63,6 +73,7 @@ static const hp::SlotSpec k_is_hidden_slot =
 // JVMTI helper: resolve jthread → native JavaThread*
 // ---------------------------------------------------------------------------
 static jvmtiEnv* g_jvmti = nullptr;
+static JavaVM* g_vm = nullptr;
 
 static void* get_native_thread(JNIEnv* jni, jthread thread) {
     jclass threadClass = jni->FindClass("java/lang/Thread");
@@ -80,7 +91,7 @@ static void* get_native_thread(JNIEnv* jni, jthread thread) {
 // ---------------------------------------------------------------------------
 // Core hide/show operations
 // ---------------------------------------------------------------------------
-static bool hide_thread(void* native_thread) {
+static bool hide_thread(JNIEnv* jni, void* native_thread, jthread thread) {
     if (!native_thread) return false;
     std::lock_guard<std::mutex> lock(g_hidden_lock);
 
@@ -92,12 +103,20 @@ static bool hide_thread(void* native_thread) {
         delete patch;
         return false;
     }
-    g_hidden_threads[key] = patch;
+    // Keep a global ref so VMDeath can ask JVMTI whether the thread is still
+    // alive before touching its native object (see on_vm_death).
+    jobject jref = jni ? jni->NewGlobalRef(thread) : nullptr;
+    if (jni && !jref) {
+        patch->revert();
+        delete patch;
+        return false;
+    }
+    g_hidden_threads[key] = {patch, jref};
     HP_INFO("thread %p hidden (vptr swapped)", native_thread);
     return true;
 }
 
-static bool show_thread(void* native_thread) {
+static bool show_thread(JNIEnv* jni, void* native_thread) {
     if (!native_thread) return false;
     std::lock_guard<std::mutex> lock(g_hidden_lock);
 
@@ -105,8 +124,9 @@ static bool show_thread(void* native_thread) {
     auto it = g_hidden_threads.find(key);
     if (it == g_hidden_threads.end()) return false;
 
-    it->second->revert();
-    delete it->second;
+    it->second.patch->revert();
+    delete it->second.patch;
+    if (jni && it->second.jref) jni->DeleteGlobalRef(it->second.jref);
     g_hidden_threads.erase(it);
     HP_INFO("thread %p shown (vptr restored)", native_thread);
     return true;
@@ -123,7 +143,7 @@ static void JNICALL java_hide_current_thread(JNIEnv* jni, jclass /*cls*/) {
         HP_ERR("could not get native thread for current thread");
         return;
     }
-    hide_thread(native);
+    hide_thread(jni, native, current);
     jni->DeleteLocalRef(current);
 }
 
@@ -132,7 +152,7 @@ static void JNICALL java_show_current_thread(JNIEnv* jni, jclass /*cls*/) {
     if (g_jvmti->GetCurrentThread(&current) != JVMTI_ERROR_NONE) return;
     void* native = get_native_thread(jni, current);
     if (!native) return;
-    show_thread(native);
+    show_thread(jni, native);
     jni->DeleteLocalRef(current);
 }
 
@@ -186,29 +206,88 @@ static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread th
         void* native = get_native_thread(jni, thread);
         if (native) {
             HP_INFO("auto-hiding thread '%s' @ %p", g_target_thread_name, native);
-            hide_thread(native);
+            hide_thread(jni, native, thread);
         }
     }
 }
 
+// A hidden thread that exits without being shown again leaves its entry in
+// g_hidden_threads pointing at a JavaThread object the JVM frees on exit.
+// Without this unhide hook, the VMDeath revert would write the original vptr
+// into freed memory (GuardMalloc turns this into a deterministic SIGSEGV in
+// hp::InstanceVtablePatch::revert), and a later thread allocated at the same
+// address would be reported hidden without ever being patched. eetop is still
+// populated when ThreadEnd fires (the JavaThread is detached after the event).
+static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread thread) {
+    void* native = get_native_thread(jni, thread);
+    if (native) show_thread(jni, native);
+}
+
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
-    std::lock_guard<std::mutex> lock(g_hidden_lock);
-    for (auto& [key, patch] : g_hidden_threads) {
-        patch->revert();
-        delete patch;
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
+
+    // GetThreadInfo cannot be used as a liveness probe here: on SapMachine 25
+    // it returns JVMTI_ERROR_NONE for terminated threads when the Thread oop
+    // is still valid (jvmtiEnv.cpp "We have a valid thread_oop so we can
+    // return some thread info"). Thread.eetop is likewise unreliable: it is
+    // not zeroed promptly, so a terminated thread's eetop can still carry the
+    // address of the (already freed) JavaThread. GetThreadState is reliable:
+    // a terminated thread yields JVMTI_ERROR_THREAD_NOT_ALIVE or state
+    // JVMTI_THREAD_STATE_TERMINATED via the oop fallback path.
+    JNIEnv* vmd_jni = nullptr;
+    JavaVM* vm = g_vm;
+    if (vm && vm->GetEnv((void**)&vmd_jni, JNI_VERSION_1_2) != JNI_OK) vmd_jni = nullptr;
+
+    size_t reverted = 0, skipped_dead = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_hidden_lock);
+        for (auto& [key, e] : g_hidden_threads) {
+            // ThreadEnd is not guaranteed to fire for threads that exit while
+            // the VM is already shutting down (or when scheduling is heavily
+            // perturbed). If it didn't, the JVM may have freed the JavaThread
+            // object already; reverting would write the original vptr into
+            // freed memory (use-after-free — GuardMalloc turns it into
+            // SIGSEGV). Only revert when the thread is provably still alive.
+            bool alive = false;
+            if (e.jref) {
+                jint tstate = 0;
+                jvmtiError serr = g_jvmti->GetThreadState((jthread)e.jref, &tstate);
+                if (serr == JVMTI_ERROR_NONE) alive = (tstate & JVMTI_THREAD_STATE_TERMINATED) == 0;
+            }
+            if (alive) {
+                e.patch->revert();
+                ++reverted;
+            } else {
+                // Dead thread, object possibly freed: never write the vptr.
+                // The destructor would revert() again via RAII, so disarm the
+                // vptr write with abandon() first (it only frees our copy).
+                e.patch->abandon();
+                ++skipped_dead;
+            }
+            delete e.patch;
+            if (e.jref && vmd_jni) vmd_jni->DeleteGlobalRef(e.jref);
+        }
+        g_hidden_threads.clear();
     }
-    g_hidden_threads.clear();
-    HP_INFO("VMDeath — all vtables restored");
+    HP_INFO("VMDeath — %zu vtable(s) restored, %zu dead-thread patch copie(s) freed", reverted,
+            skipped_dead);
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
+    g_vm = vm;
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
         HP_ERR("GetEnv failed");
         return JNI_ERR;
     }
 
-    if (options && options[0] && !strstr(options, "quiet") && !strstr(options, "verbose")) {
+    // The whole options string is the target thread name — unless it is exactly
+    // a log-level keyword. Whole-word match (not strstr) so a name that merely
+    // *contains* "quiet"/"verbose"/"trace" is still honoured, not dropped.
+    if (options && options[0] && !hp::is_log_keyword(options)) {
         g_target_thread_name = strdup(options);
         HP_INFO("will auto-hide thread named '%s'", options);
     }
@@ -221,8 +300,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     cbs.VMDeath = on_vm_death;
     cbs.ClassPrepare = on_class_prepare;
     cbs.ThreadStart = on_thread_start;
-    if (!hp::setup_events(g_jvmti, "thread-hider", cbs,
-                          {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+    cbs.ThreadEnd = on_thread_end;
+    if (!hp::setup_events(
+            g_jvmti, "thread-hider", cbs,
+            {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE, JVMTI_EVENT_THREAD_END}))
         return JNI_ERR;
     if (g_target_thread_name &&
         !hp::enable_events(g_jvmti, "thread-hider", {JVMTI_EVENT_THREAD_START}))

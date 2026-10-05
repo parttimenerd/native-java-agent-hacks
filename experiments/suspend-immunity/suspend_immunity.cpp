@@ -57,14 +57,19 @@ static void replacement_do_thread(void* self, Thread* thread) {
 
 // ── JNI bridge ───────────────────────────────────────────────────────────────
 
-static void JNICALL n_make_immune(JNIEnv* env, jclass /*cls*/, jthread t) {
+static uintptr_t eetop_of(JNIEnv* env, jthread t) {
     jclass tc = env->GetObjectClass(t);
     jfieldID fid = env->GetFieldID(tc, "eetop", "J"); // sanctioned field-name access
     if (!fid) {
         HP_ERR("suspend-immunity: eetop field not found");
-        return;
+        return 0;
     }
-    uintptr_t eetop = (uintptr_t)env->GetLongField(t, fid);
+    return (uintptr_t)env->GetLongField(t, fid);
+}
+
+static void JNICALL n_make_immune(JNIEnv* env, jclass /*cls*/, jthread t) {
+    uintptr_t eetop = eetop_of(env, t);
+    if (!eetop) return;
     g_immune.store(eetop, std::memory_order_release);
     HP_INFO("suspend-immunity: thread %p is now immune to JVMTI suspension", (void*)eetop);
 }
@@ -98,7 +103,24 @@ static void JNICALL cb_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
     g_natives.on_class_prepare(jvmti, jni, klass);
 }
 
+// JVMTI ThreadEnd fires on the dying thread, while its JavaThread is still
+// alive and before the CHeap JavaThread* becomes reusable.  If that JavaThread*
+// is our immune target, drop the stored pointer now: otherwise g_immune goes
+// stale and a later thread whose JavaThread recycles the freed address would
+// be spuriously immune (observed in testing: ~0.4-0.5% of churned threads).
+static void JNICALL cb_thread_end(jvmtiEnv*, JNIEnv* jni, jthread thread) {
+    uintptr_t cur = g_immune.load(std::memory_order_acquire);
+    if (cur && eetop_of(jni, thread) == cur) {
+        g_immune.store(0, std::memory_order_release);
+        HP_INFO("suspend-immunity: immune thread %p died — immunity cleared", (void*)cur);
+    }
+}
+
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
     g_immune.store(0, std::memory_order_release);
     g_patch.revert();
     HP_INFO("suspend-immunity: patch reverted on VMDeath (%lu blocked, %lu forwarded)",
@@ -171,8 +193,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
     cbs.ClassPrepare = cb_class_prepare;
-    if (!hp::setup_events(g_jvmti, "suspend-immunity", cbs,
-                          {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+    cbs.ThreadEnd = cb_thread_end;
+    if (!hp::setup_events(
+            g_jvmti, "suspend-immunity", cbs,
+            {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE, JVMTI_EVENT_THREAD_END}))
         return JNI_ERR;
 
     HP_INFO(

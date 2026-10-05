@@ -3,7 +3,7 @@ import java.lang.management.*;
 public class Demo {
     public static void main(String[] args) throws Exception {
         System.out.println("thread-dump-spy demo");
-        System.out.println("Patches VM_ThreadDump::doit (slot 0)");
+        System.out.println("Patches doit() on VM_ThreadDump, VM_PrintThreads, VM_FindDeadlocks");
         System.out.println("Every thread dump — jstack, jcmd Thread.print, ThreadMXBean — is logged.");
         System.out.println();
 
@@ -33,7 +33,8 @@ public class Demo {
         System.out.println("  jcmd output: " + lineCount + " lines");
         System.out.println();
 
-        System.out.println("Check stderr for [thread-dump-spy] logs — should show 3 doit() intercepts.");
+        System.out.println("Check stderr for [thread-dump-spy] logs: VM_ThreadDump hits from the");
+        System.out.println("ThreadMXBean dumps, VM_PrintThreads + VM_FindDeadlocks hits from jcmd.");
         System.out.println("(ThreadMXBean.getThreadInfo with stack depth < max may not go through VM_ThreadDump)");
         System.out.println("Demo done.");
     }

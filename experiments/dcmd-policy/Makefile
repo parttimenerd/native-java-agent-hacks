@@ -37,4 +37,5 @@ check: $(TARGETS)
 	  || { cat $(HP_TMP).main.out $(HP_TMP).jfr.out; echo "FAIL: dcmd-policy"; exit 1; }
 
 clean:
-	rm -f libdcmd_policy.$(LIB_EXT) Demo*.class /tmp/dcmd_policy_main.txt /tmp/dcmd_policy_jfr.txt /tmp/hp-dcmd-policy.*
+	rm -f libdcmd_policy.$(LIB_EXT) Demo*.class /tmp/dcmd_policy_main.txt /tmp/dcmd_policy_jfr.txt /tmp/dcmd-policy-demo.hprof /tmp/dcmd-policy-demo-threads.txt /tmp/dcmd-policy-demo.jfr /tmp/dcmd-policy-demo-rec.jfr /tmp/dcmd-policy-demo-rec2.jfr /tmp/hp-dcmd-policy.*
+	rm -f hotspot-pid-*.jfr

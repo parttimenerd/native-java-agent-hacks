@@ -74,13 +74,23 @@ static const char* random_name() {
 // ---------------------------------------------------------------------------
 
 static std::mutex g_lock;
-static std::unordered_map<uintptr_t, hp::InstanceVtablePatch*> g_patched;
+
+// Per-thread patch plus a global ref to the Java thread. The ref lets VMDeath
+// tell live threads (safe to revert) from dead ones whose ThreadEnd event was
+// missed (JVM may have freed the JavaThread already — reverting would write
+// into freed memory; GuardMalloc turns that into a SIGSEGV).
+struct PatchedThread {
+    hp::InstanceVtablePatch* patch;
+    jobject jref;
+};
+static std::unordered_map<uintptr_t, PatchedThread> g_patched;
 
 static const char* replacement_name(void* /*self*/) {
     return random_name();
 }
 
 static jvmtiEnv* g_jvmti = nullptr;
+static JavaVM* g_vm = nullptr;
 
 // JNI cache for Thread.name field
 static jfieldID g_name_field = nullptr;
@@ -119,7 +129,13 @@ static void patch_thread(JNIEnv* jni, jthread thread, void* native, const char* 
         HP_ERR("failed to patch thread '%s'", java_name);
         return;
     }
-    g_patched[key] = p;
+    jobject jref = jni ? jni->NewGlobalRef(thread) : nullptr;
+    if (jni && !jref) {
+        p->revert();
+        delete p;
+        return;
+    }
+    g_patched[key] = {p, jref};
 
     // Also update the Java-side name field
     const char* rname = random_name();
@@ -128,13 +144,14 @@ static void patch_thread(JNIEnv* jni, jthread thread, void* native, const char* 
     HP_INFO("patched '%s' → '%s' @ %p", java_name, rname, native);
 }
 
-static void unpatch_thread(void* native) {
+static void unpatch_thread(JNIEnv* jni, void* native) {
     std::lock_guard<std::mutex> lk(g_lock);
     uintptr_t key = (uintptr_t)native;
     auto it = g_patched.find(key);
     if (it == g_patched.end()) return;
-    it->second->revert();
-    delete it->second;
+    it->second.patch->revert();
+    delete it->second.patch;
+    if (jni && it->second.jref) jni->DeleteGlobalRef(it->second.jref);
     g_patched.erase(it);
 }
 
@@ -163,7 +180,7 @@ static void JNICALL on_thread_start(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread th
 
 static void JNICALL on_thread_end(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread thread) {
     void* native = get_native_thread(jni, thread);
-    if (native) unpatch_thread(native);
+    if (native) unpatch_thread(jni, native);
 }
 
 static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* jni, jthread /*thread*/) {
@@ -195,17 +212,41 @@ static std::atomic<bool> g_cleaned{false};
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
     // Runs from VMDeath and again from Agent_OnUnload — do the work once.
     if (g_cleaned.exchange(true)) return;
-    size_t restored = 0;
+
+    JNIEnv* jni = nullptr;
+    if (g_vm && g_vm->GetEnv((void**)&jni, JNI_VERSION_1_2) != JNI_OK) jni = nullptr;
+
+    size_t reverted = 0, abandoned_dead = 0;
     {
         std::lock_guard<std::mutex> lk(g_lock);
-        for (auto& [key, p] : g_patched) {
-            p->revert();
-            delete p; // InstanceVtablePatch dtor frees the fake vtable copy
-            ++restored;
+        for (auto& [key, e] : g_patched) {
+            // ThreadEnd is not guaranteed to fire for threads exiting during VM
+            // shutdown; the JVM may then have freed the JavaThread already.
+            // GetThreadInfo/eetop are unreliable liveness probes here (see
+            // thread-hider); GetThreadState distinguishes terminated threads.
+            bool alive = false;
+            if (e.jref) {
+                jint tstate = 0;
+                if (g_jvmti->GetThreadState((jthread)e.jref, &tstate) == JVMTI_ERROR_NONE)
+                    alive = (tstate & JVMTI_THREAD_STATE_TERMINATED) == 0;
+            }
+            if (alive) {
+                e.patch->revert();
+                ++reverted;
+            } else {
+                // Never write the vptr of a possibly-freed JavaThread; abandon
+                // disarms the destructor's RAII revert so only our copy is freed.
+                e.patch->abandon();
+                ++abandoned_dead;
+            }
+            delete e.patch; // dtor frees the fake vtable copy
+            if (jni && e.jref) jni->DeleteGlobalRef(e.jref);
         }
         g_patched.clear();
     }
-    HP_INFO("thread-namer: %zu instance vtable(s) restored on VMDeath", restored);
+    HP_INFO(
+        "thread-namer: %zu instance vtable(s) restored, %zu dead-thread copie(s) freed on VMDeath",
+        reverted, abandoned_dead);
 }
 
 // ---------------------------------------------------------------------------
@@ -214,10 +255,14 @@ static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*jni*/) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
+    g_vm = vm;
     srand((unsigned)time(nullptr));
 
-    if (options && options[0] && !strstr(options, "quiet") && !strstr(options, "verbose"))
-        g_target = strdup(options);
+    // The whole options string is the target thread name — unless it is exactly
+    // a log-level keyword. Match those as whole words (not strstr): a target
+    // name that merely *contains* "quiet"/"verbose"/"trace" (e.g. "quiet-worker")
+    // must still be honoured, not silently dropped.
+    if (options && options[0] && !hp::is_log_keyword(options)) g_target = strdup(options);
 
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
         HP_ERR("thread-namer: GetEnv(JVMTI) failed");

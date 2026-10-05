@@ -10,7 +10,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>Register callbacks that fire when heap usage crosses a configurable
  * watermark after a GC.  Each hook independently controls:
  * <ul>
- *   <li>threshold — fraction of max heap that triggers it (e.g. {@code 0.8} = 80 %)
+ *   <li>threshold — fraction of the <i>committed</i> heap measured right after
+ *       a GC (used/capacity, e.g. {@code 0.8} = 80 %). The denominator is the
+ *       committed size, not {@code -Xmx}: with a small {@code -Xms} relative to
+ *       {@code -Xmx}, high thresholds may fire at a small fraction of max heap.
+ *       Pin {@code -Xms=-Xmx} if committed and max should coincide.
  *   <li>fullGcFirst — optionally run a full GC and re-check before calling back
  *   <li>cooldown — minimum seconds between consecutive firings of this hook
  * </ul>
@@ -36,7 +40,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * visible regardless of the application class loader.
  *
  * <p><b>Thread safety:</b> all public methods are thread-safe.
- * Callbacks run on a JVM-internal thread — keep them short and non-blocking.
+ * Callbacks run on a dedicated agent worker thread (never on the VMThread),
+ * may allocate freely, but still serialize watermark dispatch — keep them
+ * reasonably short.
  */
 public final class HeapWatermark {
 

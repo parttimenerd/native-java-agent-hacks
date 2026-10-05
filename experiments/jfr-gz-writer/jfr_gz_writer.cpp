@@ -130,15 +130,40 @@ static bool fd_to_path(int fd, char* buf, size_t buflen) {
 // ── Parse a value= option (comma or NUL terminated) ──────────────────────────
 
 static bool parse_option(const char* options, const char* key, char* out, size_t outlen) {
-    const char* p = strstr(options, key);
-    if (!p) return false;
-    p += strlen(key);
-    const char* end = strchr(p, ',');
-    size_t len = end ? (size_t)(end - p) : strlen(p);
-    if (len == 0 || len >= outlen) return false;
-    memcpy(out, p, len);
-    out[len] = '\0';
-    return true;
+    // Match the key only at a token boundary (start of string or just after a
+    // comma). A bare strstr would also match a key embedded in another option's
+    // value (e.g. the path "output=/tmp/level=3/x" would make "level=" misfire).
+    const size_t klen = strlen(key);
+    for (const char* p = options; *p; ++p) {
+        const bool at_boundary = (p == options) || (p[-1] == ',');
+        if (at_boundary && strncmp(p, key, klen) == 0) {
+            const char* v = p + klen;
+            const char* end = strchr(v, ',');
+            size_t len = end ? (size_t)(end - v) : strlen(v);
+            if (len == 0 || len >= outlen) return false;
+            memcpy(out, v, len);
+            out[len] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when a comma-separated option string contains an exact `key=value` token
+// (key matched at a token boundary, value extending to the next comma or NUL).
+// Used for enum-style options so a value embedded in another option (e.g. a
+// path) cannot misfire the way a bare strstr would.
+static bool has_token(const char* options, const char* key, const char* value) {
+    const size_t klen = strlen(key);
+    const size_t vlen = strlen(value);
+    for (const char* p = options; *p; ++p) {
+        const bool at_boundary = (p == options) || (p[-1] == ',');
+        if (at_boundary && strncmp(p, key, klen) == 0 && strncmp(p + klen, value, vlen) == 0 &&
+            (p[klen + vlen] == ',' || p[klen + vlen] == '\0')) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ── Compressor task queue ─────────────────────────────────────────────────────
@@ -842,13 +867,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
             HP_INFO("jfr-gz-writer: output = %s", g_output_path);
         }
 
-        if (strstr(options, "compress=zstdmax"))
+        if (has_token(options, "compress=", "zstdmax"))
             g_compress = Compress::ZSTDMAX;
-        else if (strstr(options, "compress=zstd"))
+        else if (has_token(options, "compress=", "zstd"))
             g_compress = Compress::ZSTD;
-        else if (strstr(options, "compress=gz9"))
+        else if (has_token(options, "compress=", "gz9"))
             g_compress = Compress::GZ9;
-        else if (strstr(options, "compress=gz"))
+        else if (has_token(options, "compress=", "gz"))
             g_compress = Compress::GZ;
 
         if (parse_option(options, "level=", val, sizeof(val))) {

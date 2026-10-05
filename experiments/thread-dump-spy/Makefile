@@ -12,12 +12,15 @@ Demo.class: Demo.java
 	javac Demo.java
 
 test: libthread_dump_spy.$(LIB_EXT) Demo.class
-	@echo "=== thread-dump-spy: VM_ThreadDump::doit vtable patch ==="
+	@echo "=== thread-dump-spy: concrete-op doit vtable patches ==="
 	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/libthread_dump_spy.$(LIB_EXT) -cp . Demo 2>&1); \
+	rca() { printf '%s\n' "$$output" | grep -Eq "$$1" || { echo "MISS: $$1"; exit 1; }; }; \
 	printf '%s\n' "$$output" | head -60; \
-	printf '%s\n' "$$output" | grep -q 'VM_ThreadDump::doit patched at slot 0'; \
-	printf '%s\n' "$$output" | grep -Eq 'VM_ThreadDump::doit\(\) #[0-9]+'; \
-	printf '%s\n' "$$output" | grep -q 'Demo done.'
+	rca 'patched doit\(\) on 3 concrete op classes'; \
+	rca 'VM_ThreadDump::doit\(\) #[0-9]+'; \
+	rca 'VM_PrintThreads::doit\(\) #[0-9]+'; \
+	rca 'VM_FindDeadlocks::doit\(\) #[0-9]+'; \
+	rca 'Demo done.'
 
 check: test
 	@echo "PASS: thread-dump-spy"

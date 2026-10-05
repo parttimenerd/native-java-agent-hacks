@@ -1,9 +1,16 @@
 /*
  * thread-dump-spy — 🎓 educational vtable hack
  *
- * Patches VM_ThreadDump::doit() (slot 0) — the safepoint-executed method
- * that snapshots every thread's stack, locks, and state into a
- * ThreadDumpResult structure.
+ * Patches doit() on the three concrete safepoint op classes that carry out
+ * thread dumps on modern JDKs:
+ *
+ *   VM_ThreadDump     — ThreadMXBean.dumpAllThreads (management path)
+ *   VM_PrintThreads   — jcmd Thread.print / jstack / SIGQUIT text dump
+ *   VM_FindDeadlocks  — deadlock scan appended by Thread.print -l / ThreadMXBean
+ *
+ * Patching only VM_ThreadDump (as this agent used to) is silently inert for
+ * jcmd/jstack on JDK ≥ 24: ThreadDumpDCmd executes VM_PrintThreads +
+ * VM_FindDeadlocks instead, each dispatched through its own concrete vtable.
  *
  * Category: 🎓 Educational
  */
@@ -20,28 +27,37 @@
 using doit_fn_t = void (*)(void* self);
 
 static hp::AgentContext g_ctx("thread-dump-spy");
-static doit_fn_t g_orig = nullptr;
 static std::atomic<int> g_count{0};
 
 // Lock-free reporting: doit() runs on the VM thread *at a safepoint* — a
 // stopped Java thread may hold the stdio lock, so fprintf() here can
 // deadlock the VM.  snprintf into a stack buffer + bare write() owns no
 // locks (same idiom as safepoint-logger).
-static void spy_note(int n, const char* phase) {
+static void spy_note(int n, const char* cls, const char* phase) {
     char buf[160];
     int len =
-        std::snprintf(buf, sizeof(buf),
-                      "thread-dump-spy: VM_ThreadDump::doit() #%d — thread dump %s\n", n, phase);
+        std::snprintf(buf, sizeof(buf), "thread-dump-spy: %s::doit() #%d — %s\n", cls, n, phase);
     if (len > 0)
         write(STDERR_FILENO, buf, (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1);
 }
 
-static void replacement_doit(void* self) {
-    int n = g_count.fetch_add(1) + 1;
-    spy_note(n, "executing at safepoint");
-    g_orig(self);
-    spy_note(n, "snapshot complete");
-}
+// One hook per concrete op class: a shared hook cannot know which original
+// to forward to.
+static doit_fn_t g_orig_thread_dump = nullptr;
+static doit_fn_t g_orig_print_threads = nullptr;
+static doit_fn_t g_orig_find_deadlocks = nullptr;
+
+#define HP_SPY_HOOK(NAME, ORIG, CLS)                                                               \
+    static void NAME(void* self) {                                                                 \
+        int n = g_count.fetch_add(1) + 1;                                                          \
+        spy_note(n, CLS, "executing at safepoint");                                                \
+        if (ORIG) ORIG(self);                                                                      \
+        spy_note(n, CLS, "snapshot complete");                                                     \
+    }
+
+HP_SPY_HOOK(repl_thread_dump, g_orig_thread_dump, "VM_ThreadDump")
+HP_SPY_HOOK(repl_print_threads, g_orig_print_threads, "VM_PrintThreads")
+HP_SPY_HOOK(repl_find_deadlocks, g_orig_find_deadlocks, "VM_FindDeadlocks")
 
 static std::atomic<bool> g_cleaned{false};
 
@@ -61,23 +77,27 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    int slot = hp::find_vtable_slot(VM_THREADDUMP_DOIT);
-    if (slot < 0) {
-        HP_ERR("thread-dump-spy: slot resolution failed");
+    auto& p1 = g_ctx.patch_vtable<doit_fn_t>(VM_THREADDUMP_DOIT, repl_thread_dump);
+    if (p1.is_active()) g_orig_thread_dump = p1.orig;
+    auto& p2 = g_ctx.patch_vtable<doit_fn_t>(VM_PRINTTHREADS_DOIT, repl_print_threads);
+    if (p2.is_active()) g_orig_print_threads = p2.orig;
+    auto& p3 = g_ctx.patch_vtable<doit_fn_t>(VM_FINDDEADLOCKS_DOIT, repl_find_deadlocks);
+    if (p3.is_active()) g_orig_find_deadlocks = p3.orig;
+    int patched = (p1.is_active() ? 1 : 0) + (p2.is_active() ? 1 : 0) + (p3.is_active() ? 1 : 0);
+    if (patched == 0) {
+        HP_ERR("thread-dump-spy: no dump op vtable could be patched");
+        g_ctx.shutdown(); // nothing should stay partially armed
         return JNI_ERR;
     }
-    auto& p = g_ctx.patch_vtable<doit_fn_t>(VM_THREADDUMP_DOIT, replacement_doit);
-    if (!g_ctx.ok()) {
-        HP_ERR("thread-dump-spy: vtable patch failed");
-        return JNI_ERR;
-    }
-    g_orig = p.orig;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
     if (!hp::setup_events(jvmti, "thread-dump-spy", cbs, {JVMTI_EVENT_VM_DEATH})) return JNI_ERR;
 
-    HP_INFO("thread-dump-spy: VM_ThreadDump::doit patched at slot %d", slot);
+    HP_INFO("thread-dump-spy: patched doit() on %d concrete op classes "
+            "(VM_ThreadDump %s, VM_PrintThreads %s, VM_FindDeadlocks %s)",
+            patched, p1.is_active() ? "✓" : "✗", p2.is_active() ? "✓" : "✗",
+            p3.is_active() ? "✓" : "✗");
     HP_INFO("thread-dump-spy: jstack, jcmd Thread.print, and ThreadMXBean.dumpAllThreads all "
             "monitored");
     return JNI_OK;

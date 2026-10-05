@@ -22,40 +22,14 @@
  *     or the JIT compiled path needs separate patching via the RuntimeStub blob).
  *
  *   Mode 1 — JVMTI Exception event + in-place klass surgery:
- *     Registers for JVMTI_EVENT_EXCEPTION. In the callback, if the thrown exception
- *     is a NullPointerException, we mutate the exception object's klass in-place to
- *     make it appear as an IllegalStateException. This works for ALL NPEs.
- *
- *     How it works:
- *       JVMTI fires the Exception event before any handlers are searched. The
- *       callback receives the exception as a jobject. We reach past JNI to the
- *       raw OOP address and overwrite the narrow-klass field in the mark word.
- *
- *       The challenge: calling env->ThrowNew() inside the Exception callback causes
- *       a JVM fatal error. The JVM uses EXCEPTION_MARK inside post_exception_throw()
- *       (jvmtiExport.cpp) to allow the stack-walk code to throw/catch internal
- *       exceptions. EXCEPTION_MARK's destructor asserts no pending exception when
- *       the scope exits — but our ThrowNew leaves a pending exception, which trips
- *       that assertion and aborts the VM.
- *
- *       Solution: instead of setting a new pending exception, we mutate the existing
- *       exception OOP in-place. On JDK 25 with compact object headers, the Java object
- *       layout is: [markWord(8B)][fields...]. The markWord encodes the narrow klass in
- *       bits [63:44] (klass_shift=44, determined empirically). We:
- *         1. At VMInit, create a dummy ISE to capture its narrow-klass bits.
- *         2. In the callback, get the raw OOP address of the NPE via JNI handle
- *            internals (JNIHandles::resolve). Since we are in an agent and can't
- *            call JVM internal APIs directly, we use env->GetDirectBufferAddress()
- *            trick: wrap the OOP address in a direct ByteBuffer — but that's complex.
- *            Instead we use Unsafe via JNI to read and write the markWord at offset 0.
- *         3. Replace bits [63:44] of the markWord with ISE's narrow-klass bits.
- *         4. The Handle in jvmtiExport.cpp still points to the same OOP, but now
- *            that OOP has ISE's klass → it propagates as ISE.
- *         5. Also update the detailMessage field to our custom message.
- *
- *       NPE and ISE both extend RuntimeException → Exception → Throwable and have
- *       identical instance field layouts (inherited from Throwable), so klass surgery
- *       is safe: no field offset or size mismatch.
+ *     Registers for JVMTI_EVENT_EXCEPTION. When the thrown exception is a
+ *     NullPointerException, the callback rewrites the narrowKlass bits in the
+ *     exception object's markWord, so the same object propagates as an
+ *     IllegalStateException. Works regardless of compilation tier; a catch
+ *     must live in a *caller* frame to translate cleanly (see README Notes
+ *     for the same-frame dispatch limit). Full mechanistic details — markWord
+ *     layout, the fail-closed layout guard, and why ThrowNew cannot be used
+ *     inside the callback — are documented at the mode-1 section below.
  *
  *   Mode 2 — Suppress (interpreter only, -Xint):
  *     Redirects the NPE entry to TemplateInterpreter::_remove_activation_entry,
@@ -176,11 +150,12 @@ static void uninstall_stub_swap() {
 //   Dereferencing `(uintptr_t*)jobject` gives the OOP pointer (Java object address).
 //   Global refs have TypeTag::global = 0b10; mask off bits[1:0] first.
 //
-// Java object header layout on JDK 25 with compact object headers (aarch64):
+// Java object header layout on JDK 25 with compact object headers (JEP 450,
+// see markWord.hpp: klass:22 | hash:31 | unused_gap:4 | age:4 | self-fwd:1 | lock:2):
 //   - Offset 0: 64-bit markWord
-//   - narrow klass stored in markWord bits [63:44]  (klass_shift = 44, empirically
-//     confirmed: NPE markWord = 0x001ea40000000001, ISE = 0x0100340000000001)
-//   - mask = 0xFFFFF00000000000ULL
+//   - narrow klass stored in markWord bits [63:42]  (klass_bits = 22, klass_shift = 42;
+//     live: NPE markWord = 0x001ea40000000001, ISE = 0x01000c0000000001)
+//   - mask = 0xFFFFFC0000000000ULL
 //   - Replace: (markWord & ~mask) | (ise_klass_bits & mask)
 //
 // NPE and ISE share the same Throwable field layout (both extend RuntimeException),
@@ -189,9 +164,18 @@ static void uninstall_stub_swap() {
 
 #if NPE_MODE == 1
 
-static const uint64_t KLASS_MASK = 0xFFFFF00000000000ULL;
+// KLASS_MASK selects the 22-bit narrowKlass field of the compact-header
+// markWord (bits [63:42], klass_shift = 42 per markWord.hpp, JEP 450).
+// A previous version used 0xFFFFF00000000000 (bits [63:44], shift 44), which
+// silently dropped narrowKlass bits [43:42]. On builds where the NPE and ISE
+// narrowKlass ids differ in those bits, the mutated oop ended up with a
+// garbage klass and the JVM died with SIGSEGV in
+// LinkResolver::runtime_resolve_virtual_method. It only ever worked on builds
+// where both ids happened to agree in bits [43:42].
+static const uint64_t KLASS_MASK = 0xFFFFFC0000000000ULL;
 
 static jclass g_npe_class = nullptr;
+static uint64_t g_npe_klass_bits = 0; // NPE narrow-klass bits (fail-closed check)
 static uint64_t g_ise_klass_bits = 0; // ISE narrow-klass bits (already positioned in mask area)
 
 // Resolve a local or global jobject to the raw OOP pointer (Java object address).
@@ -210,6 +194,17 @@ static void mutate_klass_to_ise(jobject exc_obj) {
 
     volatile uint64_t* markword_ptr = (volatile uint64_t*)oop;
     uint64_t old_mark = *markword_ptr;
+    // Fail-closed: mutate only when the object's narrowKlass bits are exactly
+    // the NPE bits captured at VMInit. Any markWord layout drift turns the
+    // surgery into a logged no-op (the NPE propagates untranslated) instead
+    // of writing a corrupt object header (repo rule 7).
+    if (!g_npe_klass_bits || (old_mark & KLASS_MASK) != g_npe_klass_bits) {
+        fprintf(stderr,
+                "npe_hijack: markWord layout mismatch (klass bits 0x%016llx != cached NPE "
+                "0x%016llx) — refusing to mutate\n",
+                (unsigned long long)(old_mark & KLASS_MASK), (unsigned long long)g_npe_klass_bits);
+        return;
+    }
     uint64_t new_mark = (old_mark & ~KLASS_MASK) | g_ise_klass_bits;
     fprintf(stderr, "npe_hijack: OOP=%p markword 0x%016llx → 0x%016llx\n", (void*)oop,
             (unsigned long long)old_mark, (unsigned long long)new_mark);
@@ -225,6 +220,28 @@ static void JNICALL cb_exception(jvmtiEnv* jvmti, JNIEnv* env, jthread thread, j
 
     fprintf(stderr, "npe_hijack: Mode 1 — intercepting NPE, mutating klass to ISE\n");
     mutate_klass_to_ise(exception);
+}
+
+// Create a throwaway instance of `cls` and read the narrowKlass bits out of
+// its markWord. Used at VMInit both for the surgery target (ISE) and for the
+// fail-closed layout baseline (exact-NPE). Returns 0 when the instance cannot
+// be created — 0 klass bits disable the surgery via the cb_exception guard.
+static uint64_t capture_klass_bits(JNIEnv* env, jclass cls, const char* label) {
+    jmethodID init = env->GetMethodID(cls, "<init>", "()V");
+    jobject obj = init ? env->NewObject(cls, init) : nullptr;
+    if (!obj) {
+        fprintf(stderr, "npe_hijack: cannot instantiate %s — klass bits unknown\n", label);
+        return 0;
+    }
+    // A local jobject IS an oop* (TypeTag::local = 0b00); the OOP's first
+    // 8 bytes are the markWord carrying the narrowKlass in bits [63:42].
+    uintptr_t oop = *(uintptr_t*)obj;
+    uint64_t markword = *(uint64_t*)oop;
+    env->DeleteLocalRef(obj);
+    uint64_t klass_bits = markword & KLASS_MASK;
+    fprintf(stderr, "npe_hijack: %s OOP=%p markword=0x%016llx klass_bits=0x%016llx\n", label,
+            (void*)oop, (unsigned long long)markword, (unsigned long long)klass_bits);
+    return klass_bits;
 }
 
 #endif // NPE_MODE == 1
@@ -243,32 +260,25 @@ static void JNICALL cb_vm_init(jvmtiEnv* jvmti, JNIEnv* env, jthread) {
 #endif
 
 #if NPE_MODE == 1
+    // Enable the Exception event and capture both classes' klass bits: ISE is
+    // the surgery target, exact-NPE is the baseline for the fail-closed
+    // layout guard in mutate_klass_to_ise.
     jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_EXCEPTION, nullptr);
     fprintf(stderr, "npe_hijack: Mode 1 — JVMTI Exception event enabled\n");
 
-    // Cache NPE class as global ref (for IsInstanceOf check in callback)
     jclass npe_local = env->FindClass("java/lang/NullPointerException");
-    if (npe_local) g_npe_class = (jclass)env->NewGlobalRef(npe_local);
-    if (npe_local) env->DeleteLocalRef(npe_local);
+    if (npe_local) {
+        g_npe_class = (jclass)env->NewGlobalRef(npe_local); // IsInstanceOf handle for cb_exception
+        g_npe_klass_bits = capture_klass_bits(env, npe_local, "NPE");
+        env->DeleteLocalRef(npe_local);
+    }
 
-    // Create a throwaway ISE instance to read its markWord klass bits.
-    // We dereference the local jobject as oop* (TypeTag::local = 0b00, so
-    // the jobject IS a direct oop* slot). The OOP points to the Java object,
-    // whose first 8 bytes are the markWord containing the narrow klass.
-    jclass ise_cls = env->FindClass("java/lang/IllegalStateException");
-    jmethodID ise_init = env->GetMethodID(ise_cls, "<init>", "()V");
-    jobject ise_local = env->NewObject(ise_cls, ise_init);
-    env->DeleteLocalRef(ise_cls);
-
+    jclass ise_local = env->FindClass("java/lang/IllegalStateException");
     if (ise_local) {
-        // local jobject = oop* (TypeTag::local==0, no tag stripping needed)
-        uintptr_t oop = *(uintptr_t*)ise_local;
-        uint64_t ise_markword = *(uint64_t*)oop;
-        g_ise_klass_bits = ise_markword & KLASS_MASK;
-        fprintf(stderr, "npe_hijack: ISE OOP=%p markword=0x%016llx klass_bits=0x%016llx\n",
-                (void*)oop, (unsigned long long)ise_markword, (unsigned long long)g_ise_klass_bits);
+        g_ise_klass_bits = capture_klass_bits(env, ise_local, "ISE");
         env->DeleteLocalRef(ise_local);
     }
+
     fprintf(stderr, "npe_hijack: cached NPE=%p ise_klass_bits=0x%016llx\n", g_npe_class,
             (unsigned long long)g_ise_klass_bits);
 #endif
@@ -293,7 +303,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
         return JNI_ERR;
     }
 
-    // Mode 1 needs can_generate_exception_events capability before SetEventCallbacks
+    // Mode 1 needs can_generate_exception_events before the Exception event can
+    // be enabled. It uses raw JVMTI calls with manual error logging — a
+    // documented exception to repo rule 10 (checked wrappers), because the raw
+    // error codes are part of this agent's demo output.
 #if NPE_MODE == 1
     {
         jvmtiCapabilities caps = {};

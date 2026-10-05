@@ -6,10 +6,23 @@ runs.
 
 ## Technique
 
-Patches vtable slot 0 of `VM_ThreadDump::doit()`. The replacement logs a
-`[thread-dump-spy] doit() enter` line, calls the original (which performs the
-full safepoint thread snapshot), then logs `doit() exit` with a wall-clock
-duration.
+Patches the `doit()` slot of **three concrete safepoint op classes**, because
+on JDK ≥ 24 thread dumps are spread across them:
+
+| Op class           | Trigger                                                  |
+| ------------------ | -------------------------------------------------------- |
+| `VM_ThreadDump`    | `ThreadMXBean.dumpAllThreads` (management path)          |
+| `VM_PrintThreads`  | `jcmd Thread.print`, `Thread.dump_to_file`, jstack, SIGQUIT |
+| `VM_FindDeadlocks` | deadlock scan appended by the dcmd path                  |
+
+Each replacement reports the op class name and a serial number, calls the
+original, then reports completion — snprintf + bare `write()` only, since
+`doit()` runs on the VM thread at a safepoint where `fprintf` can deadlock.
+
+An earlier version patched only `VM_ThreadDump` and was **silently inert for
+jcmd/jstack**: since JDK 24 `ThreadDumpDCmd` executes `VM_PrintThreads` +
+`VM_FindDeadlocks`, each dispatched through its own concrete vtable. The round-5
+adversarial probe triggered all four dump paths and counted zero hits.
 
 ## Demo
 
@@ -18,8 +31,9 @@ make test
 ```
 
 Triggers three thread dumps via different APIs: `ThreadMXBean.dumpAllThreads()`,
-`ThreadMXBean.getThreadInfo(allIds, MAX_DEPTH)`, and `jcmd Thread.print`. Two
-or three `[thread-dump-spy]` intercepts appear on stderr.
+`ThreadMXBean.getThreadInfo(allIds, MAX_DEPTH)`, and `jcmd Thread.print`.
+`VM_ThreadDump` hits come from the MXBean dumps; the jcmd produces one
+`VM_PrintThreads` and one `VM_FindDeadlocks` hit.
 
 ## Notes
 

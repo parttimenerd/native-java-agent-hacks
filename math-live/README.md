@@ -173,13 +173,18 @@ The test suite checks:
 
 ## HTTP API
 
+Replies are `{"ok":true}` or `{"error":"unknown"}`.
+
 | Endpoint | Method | Body | Effect |
 |---|---|---|---|
 | `/` | GET | — | Serves `index.html` |
 | `/status` | GET | — | JSON: modes, call counts, method addresses |
-| `/control` | POST | `{"method":"min","mode":1}` | Set mode (0=normal, 1=zero, 2=swap) |
-| `/control` | POST | `{"method":"random","override":true,"value":0.42}` | Override random |
-| `/control` | POST | `{"action":"reset_counters"}` | Zero all call counters |
+| `/control` | POST | `{"method":"setMinMode","arg":1}` | min mode (0=normal, 1=zero, 2=swap) |
+| `/control` | POST | `{"method":"setMaxMode","arg":1}` | max mode (0=normal, 1=zero, 2=swap) |
+| `/control` | POST | `{"method":"setAbsMode","arg":1}` | abs mode (0=normal, 1=zero) |
+| `/control` | POST | `{"method":"setFloorMode","arg":1}` | floor mode (0=normal, 1=zero) |
+| `/control` | POST | `{"method":"setRandomOverride","enabled":true,"value":0.42}` | Override random |
+| `/control` | POST | `{"method":"resetCounters"}` | Zero all call counters |
 
 ## Verified on
 

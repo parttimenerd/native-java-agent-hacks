@@ -63,10 +63,15 @@ static const JfrSamplerParams&
 replacement_next_window_params(void* self, const JfrSamplerWindowOpaque* expired) {
     uint64_t n = g_calls.fetch_add(1) + 1;
 
-    size_t measured = expired ? expired->measured_population_size : 0;
-    HP_INFO("jfr-throttle-override: window #%lu  measured_population=%zu  "
-            "-> pinning to 1M samples/1ms window",
-            (unsigned long)n, measured);
+    // Rule 8: this hook runs on the JFR sampler thread inside JVM machinery —
+    // no unbounded fprintf. Log the first few windows for the demo, then only
+    // rarely.
+    if (n <= 3 || (n & 0xFFFF) == 0) {
+        size_t measured = expired ? expired->measured_population_size : 0;
+        HP_INFO("jfr-throttle-override: window #%lu  measured_population=%zu  "
+                "-> pinning to 1M samples/1ms window",
+                (unsigned long)n, measured);
+    }
 
     // Force reconfigure so the sampler applies our params immediately
     g_max_params.reconfigure = true;

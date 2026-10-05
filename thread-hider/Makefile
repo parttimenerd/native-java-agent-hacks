@@ -20,12 +20,12 @@ hide-main: $(TARGET) ThreadHider.class
 	java -agentpath:$(CURDIR)/$(TARGET)=main -cp . ThreadHider 2>&1
 
 check: $(TARGET) ThreadHider.class
-	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/$(TARGET) -cp . ThreadHider 2>&1); \
+	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/$(TARGET) -cp . ThreadHider 2>&1); \
 	printf '%s\n' "$$output" | grep -q 'isHidden() = true' \
 	  && printf '%s\n' "$$output" | grep -q 'main thread in getAllStackTraces: false' \
 	  && printf '%s\n' "$$output" | grep -q 'main thread in getAllStackTraces: true' \
 	  && printf '%s\n' "$$output" | grep -q '=== Done ===' \
-	  && printf '%s\n' "$$output" | grep -q 'VMDeath — all vtables restored' \
+	  && printf '%s\n' "$$output" | grep -q 'vtable(s) restored' \
 	  && echo "PASS: thread-hider" \
 	  || { printf '%s\n' "$$output"; echo "FAIL: thread-hider"; exit 1; }
 

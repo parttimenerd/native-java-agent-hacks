@@ -208,6 +208,23 @@ inline int parse_log_level(const char* options) {
     return 1; // default: info
 }
 
+/**
+ * is_log_keyword(options)
+ *
+ * True only when the *entire* options string is exactly one log-level keyword
+ * ("quiet", "verbose", "trace", or the empty string).  Unlike parse_log_level
+ * (which uses substring matching), this is a whole-string match, so a payload
+ * option that merely *contains* a keyword — e.g. the thread-namer target name
+ * "quiet-worker" — is not misclassified as a log flag.  Agents whose option
+ * string doubles as a free-form payload use this to decide whether the string
+ * is a real payload or just a log directive.
+ */
+inline bool is_log_keyword(const char* options) {
+    if (!options) return false;
+    return strcmp(options, "quiet") == 0 || strcmp(options, "verbose") == 0 ||
+           strcmp(options, "trace") == 0;
+}
+
 } // namespace hp
 
 // Logging macros — usable anywhere after this header is included.
@@ -2439,6 +2456,18 @@ struct InstanceVtablePatch : detail::PatchBase {
         // nslots_ intentionally NOT cleared — paired with preserved orig_vtable/fake_vtable state
     }
 
+    // abandon() — dispose of this patch WITHOUT restoring the original vptr.
+    // Use when the patched object is already gone (e.g. a JavaThread the JVM
+    // deleted after its ThreadEnd event was missed during VM shutdown):
+    // writing the vptr into that object would be a use-after-free write. The
+    // dead object still points at our fake vtable copy, but both vanish
+    // together. The destructor stays safe: revert() sees vptr_loc == nullptr.
+    void abandon() {
+        if (vptr_loc_saved_) detail::registry_deactivate_by_slot(vptr_loc_saved_);
+        vptr_loc = nullptr;
+        installed_ = false;
+    }
+
     // shutdown() — call from VMDeath instead of revert().
     // Reverts the patch AND disarms the destructor by zeroing vptr_loc_saved_,
     // so that the inevitable static-destructor call at program exit is a no-op.
@@ -2530,6 +2559,87 @@ struct InstanceVtablePatch : detail::PatchBase {
  *
  * Use via AgentContext::patch_inline<Fn>(...).
  */
+
+#ifdef __APPLE__
+/*
+ * patch_text_bytes_macos(fn, bytes, len)
+ *
+ * Write `len` bytes into a function living in a signed binary's __TEXT segment
+ * on macOS aarch64. The naive path (vm_protect to add VM_PROT_WRITE) fails on
+ * Apple Silicon: the page's MAXIMUM protection is R-X, so vm_protect can never
+ * add write to an already-mapped __TEXT page (verified: kr=KERN_INVALID_ARGUMENT
+ * for both RWX and RW, even on a process's own code).
+ *
+ * The standard self-patch workaround is a copy-on-write remap: copy the page
+ * into a fresh RW region, apply the edit, flip the copy to R-X, then vm_remap
+ * it back OVER the original page with VM_FLAGS_OVERWRITE. The remapped page
+ * carries max-protection RWX, so afterwards revert()/apply() can write it with
+ * the ordinary make_text_writable() + memcpy path.
+ *
+ * The remapped page keeps the same address, so all callers, saved return
+ * addresses and the bounce stub (which jumps to fn+len) keep working.
+ *
+ * Returns true on success. Falls back to make_text_writable+memcpy first so
+ * this is a no-op change wherever the simple path already works (e.g. if the
+ * target was remapped once before, or on a build that permits RW __TEXT).
+ */
+inline bool patch_text_bytes_macos(void* fn, const uint8_t* bytes, size_t len) {
+    mach_port_t task = mach_task_self();
+    vm_address_t page = (vm_address_t)fn & ~((vm_address_t)vm_page_size - 1);
+    vm_size_t page_off = (vm_address_t)fn - page;
+
+    // Fast path: ordinary write if the page is already writable. A signed
+    // binary's __TEXT page reports max-protection R-X on Apple Silicon, so this
+    // probe usually fails (kr=2) and we fall through to the COW remap — mute the
+    // expected ERR so it doesn't read as a real failure.
+    {
+        int saved_level = hp::g_log_level;
+        hp::g_log_level = -1;
+        bool fast = make_text_writable(fn, len);
+        hp::g_log_level = saved_level;
+        if (fast) {
+            memcpy(fn, bytes, len);
+            sys_icache_invalidate(fn, len);
+            restore_protection(fn, len, VM_PROT_READ | VM_PROT_EXECUTE);
+            return true;
+        }
+    }
+
+    // COW-remap path. Patch must not cross a page boundary (len <= 16 and the
+    // trampoline is always written at a 16-byte-aligned function entry).
+    if (page_off + len > (vm_size_t)vm_page_size) {
+        HP_ERR("patch_text_bytes_macos: patch crosses page boundary (off=%zu len=%zu)",
+               (size_t)page_off, len);
+        return false;
+    }
+
+    vm_address_t copy = 0;
+    if (vm_allocate(task, &copy, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        HP_ERR("patch_text_bytes_macos: vm_allocate for COW copy failed");
+        return false;
+    }
+    memcpy((void*)copy, (void*)page, vm_page_size); // snapshot original page
+    memcpy((void*)(copy + page_off), bytes, len);   // apply the edit
+    if (vm_protect(task, copy, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) !=
+        KERN_SUCCESS) {
+        HP_ERR("patch_text_bytes_macos: vm_protect(RX) on COW copy failed");
+        vm_deallocate(task, copy, vm_page_size);
+        return false;
+    }
+    vm_prot_t cur = 0, max = 0;
+    vm_address_t dest = page;
+    kern_return_t kr = vm_remap(task, &dest, vm_page_size, 0, VM_FLAGS_OVERWRITE, task, copy, TRUE,
+                                &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        HP_ERR("patch_text_bytes_macos: vm_remap(OVERWRITE) failed (kr=%d)", (int)kr);
+        vm_deallocate(task, copy, vm_page_size);
+        return false;
+    }
+    sys_icache_invalidate(fn, len);
+    return true;
+}
+#endif // __APPLE__
+
 template <typename Fn> struct InlinePatch : detail::PatchBase {
     static_assert(std::is_pointer<Fn>::value, "InlinePatch: Fn must be a function pointer type");
 
@@ -2588,12 +2698,26 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
         bounce_ = p;
 #endif
 
-        if (!make_text_writable(fn_, 16)) {
 #ifdef __APPLE__
-            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+        // On macOS aarch64 a signed binary's __TEXT page cannot be made writable
+        // in place (max protection is R-X), so make_text_writable() fails. Read the
+        // original bytes directly (the page is readable) and write the trampoline
+        // via patch_text_bytes_macos(), which COW-remaps the page.
+        saved_len_ = 16;
+        memcpy(saved_, fn_, saved_len_);
+        {
+            uint8_t stub[16];
+            _build_trampoline((void*)replacement, stub);
+            if (!patch_text_bytes_macos(fn_, stub, saved_len_)) {
+                vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
+                bounce_ = nullptr;
+                fn_ = nullptr;
+                return false;
+            }
+        }
 #else
+        if (!make_text_writable(fn_, 16)) {
             munmap(bounce_, 4096);
-#endif
             bounce_ = nullptr;
             fn_ = nullptr;
             return false;
@@ -2609,11 +2733,7 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
             saved_len_ = (boundary > 0 && boundary <= 32) ? boundary : 16;
         }
         if (!make_text_writable(fn_, saved_len_)) {
-#ifdef __APPLE__
-            vm_deallocate(mach_task_self(), (vm_address_t)bounce_, 4096);
-#else
             munmap(bounce_, 4096);
-#endif
             bounce_ = nullptr;
             fn_ = nullptr;
             return false;
@@ -2624,11 +2744,10 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
 
         memcpy(saved_, fn_, saved_len_);
         _write_trampoline((void*)replacement);
+#endif
 
 #ifdef __APPLE__
-        sys_icache_invalidate(fn_, saved_len_);
-        if (!restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE))
-            restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+        // patch_text_bytes_macos already invalidated the icache and set R-X.
 #else
         __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
         restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
@@ -2669,17 +2788,23 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
   public:
     void revert() {
         if (!fn_) return;
+#ifdef __APPLE__
+        // Route through patch_text_bytes_macos(): after the initial COW remap the
+        // page is writable via the remap path even when a direct vm_protect(RWX)
+        // fails, so revert reliably restores the original bytes (rule 6).
+        if (!patch_text_bytes_macos(fn_, saved_, saved_len_)) {
+            HP_ERR(
+                "InlinePatch::revert: patch_text_bytes_macos failed for %p — patch remains active",
+                fn_);
+            return;
+        }
+#else
         if (!make_text_writable(fn_, saved_len_)) {
             HP_ERR("InlinePatch::revert: make_text_writable failed for %p — patch remains active",
                    fn_);
             return;
         }
         memcpy(fn_, saved_, saved_len_);
-#ifdef __APPLE__
-        sys_icache_invalidate(fn_, saved_len_);
-        if (!restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_EXECUTE))
-            restore_protection(fn_, saved_len_, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-#else
         __builtin___clear_cache((char*)fn_, (char*)fn_ + saved_len_);
         restore_protection(fn_, saved_len_, PROT_READ | PROT_EXEC);
 #endif
@@ -2795,8 +2920,10 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
     }
 
   private:
-    void _write_trampoline(void* replacement) {
-        uint8_t stub[16];
+    // Build the 16-byte entry trampoline that redirects fn_ to `replacement`.
+    // Fills `stub` only — the write to fn_ is done by the caller so the macOS
+    // path can route it through patch_text_bytes_macos() (COW remap).
+    void _build_trampoline(void* replacement, uint8_t stub[16]) {
 #if defined(__aarch64__)
         uint32_t ldr_x9 = 0x58000049u;
         uint32_t br_x9 = 0xD61F0120u;
@@ -2818,6 +2945,11 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
 #else
 #error "InlinePatch: unsupported architecture"
 #endif
+    }
+
+    void _write_trampoline(void* replacement) {
+        uint8_t stub[16];
+        _build_trampoline(replacement, stub);
         memcpy(fn_, stub, 16);
     }
 
