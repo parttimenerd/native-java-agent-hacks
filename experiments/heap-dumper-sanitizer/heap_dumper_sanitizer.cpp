@@ -1279,8 +1279,28 @@ static void JNICALL replacement_flush(void* self) {
         }
     }
 
-    uint8_t* buf = (uint8_t*)*(void**)((char*)self + g_off_buffer);
-    size_t len = *(size_t*)((char*)self + g_off_pos);
+    // In parallel mode the vtable patch fires on segment DumpWriter subclasses
+    // whose object layout differs from the main DumpWriter.  Applying the
+    // main-writer offsets to a segment object can read garbage or crash.
+    // Guard with safe_probe before any pointer dereference: if either the
+    // buffer pointer field or the pos field is unreadable, pass through as a
+    // degraded flush so no element data escapes even if we cannot sanitize.
+    void* buf_raw = nullptr;
+    if (!safe_probe((char*)self + g_off_buffer, &buf_raw, sizeof(buf_raw)) ||
+        !ptr_plausible(buf_raw)) {
+        g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
+    uint8_t* buf = (uint8_t*)buf_raw;
+    size_t len = 0;
+    if (!safe_probe((char*)self + g_off_pos, &len, sizeof(len))) {
+        g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
     if (len == 0 || len > g_buf_cap) {
         pthread_mutex_unlock(&g_mutex);
         g_orig_flush(self);
