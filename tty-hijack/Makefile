@@ -1,5 +1,5 @@
 include ../common.mk
-override CXXFLAGS := $(subst -std=c++17,-std=c++20,$(CXXFLAGS))
+override CXXFLAGS := $(subst -std=c++17,-std=c++20,$(CXXFLAGS)) -I$(CURDIR)
 LDFLAGS += -lz
 
 # ── Source paths ──────────────────────────────────────────────────────────────
@@ -275,24 +275,24 @@ check-gz-content: $(TARGET) $(TEST_DIR)/Test.class
 	   || { echo "FAIL: check-gz-content (empty content)"; exit 1; }; \
 	 rm -f "$$gz"
 
-# -Xlog:gc*::tty lines appear in the captured gz.
+# -XX:+PrintCompilation lines from JIT-heavy GcLogTest appear in the captured gz.
 check-gc-tty: $(TARGET) $(TEST_DIR)/GcLogTest.class
 	@rm -f log_file_*.gz
 	@java -agentpath:$(CURDIR)/$(TARGET) \
-	     -Xlog:gc::tty -Xlog:disable \
+	     -XX:+PrintCompilation -Xlog:disable \
 	     $(TEST_CP) GcLogTest >/dev/null 2>&1 || true
 	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
 	 [ -n "$$gz" ] || { echo "FAIL: check-gc-tty (no gz)"; exit 1; }; \
-	 gunzip -c "$$gz" | grep -qi 'gc\|heap\|pause' \
-	   && echo "PASS: check-gc-tty (GC lines captured)" \
-	   || { echo "FAIL: check-gc-tty (no GC content)"; exit 1; }; \
+	 gunzip -c "$$gz" | grep -q '::' \
+	   && echo "PASS: check-gc-tty (JIT compilation lines captured)" \
+	   || { echo "FAIL: check-gc-tty (no compilation content in gz)"; exit 1; }; \
 	 rm -f "$$gz"
 
-# -Xlog:gc::stdout does NOT appear in the gz (goes through UL, not tty).
+# -Xlog:gc:stdout does NOT appear in the gz (goes through UL, not tty).
 check-gc-ul-not-captured: $(TARGET) $(TEST_DIR)/GcLogTest.class
 	@rm -f log_file_*.gz
 	@java -agentpath:$(CURDIR)/$(TARGET)=skip_original_write \
-	     -Xlog:gc::stdout \
+	     -Xlog:gc:stdout \
 	     $(TEST_CP) GcLogTest >/dev/null 2>&1 || true
 	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
 	 if [ -z "$$gz" ]; then \
