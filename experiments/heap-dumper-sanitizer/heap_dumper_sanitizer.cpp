@@ -1093,79 +1093,54 @@ static void verify_and_repair_dump_fd(int fd) {
 }
 
 static char g_dump_path[4096] = {};
-static bool g_path_attempted = false;
+static char g_pending_path[4096] = {}; // set before run_sanitized_dump_ret, copied after reset
 
-// Discovers the dump output path on the file-header writer (first byte 'J').
-// Scan the DumpWriter for a pointer to a fileWriter-like object whose +8 slot
-// holds an existing, printable path string.  Nothing is hard-coded: the slot
-// is validated by strnlen bounds and access(F_OK).  When no candidate passes
-// the marker splice and verification sweep are skipped (sanitization itself
-// is unaffected).  Called with g_mutex held.
-static void capture_dump_path(void* self, uint8_t first_byte) {
-    if (first_byte != 0x4a) return;
-    if (g_path_attempted) return;
-    g_path_attempted = true;
-
-    // Candidate shapes observed across JVM builds / writer embeddings:
-    //  (a) DumpWriter holds FileWriter* whose +8 slot is the path C string
-    //  (b) the path pointer sits deeper (embedded writer inside DumperController)
-    //  (c) the path may appear as an inline char[] buffer inside the object
-    // All candidates are validated by probed reads (no SEGV), printable ASCII
-    // bounds, and access(F_OK) on the resulting file name.
+// Capture the dump output path from the HeapDumpDCmd object at entry time,
+// before the dump starts.  At this point the target file does not yet exist
+// so we skip the access(F_OK) check used by the post-hoc scanner.
+// Called with g_mutex NOT held (called from replacement_execute before
+// run_sanitized_dump_ret takes the session lock).
+static void capture_path_from_dcmd(void* self) {
     for (size_t o = kScanStart; o + sizeof(void*) <= kPathScanEnd; o += sizeof(void*)) {
         void* q = *(void**)((char*)self + o);
         if (!ptr_plausible(q)) continue;
+
+        // Pattern A: q itself is a printable path (direct char* field)
+        char pathbuf[4096];
+        size_t L = safe_read_cstr((const char*)q, pathbuf, sizeof(pathbuf));
+        if (L != SIZE_MAX && L >= 2 && L < 4096) {
+            bool printable = true;
+            for (size_t i = 0; i < L; i++) {
+                unsigned char ch = (unsigned char)pathbuf[i];
+                if (ch < 0x20 || ch > 0x7e) { printable = false; break; }
+            }
+            if (printable && pathbuf[0] == '/') {
+                strncpy(g_pending_path, pathbuf, sizeof(g_pending_path) - 1);
+                HP_INFO("heap-dumper-sanitizer: captured dump path from dcmd (+0x%zx): %s",
+                        o, g_pending_path);
+                return;
+            }
+        }
+
+        // Pattern B: q is an object whose +8 slot is the char*
         void* name = nullptr;
         if (!safe_probe((const char*)q + 8, &name, sizeof(name)) || !ptr_plausible(name)) continue;
-        char pathbuf[1024];
-        size_t L = safe_read_cstr((const char*)name, pathbuf, sizeof(pathbuf));
-        if (L == SIZE_MAX || L == 0 || L >= 1024) continue;
+        L = safe_read_cstr((const char*)name, pathbuf, sizeof(pathbuf));
+        if (L == SIZE_MAX || L < 2 || L >= 4096) continue;
         bool printable = true;
         for (size_t i = 0; i < L; i++) {
             unsigned char ch = (unsigned char)pathbuf[i];
-            if (ch < 0x20 || ch > 0x7e) {
-                printable = false;
-                break;
-            }
+            if (ch < 0x20 || ch > 0x7e) { printable = false; break; }
         }
-        if (!printable) continue;
-        if (access(pathbuf, F_OK) != 0) continue;
-        strncpy(g_dump_path, pathbuf, sizeof(g_dump_path) - 1);
-        HP_INFO("heap-dumper-sanitizer: captured dump path via field scan (+0x%zx): %s", o,
-                g_dump_path);
-        return;
-    }
-
-    // In-object scan for NUL-terminated printable strings (covers inline
-    // path buffers and direct char* fields beyond kScanEnd).
-    static const size_t kProbes[3] = {2048, 1024, 512};
-    char raw[2048];
-    for (int pi = 0; pi < 3; pi++) {
-        size_t probe = kProbes[pi];
-        if (!safe_probe(self, raw, probe)) continue;
-        for (size_t o = kScanStart; o + 8 < probe; o++) {
-            if (raw[o - 1] != 0) continue;
-            size_t L = strnlen(raw + o, probe - o < 1023 ? probe - o : 1023);
-            if (L == 0 || L >= 1023) continue;
-            bool printable = true;
-            for (size_t i = 0; i < L; i++) {
-                unsigned char ch = (unsigned char)raw[o + i];
-                if (ch < 0x20 || ch > 0x7e) {
-                    printable = false;
-                    break;
-                }
-            }
-            if (!printable) continue;
-            if (access(raw + o, F_OK) != 0) continue;
-            strncpy(g_dump_path, raw + o, sizeof(g_dump_path) - 1);
-            HP_INFO("heap-dumper-sanitizer: captured dump path via inline string scan (+0x%zx): %s",
-                    o, g_dump_path);
+        if (printable && pathbuf[0] == '/') {
+            strncpy(g_pending_path, pathbuf, sizeof(g_pending_path) - 1);
+            HP_INFO("heap-dumper-sanitizer: captured dump path from dcmd obj (+0x%zx+8): %s",
+                    o, g_pending_path);
             return;
         }
     }
-
-    HP_INFO("heap-dumper-sanitizer: dump path not discovered — marker splice and "
-            "verification sweep skipped for this dump");
+    HP_INFO("heap-dumper-sanitizer: dcmd path not found in object scan — "
+            "will fall back to in-flush discovery");
 }
 
 typedef void (*flush_fn_t)(void*);
@@ -1300,7 +1275,31 @@ static void JNICALL replacement_flush(void* self) {
     if (s.gz_merging || gz_member) {
         s.gz_merging = 1;
     } else {
-        capture_dump_path(self, buf[0]);
+        // Fallback path capture from DumpWriter on first header flush (byte 'J').
+        // Runs only when g_dump_path is still empty (jcmd already sets it via
+        // capture_path_from_dcmd; this covers MXBean and attach paths).
+        if (buf[0] == 0x4a && g_dump_path[0] == '\0') {
+            for (size_t o = kScanStart; o + sizeof(void*) <= kPathScanEnd; o += sizeof(void*)) {
+                void* q = *(void**)((char*)self + o);
+                if (!ptr_plausible(q)) continue;
+                void* name = nullptr;
+                if (!safe_probe((const char*)q + 8, &name, sizeof(name)) || !ptr_plausible(name)) continue;
+                char pbuf[1024];
+                size_t L = safe_read_cstr((const char*)name, pbuf, sizeof(pbuf));
+                if (L == SIZE_MAX || L == 0 || L >= 1024) continue;
+                bool printable = true;
+                for (size_t i = 0; i < L; i++) {
+                    unsigned char ch = (unsigned char)pbuf[i];
+                    if (ch < 0x20 || ch > 0x7e) { printable = false; break; }
+                }
+                if (!printable) continue;
+                if (access(pbuf, F_OK) != 0) continue;
+                strncpy(g_dump_path, pbuf, sizeof(g_dump_path) - 1);
+                HP_INFO("heap-dumper-sanitizer: captured dump path via field scan (+0x%zx): %s",
+                        o, g_dump_path);
+                break;
+            }
+        }
         hprof_scan(s, buf, buf + len, g_in_stream_sink);
         end_now = main_writer && s.end_seen != 0;
     }
@@ -1370,7 +1369,6 @@ static void reset_dump_session() {
     g_zeroed_bytes.store(0, std::memory_order_relaxed);
     g_repaired_arrays.store(0, std::memory_order_relaxed);
     g_repaired_bytes.store(0, std::memory_order_relaxed);
-    g_path_attempted = false;
     g_dump_path[0] = '\0';
     g_flush_sanitizer_active.store(false, std::memory_order_relaxed);
 }
@@ -1456,6 +1454,18 @@ static int run_sanitized_dump_ret(int (*invoke)(void*), void* arg, int refused_r
 
     reset_dump_session();
 
+    // Restore path captured before reset (capture_path_from_dcmd / MXBean JNI).
+    // reset_dump_session clears g_dump_path; if the caller pre-captured it into
+    // g_pending_path, copy it back now before the dump starts.
+    {
+        pthread_mutex_lock(&g_mutex);
+        if (g_pending_path[0] != '\0' && g_dump_path[0] == '\0') {
+            strncpy(g_dump_path, g_pending_path, sizeof(g_dump_path) - 1);
+        }
+        g_pending_path[0] = '\0';
+        pthread_mutex_unlock(&g_mutex);
+    }
+
     if (!install_flush_patch()) {
         block_unsanitized_dump("DumpWriter::flush could not be sanitized");
         g_dump_session_active.store(false, std::memory_order_release);
@@ -1526,6 +1536,7 @@ static int invoke_execute(void* arg) {
 
 static void replacement_execute(void* self, int source, void* thread) {
     if (!g_orig_execute) return;
+    capture_path_from_dcmd(self);
     ExecuteCallArgs args{self, source, thread};
     (void)run_sanitized_dump_ret(invoke_execute, &args, -1);
 }
@@ -1547,6 +1558,10 @@ static int invoke_dumpheap0(void* arg) {
 
 static void replacement_dumpheap0(JNIEnv* env, jobject self, jstring outputfile, jboolean live) {
     if (!g_orig_hotspot_dumpheap0) return;
+
+    // MXBean path capture: scan the DumpWriter for the path during the first flush.
+    // This is done in replacement_flush when the main-writer header byte 'J' arrives.
+    // No JNI calls here — GetStringUTFChars is unsafe in the JMM table context.
 
     DumpHeapCallArgs args{env, self, outputfile, live};
     if (run_sanitized_dump_ret(invoke_dumpheap0, &args, -1) >= 0) {
