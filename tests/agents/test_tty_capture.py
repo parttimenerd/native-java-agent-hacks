@@ -30,7 +30,7 @@ def test_tty_hijack_writes_gz(tmp_path):
         "-XX:+PrintCompilation", "-Xlog:disable",
         *_TEST_CP, "Test",
     ], cwd=tmp_path, timeout=60)
-    assert code == 0, f"tty-hijack run exited {code}:\n{out}"
+    assert code == 0, f"tty-capture run exited {code}:\n{out}"
     gz_files = list(tmp_path.glob("log_file_*.gz"))
     assert gz_files, f"Expected log_file_*.gz in cwd:\n{out}"
     assert os.path.getsize(gz_files[0]) > 0, "gz file is empty"
@@ -39,7 +39,7 @@ def test_tty_hijack_writes_gz(tmp_path):
 def test_tty_hijack_gz_contains_real_tty_output(tmp_path):
     # A real workload (Test) — `java -version` exits too early and the capture
     # would be empty, which is exactly what this test must not accept.
-    # verbose=true here: this also proves the VMDeath revert marker (tty-hijack's
+    # verbose=true here: this also proves the VMDeath revert marker (tty-capture's
     # own `make test` runs with =quiet, so the marker only shows in verbose mode).
     out, code = run([
         "java",
@@ -82,7 +82,7 @@ def test_tty_hijack_ws_malformed_headers_do_not_crash_jvm(tmp_path):
                 assert proc.poll() is None, \
                     f"JVM exited before accepting connections (rc={proc.returncode})"
                 time.sleep(0.1)
-        assert sock, "tty-hijack-ws server never started listening"
+        assert sock, "tty-capture-ws server never started listening"
         # Malformed upgrade request: bare 'X:' header + no-space values.
         sock.sendall(b"GET / HTTP/1.1\r\nHost:localhost\r\nX:\r\n"
                      b"Upgrade:websocket\r\nConnection:keep-alive\r\n\r\n")
@@ -160,7 +160,7 @@ def test_tty_hijack_sigterm_captures_and_reverts(tmp_path):
 
 
 def test_tty_hijack_double_agentpath(tmp_path):
-    """Loading tty-hijack twice installs two independent per-instance vtable
+    """Loading tty-capture twice installs two independent per-instance vtable
     copies on the same defaultStream object. Hook chaining must work, both
     VMDeath cleanups must run, and at least one capture file must appear."""
     lib = _compressor()
@@ -171,20 +171,20 @@ def test_tty_hijack_double_agentpath(tmp_path):
                             text=True, cwd=tmp_path)
     try:
         time.sleep(2)
-        assert proc.poll() is None, "double-loaded tty-hijack JVM died at startup"
+        assert proc.poll() is None, "double-loaded tty-capture JVM died at startup"
         proc.send_signal(signal.SIGQUIT)  # fills both ring buffers (thread dump)
         time.sleep(1)
-        assert proc.poll() is None, "JVM died after SIGQUIT with double tty-hijack"
+        assert proc.poll() is None, "JVM died after SIGQUIT with double tty-capture"
     finally:
         out, _ = stop(proc, timeout=20)
-    assert "hs_err" not in out, f"crash with double tty-hijack:\n{out[-2000:]}"
+    assert "hs_err" not in out, f"crash with double tty-capture:\n{out[-2000:]}"
     assert not list(tmp_path.glob("hs_err_pid*")), "hs_err written"
     assert glob.glob(str(tmp_path / "log_file_*.gz")), \
-        f"no capture written with double tty-hijack:\n{out[-2000:]}"
+        f"no capture written with double tty-capture:\n{out[-2000:]}"
 
 
 def test_tty_hijack_base_and_jfr_variant_coexist(tmp_path):
-    """tty-hijack (base) and tty-hijack-jfr BOTH install an InstanceVtablePatch
+    """tty-capture (base) and tty-capture-jfr BOTH install an InstanceVtablePatch
     on the same _tty/defaultStream singleton (the JFR variant also patches the
     LogStdoutOutput/LogStderrOutput vtables). Loading both must chain the two
     instance hooks correctly: tty traffic flows to the capture buffer, JVM
