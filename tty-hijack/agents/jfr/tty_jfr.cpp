@@ -521,6 +521,8 @@ static bool parse_options(const char* options) {
 
         if (option == "verbose") {
             g_config.verbose = true;
+        } else if (option == "quiet") {
+            // no-op: default is already non-verbose; accepted for compatibility
         } else if (!option.empty()) {
             ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
             return false;
