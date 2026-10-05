@@ -7,7 +7,7 @@ AGENTS = [
     "gc-toggle",
     "thread-hider",
     "thread-namer",
-    "tty-hijack",
+    "tty-capture",
     "npe-stub",
     "hotpatch",
     "safepoint-logger",

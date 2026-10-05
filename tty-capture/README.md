@@ -1,4 +1,4 @@
-# tty-hijack
+# tty-capture
 
 Three JVMTI agents that intercept every string the JVM writes through its
 internal `tty` stream (`defaultStream`) — the same stream used by
@@ -19,7 +19,7 @@ internal `tty` stream (`defaultStream`) — the same stream used by
 ## Layout
 
 ```
-tty-hijack/
+tty-capture/
 ├── agents/
 │   ├── common/agent_common.h       shared: LogBuffer, Stats, path helpers, diagnostics
 │   ├── compressor/tty_compressor.cpp
@@ -29,7 +29,7 @@ tty-hijack/
 │                  OverheadBench.java  TtyDemo.java
 ├── bench/         run_renaissance.sh  measure_overhead.sh  test_matrix.sh
 ├── docs/          alternatives.md
-├── samples/       tty_hijack_53348.log.gz  (example capture)
+├── samples/       tty_53348.log.gz  (example capture)
 └── Makefile
 ```
 
