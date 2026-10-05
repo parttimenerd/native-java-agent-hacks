@@ -117,6 +117,9 @@ static bool parse_options(const char* options) {
         } else if (option == "verbose") {
             g_config.verbose = true;
 
+        } else if (option == "quiet") {
+            // no-op: default is already non-verbose; accepted for compatibility
+
         } else if (option == "skip_original_write") {
             g_config.skip_original_write = true;
 

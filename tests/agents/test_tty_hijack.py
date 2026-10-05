@@ -7,42 +7,53 @@ import socket
 import subprocess
 import time
 
-from conftest import REPO, agent, lib_ext, run, _start_sleeper, stop, \
+from conftest import REPO, lib_ext, run, _start_sleeper, stop, \
     write_sleeper
+
+def _compressor():
+    return f"{REPO}/tty-hijack/libtty_compressor.{lib_ext()}"
+
+def _ws():
+    return f"{REPO}/tty-hijack/libtty_ws.{lib_ext()}"
+
+def _jfr():
+    return f"{REPO}/tty-hijack/libtty_jfr.{lib_ext()}"
+
+_TEST_CP = ["-cp", f"{REPO}/tty-hijack/test"]
 
 def test_tty_hijack_writes_gz(tmp_path):
     # A workload class, not `-version`: the capture must be non-empty, so the
     # gz must actually exist after this specific run — no stale artifacts.
     out, code = run([
         "java",
-        f"-agentpath:{agent('tty-hijack')}=quiet",
+        f"-agentpath:{_compressor()}=quiet",
         "-XX:+PrintCompilation", "-Xlog:disable",
-        "-cp", f"{REPO}/tty-hijack", "Test",
+        *_TEST_CP, "Test",
     ], cwd=tmp_path, timeout=60)
     assert code == 0, f"tty-hijack run exited {code}:\n{out}"
-    gz_files = list(tmp_path.glob("tty_hijack_*.log.gz"))
-    assert gz_files, f"Expected tty_hijack_*.log.gz in cwd:\n{out}"
+    gz_files = list(tmp_path.glob("log_file_*.gz"))
+    assert gz_files, f"Expected log_file_*.gz in cwd:\n{out}"
     assert os.path.getsize(gz_files[0]) > 0, "gz file is empty"
 
 
 def test_tty_hijack_gz_contains_real_tty_output(tmp_path):
     # A real workload (Test) — `java -version` exits too early and the capture
     # would be empty, which is exactly what this test must not accept.
-    # Not quiet here: this also proves the VMDeath revert marker (tty-hijack's
-    # own `make test` runs with =quiet, so the marker only shows unquieted).
+    # verbose=true here: this also proves the VMDeath revert marker (tty-hijack's
+    # own `make test` runs with =quiet, so the marker only shows in verbose mode).
     out, code = run([
         "java",
-        f"-agentpath:{agent('tty-hijack')}",
+        f"-agentpath:{_compressor()}=verbose",
         "-XX:+PrintCompilation", "-Xlog:disable",
-        "-cp", f"{REPO}/tty-hijack", "Test",
+        *_TEST_CP, "Test",
     ], cwd=tmp_path, timeout=60)
-    gz_files = list(tmp_path.glob("tty_hijack_*.log.gz"))
-    assert gz_files, f"No tty_hijack_*.log.gz written to cwd:\n{out}"
+    gz_files = list(tmp_path.glob("log_file_*.gz"))
+    assert gz_files, f"No log_file_*.gz written to cwd:\n{out}"
     data = gzip.decompress(gz_files[0].read_bytes())
     assert len(data) > 0, "captured tty buffer is empty"
     assert b"::" in data, \
         f"gzip does not look like captured compiler output: {data[:200]!r}"
-    assert "tty-hijack: patch reverted on VMDeath" in out, \
+    assert "[tty-compressor] patch reverted and log closed" in out, \
         f"Missing VMDeath revert marker:\n{out}"
 
 
@@ -55,7 +66,7 @@ def test_tty_hijack_ws_malformed_headers_do_not_crash_jvm(tmp_path):
     port = 27655
     proc = subprocess.Popen([
         "java",
-        f"-agentpath:{REPO}/tty-hijack/libtty_hijack_ws.{lib_ext()}"
+        f"-agentpath:{_ws()}"
         f"=port={port},quiet",
         str(sleeper),
     ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -97,13 +108,13 @@ def test_tty_hijack_ws_second_instance_survives_port_conflict(tmp_path):
     port = 27657
     a = _start_sleeper(
         tmp_path,
-        f"{REPO}/tty-hijack/libtty_hijack_ws.{lib_ext()}=port={port},quiet", port)
+        f"{_ws()}=port={port},quiet", port)
     b_dir = tmp_path / "b"
     b_dir.mkdir()
     write_sleeper(b_dir)
     b = subprocess.Popen(
         ["java",
-         f"-agentpath:{REPO}/tty-hijack/libtty_hijack_ws.{lib_ext()}=port={port},quiet",
+         f"-agentpath:{_ws()}=port={port},quiet",
          str(b_dir / "Sleeper.java")],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=b_dir)
     try:
@@ -130,7 +141,7 @@ def test_tty_hijack_sigterm_captures_and_reverts(tmp_path):
     """
     sleeper = write_sleeper(tmp_path)
     proc = subprocess.Popen(
-        ["java", f"-agentpath:{agent('tty-hijack')}=quiet", str(sleeper)],
+        ["java", f"-agentpath:{_compressor()}=quiet", str(sleeper)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=tmp_path)
     time.sleep(3)
     assert proc.poll() is None, f"JVM died before signals (rc={proc.returncode})"
@@ -141,7 +152,7 @@ def test_tty_hijack_sigterm_captures_and_reverts(tmp_path):
     out, _ = proc.communicate(timeout=30)
     assert proc.returncode == 143, f"SIGTERM rc={proc.returncode}, expected 143"
     assert "A fatal error has been detected" not in out, out
-    gz = list(tmp_path.glob("tty_hijack_*.log.gz"))
+    gz = list(tmp_path.glob("log_file_*.gz"))
     assert gz, f"no tty capture written after SIGTERM:\n{out}"
     captured = gzip.open(gz[0], "rb").read()
     assert b"Full thread dump" in captured, \
@@ -152,7 +163,7 @@ def test_tty_hijack_double_agentpath(tmp_path):
     """Loading tty-hijack twice installs two independent per-instance vtable
     copies on the same defaultStream object. Hook chaining must work, both
     VMDeath cleanups must run, and at least one capture file must appear."""
-    lib = agent("tty-hijack")
+    lib = _compressor()
     write_sleeper(tmp_path)
     spec = f"-agentpath:{lib}=quiet,logdir={tmp_path}"
     proc = subprocess.Popen(["java", spec, spec, "Sleeper.java"],
@@ -168,7 +179,7 @@ def test_tty_hijack_double_agentpath(tmp_path):
         out, _ = stop(proc, timeout=20)
     assert "hs_err" not in out, f"crash with double tty-hijack:\n{out[-2000:]}"
     assert not list(tmp_path.glob("hs_err_pid*")), "hs_err written"
-    assert glob.glob(str(tmp_path / "tty_hijack_*.log.gz")), \
+    assert glob.glob(str(tmp_path / "log_file_*.gz")), \
         f"no capture written with double tty-hijack:\n{out[-2000:]}"
 
 
@@ -178,8 +189,8 @@ def test_tty_hijack_base_and_jfr_variant_coexist(tmp_path):
     LogStdoutOutput/LogStderrOutput vtables). Loading both must chain the two
     instance hooks correctly: tty traffic flows to the capture buffer, JVM
     stays stable through a SIGQUIT dump, and shutdown is crash-free."""
-    base = agent("tty-hijack")
-    jfr = f"{REPO}/tty-hijack/libtty_hijack_jfr.{lib_ext()}"
+    base = _compressor()
+    jfr = _jfr()
     write_sleeper(tmp_path)
     proc = subprocess.Popen(
         ["java", "-XX:+PrintCompilation",
@@ -196,7 +207,7 @@ def test_tty_hijack_base_and_jfr_variant_coexist(tmp_path):
         out, _ = stop(proc, timeout=20)
     assert "hs_err" not in out, f"crash with stacked tty hooks:\n{out[-2000:]}"
     assert not list(tmp_path.glob("hs_err_pid*")), "hs_err written"
-    gz = glob.glob(str(tmp_path / "tty_hijack_*.log.gz"))
+    gz = glob.glob(str(tmp_path / "log_file_*.gz"))
     assert gz, f"base agent capture missing with stacked hooks:\n{out[-2000:]}"
     assert os.path.getsize(gz[0]) > 0, "capture is empty — the chained hook swallowed the writes"
 
@@ -209,13 +220,14 @@ def test_tty_hijack_logdir_nonexistent_degrades_cleanly(tmp_path):
     missing = tmp_path / "no_such_dir"
     out, code = run([
         "java",
-        f"-agentpath:{agent('tty-hijack')}=logdir={missing}",
+        f"-agentpath:{_compressor()}=logdir={missing}",
         "-XX:+PrintCompilation", "-Xlog:disable",
-        "-cp", f"{REPO}/tty-hijack", "Test",
+        *_TEST_CP, "Test",
     ], cwd=tmp_path, timeout=60)
     assert code == 0, f"logdir-missing run exited {code}:\n{out}"
-    assert "gzopen" in out and "failed" in out.lower(), \
-        f"expected a gzopen failure log line:\n{out}"
+    assert ("gzopen" in out and "failed" in out.lower()) or \
+           ("could not open" in out and "gzip" in out), \
+        f"expected a gzip open failure log line:\n{out}"
     assert "hs_err" not in out, f"crash:\n{out}"
     assert not list(missing.glob("*")) if missing.exists() else True, \
         "agent must not create the missing directory"
@@ -229,9 +241,9 @@ def test_tty_hijack_logdir_oversized_path_truncates_safely(tmp_path):
     long_dir = "/tmp/" + "d" * 1200
     out, code = run([
         "java",
-        f"-agentpath:{agent('tty-hijack')}=logdir={long_dir}",
+        f"-agentpath:{_compressor()}=logdir={long_dir}",
         "-XX:+PrintCompilation", "-Xlog:disable",
-        "-cp", f"{REPO}/tty-hijack", "Test",
+        *_TEST_CP, "Test",
     ], cwd=tmp_path, timeout=60)
     assert code == 0, f"oversized-logdir run exited {code}:\n{out}"
     assert "gzopen" in out and "failed" in out.lower(), \
@@ -248,7 +260,7 @@ def test_tty_hijack_ws_logdir_nonexistent_degrades_cleanly(tmp_path):
     port = 27661
     proc = subprocess.Popen([
         "java",
-        f"-agentpath:{REPO}/tty-hijack/libtty_hijack_ws.{lib_ext()}"
+        f"-agentpath:{_ws()}"
         f"=port={port},quiet,logdir={missing}",
         str(sleeper),
     ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=tmp_path)
@@ -258,36 +270,29 @@ def test_tty_hijack_ws_logdir_nonexistent_degrades_cleanly(tmp_path):
 
 
 
-def test_tty_hijack_unknown_option_warns_but_does_not_abort(tmp_path):
+def test_tty_hijack_unknown_option_errors_with_message(tmp_path):
     """An unknown agent option (e.g. a typo like `logdr=`) must produce a loud
-    WARNING on stderr and be ignored — never a silent no-op, never an abort.
-    The agent still captures and flushes normally (rc 0, gz written to cwd)."""
+    error on stderr naming the bad token — the JVM exits non-zero."""
     out, code = run([
         "java",
-        f"-agentpath:{agent('tty-hijack')}=logdr=/nonexistent_typo,quiet",
+        f"-agentpath:{_compressor()}=logdr=/nonexistent_typo",
         "-XX:+PrintCompilation", "-Xlog:disable",
-        "-cp", f"{REPO}/tty-hijack", "Test",
+        *_TEST_CP, "Test",
     ], cwd=tmp_path, timeout=60)
-    assert code == 0, f"unknown-option run exited {code}:\n{out}"
-    assert "unknown option" in out and "logdr=/nonexistent_typo" in out, \
-        f"expected a loud unknown-option warning naming the bad token:\n{out}"
-    # The typo'd logdir was ignored, so the gz still lands in cwd.
-    assert list(tmp_path.glob("tty_hijack_*.log.gz")), \
-        f"gz missing — unknown option should fall back to default logdir:\n{out}"
+    assert code != 0, f"expected non-zero exit for unknown option, got {code}:\n{out}"
+    assert "unknown option" in out and "logdr=" in out, \
+        f"expected error naming the bad token:\n{out}"
     assert "hs_err" not in out, f"crash:\n{out}"
 
 
-def test_tty_hijack_empty_logdir_falls_back_to_default(tmp_path):
-    """`logdir=` with an empty value must be treated as 'not specified' and
-    fall back to the default cwd — not leave g_logdir empty (which would make
-    gzopen fail and lose the capture). The gz must land in cwd."""
+def test_tty_hijack_empty_logdir_errors(tmp_path):
+    """`logdir=` with an empty value is a fatal option error — the JVM exits
+    non-zero with a message, never silently falling back to cwd."""
     out, code = run([
         "java",
-        f"-agentpath:{agent('tty-hijack')}=logdir=,quiet",
+        f"-agentpath:{_compressor()}=logdir=",
         "-XX:+PrintCompilation", "-Xlog:disable",
-        "-cp", f"{REPO}/tty-hijack", "Test",
+        *_TEST_CP, "Test",
     ], cwd=tmp_path, timeout=60)
-    assert code == 0, f"empty-logdir run exited {code}:\n{out}"
-    assert list(tmp_path.glob("tty_hijack_*.log.gz")), \
-        f"gz missing in cwd — empty logdir= must fall back to default '.':\n{out}"
+    assert code != 0, f"expected non-zero exit for empty logdir=, got {code}:\n{out}"
     assert "hs_err" not in out, f"crash:\n{out}"
