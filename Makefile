@@ -97,7 +97,7 @@ format-check:
 	@$(CLANG_FORMAT) --dry-run --Werror $(FMT_FILES) \
 	  && echo "PASS: clang-format ($(words $(FMT_FILES)) files)"
 
-tidy:
+tidy: tty-capture/agents/jfr/tty_log_event_bytes.h
 	@if [ -z "$(strip $(DOCTEST_DIR))" ]; then \
 	  echo "error: doctest headers not found - run 'make -C hotpatch all' first"; \
 	  echo "       (required to analyse hotpatch/tests translation units)"; \
@@ -106,3 +106,6 @@ tidy:
 	@echo "$(TIDY_FILES)" | tr ' ' '\n' | xargs -P $(TIDY_JOBS) -n 1 \
 	  sh -c '"$(CLANG_TIDY)" "$$0" -- -std=c++20 $(TIDY_INCLUDES)' \
 	  && echo "PASS: clang-tidy ($(words $(TIDY_FILES)) translation units)"
+
+tty-capture/agents/jfr/tty_log_event_bytes.h:
+	$(MAKE) -C tty-capture agents/jfr/tty_log_event_bytes.h
