@@ -57,11 +57,11 @@ jobs:
       - name: Test thread-namer
         run: make -C thread-namer test
 
-      - name: Build tty-hijack
-        run: make -C tty-hijack all
+      - name: Build tty-capture
+        run: make -C tty-capture all
 
-      - name: Test tty-hijack
-        run: make -C tty-hijack test
+      - name: Test tty-capture
+        run: make -C tty-capture test
 
       - name: Build npe-stub
         run: make -C npe-stub all

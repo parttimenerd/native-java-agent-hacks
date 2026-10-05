@@ -14,8 +14,8 @@ REVERT_CASES = [
     ("gc-toggle",                          r"gc-toggle: [1-9]\d* patches reverted"),
     ("thread-hider",                       r"VMDeath — \d+ vtable\(s\) restored"),
     ("thread-namer",                       r"thread-namer: \d+ instance vtable\(s\) restored"),
-    # tty-hijack runs its make test with =quiet (marker suppressed) — its
-    # revert proof lives in test_tty_hijack_gz_contains_real_tty_output.
+    # tty-capture runs its make test with =quiet (marker suppressed) — its
+    # revert proof lives in test_tty_capture_gz_contains_real_tty_output.
     ("safepoint-logger",                   r"safepoint-logger: patches reverted"),
     ("method-call-counter",                r"method-call-counter: reverted [1-9]\d* Method\* patch"),
     ("allocation-tracker",                 r"allocation-tracker: [12] patches reverted"),

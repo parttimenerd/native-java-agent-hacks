@@ -94,7 +94,7 @@ def stop(proc, timeout=15):
     return out, proc.returncode
 
 
-# -- HTTP probes (math-live / tty-hijack-ws control planes) --------------------
+# -- HTTP probes (math-live / tty-capture-ws control planes) --------------------
 
 
 def wait_for_port(proc, port, attempts=200, interval_s=0.05):

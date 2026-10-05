@@ -1,4 +1,4 @@
-"""tty-hijack (base, ws, and jfr variants)."""
+"""tty-capture (base, ws, and jfr variants)."""
 import glob
 import gzip
 import os
@@ -11,15 +11,15 @@ from conftest import REPO, lib_ext, run, _start_sleeper, stop, \
     write_sleeper
 
 def _compressor():
-    return f"{REPO}/tty-hijack/libtty_compressor.{lib_ext()}"
+    return f"{REPO}/tty-capture/libtty_compressor.{lib_ext()}"
 
 def _ws():
-    return f"{REPO}/tty-hijack/libtty_ws.{lib_ext()}"
+    return f"{REPO}/tty-capture/libtty_ws.{lib_ext()}"
 
 def _jfr():
-    return f"{REPO}/tty-hijack/libtty_jfr.{lib_ext()}"
+    return f"{REPO}/tty-capture/libtty_jfr.{lib_ext()}"
 
-_TEST_CP = ["-cp", f"{REPO}/tty-hijack/test"]
+_TEST_CP = ["-cp", f"{REPO}/tty-capture/test"]
 
 def test_tty_hijack_writes_gz(tmp_path):
     # A workload class, not `-version`: the capture must be non-empty, so the
