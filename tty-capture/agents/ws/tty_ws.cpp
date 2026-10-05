@@ -67,6 +67,7 @@ static constexpr std::string_view kAgent = "tty-ws";
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 using WriteFn = void (*)(void*, const char*, size_t);
+using XlogWriteFn = void (*)(void*, const void*, const char*);
 
 struct Config {
     std::filesystem::path path{"."};
@@ -75,6 +76,7 @@ struct Config {
     bool verbose = false;
     bool skip_original_write = false;
     bool soft_install = false;
+    bool capture_ul = false;
 };
 
 static Config g_config;
@@ -86,6 +88,11 @@ static tty_agents::Stats g_stats;
 static hp::InstanceVtablePatch g_patch;
 static std::atomic<WriteFn> g_orig_write = nullptr;
 static std::atomic_bool g_uninstalled = false;
+
+static XlogWriteFn g_orig_xlog_stdout = nullptr;
+static XlogWriteFn g_orig_xlog_stderr = nullptr;
+static hp::VtablePatch<XlogWriteFn> g_patch_stdout;
+static hp::VtablePatch<XlogWriteFn> g_patch_stderr;
 
 // ── WebSocket server state ────────────────────────────────────────────────────
 
@@ -499,6 +506,26 @@ static void hooked_write(void* self, const char* str, size_t len) noexcept {
     line_feed(str, len);
 }
 
+// ── UL (Unified Logging) stdout/stderr hooks ──────────────────────────────────
+
+static void hooked_xlog_write(void* self, const void* dec, const char* msg,
+                              XlogWriteFn orig) noexcept {
+    if (!g_config.skip_original_write && orig) orig(self, dec, msg);
+    if (!msg) return;
+    const size_t n = std::strlen(msg);
+    g_stats.writes.fetch_add(1, std::memory_order_relaxed);
+    g_stats.bytes.fetch_add(n, std::memory_order_relaxed);
+    g_log.append({msg, n});
+    line_feed(msg, n);
+}
+
+static void hooked_xlog_stdout(void* self, const void* d, const char* msg) noexcept {
+    hooked_xlog_write(self, d, msg, g_orig_xlog_stdout);
+}
+static void hooked_xlog_stderr(void* self, const void* d, const char* msg) noexcept {
+    hooked_xlog_write(self, d, msg, g_orig_xlog_stderr);
+}
+
 // ── Option parser ─────────────────────────────────────────────────────────────
 
 // Returns false on unknown or malformed options → Agent_OnLoad returns JNI_ERR.
@@ -566,6 +593,9 @@ static bool parse_options(const char* options) {
         } else if (option == "soft_install") {
             g_config.soft_install = true;
 
+        } else if (option == "capture_ul") {
+            g_config.capture_ul = true;
+
         } else if (!option.empty()) {
             ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
             return false;
@@ -631,6 +661,23 @@ static bool install() {
 
     INFO(g_config.verbose, "hook installed at vtable slot %d", write_slot);
     g_installed = true;
+
+    if (g_config.capture_ul) {
+        if (g_patch_stdout._init(
+                HP_SLOT_INHERITED_ARGS(LogStdoutOutput, LogFileStreamOutput, write, LogDecorations),
+                hooked_xlog_stdout))
+            g_orig_xlog_stdout = g_patch_stdout.orig;
+        else
+            INFO(g_config.verbose, "LogStdoutOutput hook failed (UL stdout not captured)");
+
+        if (g_patch_stderr._init(
+                HP_SLOT_INHERITED_ARGS(LogStderrOutput, LogFileStreamOutput, write, LogDecorations),
+                hooked_xlog_stderr))
+            g_orig_xlog_stderr = g_patch_stderr.orig;
+        else
+            INFO(g_config.verbose, "LogStderrOutput hook failed (UL stderr not captured)");
+    }
+
     return true;
 }
 
@@ -643,6 +690,10 @@ static void uninstall() {
         g_patch.shutdown();
         g_orig_write.store(nullptr, std::memory_order_release);
     }
+
+    g_patch_stdout.revert();
+    g_patch_stderr.revert();
+    g_orig_xlog_stdout = g_orig_xlog_stderr = nullptr;
 
     // Stop pump thread (it final-drains the ring before exiting).
     if (g_pump_thread) {

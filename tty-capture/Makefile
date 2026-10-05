@@ -14,10 +14,10 @@ TEST_DIR = test
 
 # ── Output artefacts ──────────────────────────────────────────────────────────
 
-TARGET     = libtty_compressor.$(LIB_EXT)
-TARGET_WS  = libtty_ws.$(LIB_EXT)
-TARGET_JFR = libtty_jfr.$(LIB_EXT)
-EVENTS_JAR = tty-jfr-events.jar
+TARGET          = libtty_compressor.$(LIB_EXT)
+TARGET_WS       = libtty_ws.$(LIB_EXT)
+TARGET_JFR      = libtty_jfr.$(LIB_EXT)
+JFR_EVENT_BYTES = agents/jfr/tty_log_event_bytes.h
 
 # ── Phony targets ─────────────────────────────────────────────────────────────
 
@@ -34,7 +34,7 @@ EVENTS_JAR = tty-jfr-events.jar
         check-jfr check-jfr-verbose check-jfr-unknown-opt \
         bench-overhead bench-renaissance bench-matrix
 
-all: $(TARGET) $(TARGET_WS) $(TARGET_JFR) $(EVENTS_JAR) \
+all: $(TARGET) $(TARGET_WS) $(TARGET_JFR) \
      $(TEST_DIR)/Test.class
 
 # ── Agent builds ──────────────────────────────────────────────────────────────
@@ -47,18 +47,20 @@ $(TARGET_WS): $(SRC_WS) $(COMMON_H) $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -framework CoreFoundation -o $@ $<
 	@echo "Built: $@"
 
-$(TARGET_JFR): $(SRC_JFR) $(COMMON_H) $(HOTPATCH_H)
+$(TARGET_JFR): $(SRC_JFR) $(COMMON_H) $(HOTPATCH_H) $(JFR_EVENT_BYTES)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
-# ── Java: JFR event jar ───────────────────────────────────────────────────────
+# ── Java: JFR event class and embedded header ────────────────────────────────
 
 agents/jfr/TtyLogEvent.class: $(SRC_JFR_EVENT)
 	javac -d agents/jfr $<
 
-$(EVENTS_JAR): agents/jfr/TtyLogEvent.class
-	jar cf $@ -C agents/jfr TtyLogEvent.class
-	@echo "Built: $@"
+$(JFR_EVENT_BYTES): agents/jfr/TtyLogEvent.class
+	xxd -i $< | sed \
+	    's/^unsigned char [^[]*\[\]/static const uint8_t kTtyLogEventClass[]/; \
+	     s/^unsigned int [^=]*= /static const jsize kTtyLogEventClassLen = /' > $@
+	@echo "Generated: $@"
 
 # ── Java: test programs ───────────────────────────────────────────────────────
 
@@ -87,7 +89,7 @@ test-ws: $(TARGET_WS) $(TEST_DIR)/Test.class
 	[ -n "$$gz" ] && ls -lh "$$gz" || true; \
 	rm -f log_file_*.gz
 
-test-jfr: $(TARGET_JFR) $(EVENTS_JAR) $(TEST_DIR)/Test.class
+test-jfr: $(TARGET_JFR) $(TEST_DIR)/Test.class
 	@rm -f tty_jfr_test.jfr
 	java -agentpath:$(CURDIR)/$(TARGET_JFR)=verbose \
 	     -XX:StartFlightRecording=filename=$(CURDIR)/tty_jfr_test.jfr,dumponexit=true \
@@ -384,7 +386,7 @@ check-ws-gz: $(TARGET_WS) $(TEST_DIR)/Test.class
 # ════════════════════════════════════════════════════════════════════════════════
 
 # Basic: JFR recording contains TtyLog events.
-check-jfr: $(TARGET_JFR) $(EVENTS_JAR) $(TEST_DIR)/Test.class
+check-jfr: $(TARGET_JFR) $(TEST_DIR)/Test.class
 	@rm -f _check_jfr.jfr
 	@java -agentpath:$(CURDIR)/$(TARGET_JFR) \
 	     -XX:StartFlightRecording=filename=$(CURDIR)/_check_jfr.jfr,dumponexit=true \
@@ -399,7 +401,7 @@ check-jfr: $(TARGET_JFR) $(EVENTS_JAR) $(TEST_DIR)/Test.class
 	   || { echo "FAIL: check-jfr (0 events in recording)"; exit 1; }
 
 # verbose emits [tty-jfr] to stderr.
-check-jfr-verbose: $(TARGET_JFR) $(EVENTS_JAR) $(TEST_DIR)/Test.class
+check-jfr-verbose: $(TARGET_JFR) $(TEST_DIR)/Test.class
 	@output=$$(java -agentpath:$(CURDIR)/$(TARGET_JFR)=verbose \
 	     -XX:StartFlightRecording=filename=$(CURDIR)/_chk_verbose.jfr,dumponexit=true \
 	     -XX:+PrintCompilation -Xlog:disable \
@@ -448,7 +450,7 @@ bench-matrix: $(TARGET) $(TARGET_WS) $(TARGET_JFR)
 # ── Clean ─────────────────────────────────────────────────────────────────────
 
 clean:
-	rm -f $(TARGET) $(TARGET_WS) $(TARGET_JFR) $(EVENTS_JAR) \
+	rm -f $(TARGET) $(TARGET_WS) $(TARGET_JFR) $(JFR_EVENT_BYTES) \
 	      agents/jfr/TtyLogEvent.class \
 	      $(TEST_DIR)/*.class \
 	      log_file_*.gz _check_jfr.jfr _chk_verbose.jfr \
