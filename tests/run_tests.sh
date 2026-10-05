@@ -70,17 +70,17 @@ run_check "Thread.getName() returns random adjective-noun names" \
     java -agentpath:"$REPO/thread-namer/libthread_namer.dylib" \
          -cp "$REPO/thread-namer" ThreadNamer
 
-# ── tty-hijack ─────────────────────────────────────────────────────────────────
-echo "[tty-hijack]"
+# ── tty-capture ────────────────────────────────────────────────────────────────
+echo "[tty-capture]"
 # Pin the capture to an isolated logdir: the agent writes the gz into the
-# JVM's cwd by default, so checking "$REPO/tty-hijack" without logdir= only
+# JVM's cwd by default, so checking "$REPO/tty-capture" without logdir= only
 # passed by accident via stale files left in that directory.
 GZDIR=$(mktemp -d)
-java -agentpath:"$REPO/tty-hijack/libtty_hijack.dylib=quiet,logdir=$GZDIR" \
+java -agentpath:"$REPO/tty-capture/libtty_compressor.dylib"=quiet,logdir="$GZDIR" \
      -XX:+PrintCompilation -Xlog:disable \
-     -cp "$REPO/tty-hijack" Test 2>&1 | head -1 >/dev/null || true
-printf "  %-55s" "tty-hijack .gz file created ... "
-if ls "$GZDIR"/tty_hijack_*.log.gz >/dev/null 2>&1; then
+     -cp "$REPO/tty-capture/test" Test 2>&1 | head -1 >/dev/null || true
+printf "  %-55s" "tty-capture .gz file created ... "
+if ls "$GZDIR"/log_file_*.gz >/dev/null 2>&1; then
     echo "PASS"
     PASS=$((PASS+1))
 else

@@ -1,4 +1,4 @@
-AGENTS = gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
+AGENTS = gc-toggle thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
 	allocation-tracker method-call-counter \
 	jit-cost osr-detector handshake-watch metaspace-grow-shrink-watch \
 	experiments/suspend-immunity experiments/intrinsic-killer \
@@ -40,7 +40,7 @@ clean:
 	done
 
 # Convenience: build + test a single agent
-gc-toggle thread-hider thread-namer tty-hijack npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks jit-cost osr-detector handshake-watch:
+gc-toggle thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks jit-cost osr-detector handshake-watch:
 	$(MAKE) -C $@ all
 	$(MAKE) -C $@ test
 
@@ -77,7 +77,7 @@ ZSTD_PREFIX  ?= /opt/homebrew/opt/zstd
 TIDY_SDK := $(shell xcrun -sdk macosx --show-sdk-path 2>/dev/null)
 
 TIDY_INCLUDES := -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) -I$(REPO_ROOT) -I$(REPO_ROOT)/hotpatch \
-                 -I$(REPO_ROOT)/tty-hijack
+                 -I$(REPO_ROOT)/tty-capture
 ifneq ($(strip $(TIDY_SDK)),)
 TIDY_INCLUDES += -isysroot $(TIDY_SDK)
 endif
