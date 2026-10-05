@@ -241,6 +241,7 @@ static HprofState* get_dw_state(void* dw, uint8_t first_byte) {
 }
 
 static bool g_stream_completed = false; // 0x2C record seen this session (g_mutex)
+static bool g_marker_injected = false;  // inline buffer splice fired this session (g_mutex)
 
 static void reset_dw_states() {
     for (size_t i = 0; i < kDwStateCap; i++) {
@@ -1062,6 +1063,37 @@ static void verify_and_repair_dump_fd(int fd) {
     }
 }
 
+// Splices the 23-byte MARKER_RECORD into a finished HPROF file immediately
+// after the 31-byte file header, shifting all subsequent content up by 23
+// bytes.  Used as a fallback when the inline buffer injection in
+// replacement_flush could not fire (e.g. parallel mode where DumpMerger
+// writes HEAP_DUMP_END directly to the file fd, bypassing DumpWriter::flush).
+static constexpr size_t HPROF_FILE_HDR_LEN = 31;
+static void splice_marker_into_fd(const char* path, int fd) {
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < (off_t)(HPROF_FILE_HDR_LEN + 1)) return;
+    off_t orig_size = st.st_size;
+    if (ftruncate(fd, orig_size + (off_t)MARKER_LEN) < 0) return;
+    static const size_t BLK = 65536;
+    uint8_t* tmp = (uint8_t*)malloc(BLK);
+    if (!tmp) return;
+    off_t src = orig_size;
+    bool ok = true;
+    while (src > (off_t)HPROF_FILE_HDR_LEN && ok) {
+        off_t start = src - (off_t)BLK;
+        if (start < (off_t)HPROF_FILE_HDR_LEN) start = (off_t)HPROF_FILE_HDR_LEN;
+        size_t sz = (size_t)(src - start);
+        ok = (pread(fd, tmp, sz, start) == (ssize_t)sz) &&
+             (pwrite(fd, tmp, sz, start + (off_t)MARKER_LEN) == (ssize_t)sz);
+        src = start;
+    }
+    free(tmp);
+    if (ok) {
+        pwrite(fd, MARKER_RECORD, MARKER_LEN, (off_t)HPROF_FILE_HDR_LEN);
+        HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker into %s", path);
+    }
+}
+
 static char g_dump_path[4096] = {};
 static char g_pending_path[4096] = {}; // set before run_sanitized_dump_ret, copied after reset
 
@@ -1169,8 +1201,8 @@ static void complete_dump_session() {
                     path, kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
         } else {
             if (!g_sanitizer_config.no_verify_sweep) verify_and_repair_dump_fd(ffd);
-            // Marker is prepended inline in the flush buffer before HEAP_DUMP_END;
-            // no post-dump file splice needed.
+            if (!g_marker_injected && !g_sanitizer_config.skip_marker)
+                splice_marker_into_fd(path, ffd);
         }
         close(ffd);
     }
@@ -1300,6 +1332,7 @@ static void JNICALL replacement_flush(void* self) {
             memmove(buf + MARKER_LEN, buf, sizeof(kEndRec));
             memcpy(buf, MARKER_RECORD, MARKER_LEN);
             *(size_t*)((char*)self + g_off_pos) = MARKER_LEN + sizeof(kEndRec);
+            g_marker_injected = true;
             HP_INFO("heap-dumper-sanitizer: injected 0xDE redact marker before HEAP_DUMP_END");
         }
     }
@@ -1357,6 +1390,7 @@ static constexpr size_t JMM_DUMPHEAP0_SLOT_INDEX = 30;
 static void reset_dump_session() {
     reset_dw_states();
     g_stream_completed = false;
+    g_marker_injected = false;
     g_zeroed_arrays.store(0, std::memory_order_relaxed);
     g_zeroed_bytes.store(0, std::memory_order_relaxed);
     g_repaired_arrays.store(0, std::memory_order_relaxed);
@@ -1392,19 +1426,48 @@ static void revert_flush_patch_if_active();
 
 static void finish_sanitized_dump() {
     if (g_stream_completed) return; // flush hook already completed + verified
-    // The dump never reached HEAP_DUMP_END (writer error, OOM abort, I/O
-    // error).  The file is an incomplete stub: leave it untouched (in-stream
-    // sanitization already covered whatever bytes were written) and revert.
     revert_flush_patch_if_active();
     HP_INFO("heap-dumper-sanitizer: zeroed %llu prim arrays, %llu bytes",
             (unsigned long long)g_zeroed_arrays.load(std::memory_order_relaxed),
             (unsigned long long)g_zeroed_bytes.load(std::memory_order_relaxed));
-    HP_ERR("heap-dumper-sanitizer: dump ended without HPROF_HEAP_DUMP_END — "
-           "incomplete dump file; sweep and marker splice skipped");
     g_total_zeroed_arrays.fetch_add(g_zeroed_arrays.load(std::memory_order_relaxed),
                                     std::memory_order_relaxed);
     g_total_zeroed_bytes.fetch_add(g_zeroed_bytes.load(std::memory_order_relaxed),
                                    std::memory_order_relaxed);
+
+    // In parallel mode (-parallel=N) DumpMerger::merge_done() writes
+    // HEAP_DUMP_END directly to the output file fd, bypassing DumpWriter::flush.
+    // The dump is complete; the inline buffer injection never fired.  Open the
+    // finished file and run the verify sweep + file-level marker splice.
+    char path[4096];
+    pthread_mutex_lock(&g_mutex);
+    strncpy(path, g_dump_path, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    size_t writers_seen = g_dw_writers_seen;
+    pthread_mutex_unlock(&g_mutex);
+
+    int ffd = (path[0] != '\0') ? open(path, O_RDWR) : -1;
+    if (ffd < 0) {
+        HP_ERR("heap-dumper-sanitizer: dump ended without HPROF_HEAP_DUMP_END — "
+               "incomplete dump file; sweep and marker splice skipped");
+        return;
+    }
+    DumpFileKind kind = sniff_dump_fd(ffd);
+    if (kind != DumpFileKind::PLAIN_HPROF) {
+        HP_ERR("heap-dumper-sanitizer: dump ended without HPROF_HEAP_DUMP_END and file is not "
+               "plain HPROF (%s) — sweep and marker splice skipped",
+               kind == DumpFileKind::GZIP ? "gzip stream" : "not an HPROF file");
+        close(ffd);
+        return;
+    }
+    HP_INFO("heap-dumper-sanitizer: parallel dump complete (writers=%zu), running post-dump "
+            "sweep + marker splice on %s",
+            writers_seen, path);
+    if (!g_sanitizer_config.no_verify_sweep) verify_and_repair_dump_fd(ffd);
+    if (!g_marker_injected && !g_sanitizer_config.skip_marker) splice_marker_into_fd(path, ffd);
+    close(ffd);
+    HP_INFO("heap-dumper-sanitizer: session complete, writers=%zu degradedFlushes=%llu",
+            writers_seen, (unsigned long long)g_degraded_flushes.load(std::memory_order_relaxed));
 }
 
 static void block_unsanitized_dump(const char* reason) {
