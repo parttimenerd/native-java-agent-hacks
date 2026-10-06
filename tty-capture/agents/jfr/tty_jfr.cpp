@@ -464,11 +464,11 @@ static bool install() {
                     hp::find_symbol("libjvm", hp::make_vtable_sym("defaultStream").c_str()));
                 const bool free = slot >= 0 && cls_vtab && vtable[slot] == cls_vtab[2 + slot];
 
-                if (slot >= 0 && !free) ERR("defaultStream::write already redirected — not chaining");
+                if (slot >= 0 && !free)
+                    ERR("defaultStream::write already redirected — not chaining");
 
-                if (free && g_tty_patch.prepare(
-                                stream,
-                                HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
+                if (free && g_tty_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write,
+                                                                     char const*, unsigned long))) {
                     g_orig_tty_write = reinterpret_cast<TtyWriteFn>(vtable[slot]);
                     g_tty_patch.patch_slot(slot, reinterpret_cast<void*>(hooked_tty_write));
                     g_tty_patch.commit(stream);
@@ -619,8 +619,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     // buffered and skip_original_write takes effect from the start.
     {
         void* sym = hp::find_symbol("libjvm", hp::syms::tty);
-        if (sym && *static_cast<void**>(sym))
-            install_tty();
+        if (sym && *static_cast<void**>(sym)) install_tty();
     }
 
     INFO(g_config.verbose, "loaded — buffering writes until VMInit");
