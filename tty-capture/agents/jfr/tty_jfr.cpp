@@ -417,34 +417,68 @@ static bool init_jni(JNIEnv* env) {
 
 // ── Install / uninstall ───────────────────────────────────────────────────────
 
+static bool g_installed = false;
+
+// Hook _tty only — safe to call before VMInit.
+static void install_tty() {
+    if (g_tty_patch.is_active()) return;
+
+    void* tty_sym = hp::find_symbol("libjvm", hp::syms::tty);
+    if (!tty_sym) return;
+    void* stream = *static_cast<void**>(tty_sym);
+    if (!stream) return;
+
+    void** vtable = *static_cast<void***>(stream);
+    const int slot =
+        hp::find_vtable_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
+    auto** cls_vtab = static_cast<void**>(
+        hp::find_symbol("libjvm", hp::make_vtable_sym("defaultStream").c_str()));
+    if (slot < 0 || !cls_vtab || vtable[slot] != cls_vtab[2 + slot]) return;
+
+    if (g_tty_patch.prepare(stream,
+                            HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
+        g_orig_tty_write = reinterpret_cast<TtyWriteFn>(vtable[slot]);
+        g_tty_patch.patch_slot(slot, reinterpret_cast<void*>(hooked_tty_write));
+        g_tty_patch.commit(stream);
+        INFO(g_config.verbose, "_tty hook installed (slot %d)", slot);
+    }
+}
+
 static bool install() {
+    if (g_installed) return true;
+
     bool any_hook = false;
 
     // Hook 1: _tty (defaultStream) ─────────────────────────────────────────────
-    void* tty_sym = hp::find_symbol("libjvm", hp::syms::tty);
-    if (tty_sym) {
-        void* stream = *static_cast<void**>(tty_sym);
-        if (stream) {
-            void** vtable = *static_cast<void***>(stream);
-            const int slot = hp::find_vtable_slot(
-                HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
-            auto** cls_vtab = static_cast<void**>(
-                hp::find_symbol("libjvm", hp::make_vtable_sym("defaultStream").c_str()));
-            const bool free = slot >= 0 && cls_vtab && vtable[slot] == cls_vtab[2 + slot];
-
-            if (slot >= 0 && !free) ERR("defaultStream::write already redirected — not chaining");
-
-            if (free && g_tty_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write, char const*,
-                                                                 unsigned long))) {
-                g_orig_tty_write = reinterpret_cast<TtyWriteFn>(vtable[slot]);
-                g_tty_patch.patch_slot(slot, reinterpret_cast<void*>(hooked_tty_write));
-                g_tty_patch.commit(stream);
-                INFO(g_config.verbose, "_tty hook installed (slot %d)", slot);
-                any_hook = true;
-            }
-        }
+    if (g_tty_patch.is_active()) {
+        any_hook = true; // already installed by install_tty()
     } else {
-        ERR("_tty not found in libjvm");
+        void* tty_sym = hp::find_symbol("libjvm", hp::syms::tty);
+        if (tty_sym) {
+            void* stream = *static_cast<void**>(tty_sym);
+            if (stream) {
+                void** vtable = *static_cast<void***>(stream);
+                const int slot = hp::find_vtable_slot(
+                    HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
+                auto** cls_vtab = static_cast<void**>(
+                    hp::find_symbol("libjvm", hp::make_vtable_sym("defaultStream").c_str()));
+                const bool free = slot >= 0 && cls_vtab && vtable[slot] == cls_vtab[2 + slot];
+
+                if (slot >= 0 && !free) ERR("defaultStream::write already redirected — not chaining");
+
+                if (free && g_tty_patch.prepare(
+                                stream,
+                                HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
+                    g_orig_tty_write = reinterpret_cast<TtyWriteFn>(vtable[slot]);
+                    g_tty_patch.patch_slot(slot, reinterpret_cast<void*>(hooked_tty_write));
+                    g_tty_patch.commit(stream);
+                    INFO(g_config.verbose, "_tty hook installed (slot %d)", slot);
+                    any_hook = true;
+                }
+            }
+        } else {
+            ERR("_tty not found in libjvm");
+        }
     }
 
     // Hook 2: LogStdoutOutput::write ────────────────────────────────────────────
@@ -467,6 +501,7 @@ static bool install() {
         any_hook = true;
     }
 
+    if (any_hook) g_installed = true;
     return any_hook;
 }
 
@@ -580,12 +615,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (!hp::setup_events(jvmti, "tty-jfr", cbs, {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
         return JNI_ERR;
 
-    // Attempt early install so pre-VMInit output (e.g. -XX:+PrintCompilation)
-    // is buffered and skip_original_write takes effect from the start.
+    // Hook _tty early so pre-VMInit output (e.g. -XX:+PrintCompilation) is
+    // buffered and skip_original_write takes effect from the start.
     {
         void* sym = hp::find_symbol("libjvm", hp::syms::tty);
         if (sym && *static_cast<void**>(sym))
-            (void)install();
+            install_tty();
     }
 
     INFO(g_config.verbose, "loaded — buffering writes until VMInit");
