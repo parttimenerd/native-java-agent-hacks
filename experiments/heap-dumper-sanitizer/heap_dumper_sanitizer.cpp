@@ -1296,17 +1296,12 @@ static void JNICALL replacement_flush(void* self) {
     // result.  Falls back to the global layout when scan is inconclusive
     // (rare: if a segment writer's first flush is too short to parse).
 
-    // We need to find the DwState slot for this writer BEFORE we can read buf.
-    // To do that we need at least a candidate buf. Try the global layout first;
-    // if plausible use it, otherwise run a fresh per-writer scan.
+    // Determine per-writer field offsets. Start from global offsets (the main
+    // DumpWriter's layout), then override with a fresh per-writer scan for any
+    // writer not yet cached. We always prefer scan_layout over a global-offset
+    // probe because parallel segment writers may be a different subclass.
     int off_buf = g_off_buffer, off_pos = g_off_pos;
     size_t cap = g_buf_cap;
-
-    // Look up or allocate a DwState slot for this writer (needed below).
-    // We use a sentinel slot pointer to track the layout for this writer.
-    // To find the right DwState we do a two-phase lookup:
-    //   phase 1: try global offsets for a quick read.
-    //   phase 2: if global offsets don't work, re-discover per-writer.
     {
         // Check if per-writer layout has been cached already.
         bool found_slot = false;
@@ -1322,22 +1317,28 @@ static void JNICALL replacement_flush(void* self) {
             }
         }
         if (!found_slot) {
-            // New writer: try global offsets first, then fall back to per-scan.
-            void* bp = nullptr;
-            if (!safe_probe((char*)self + g_off_buffer, &bp, sizeof(bp)) || !ptr_plausible(bp)) {
-                // Global offsets don't work for this writer — run a fresh scan.
-                LayoutScan ls2;
-                if (scan_layout(self, ls2) && ls2.buffer >= 0 && ls2.npos > 0) {
-                    off_buf = ls2.buffer;
-                    cap = ls2.cap;
-                    off_pos = ls2.pos_cands[0];
+            // New writer: always run a fresh per-writer scan first.
+            // We cannot rely on the global offset (discovered from the main DumpWriter)
+            // because parallel segment writers may be a different subclass with a
+            // different object layout (e.g. _buffer at +0x8 vs the main's +0x78).
+            // A coincidentally plausible value at self+g_off_buffer would silently
+            // use the wrong offset and produce incorrect sanitization.
+            LayoutScan ls2;
+            if (scan_layout(self, ls2) && ls2.buffer >= 0 && ls2.npos > 0) {
+                off_buf = ls2.buffer;
+                cap = ls2.cap;
+                off_pos = ls2.pos_cands[0];
+                if (ls2.buffer != g_off_buffer) {
                     HP_INFO("heap-dumper-sanitizer: per-writer layout for %p: "
                             "_buffer=+0x%x _pos=+0x%x cap=%zu",
                             self, off_buf, off_pos, cap);
-                    // Cache in DwState for this writer (will be done below in get_dw_state).
-                } else {
-                    // Cannot determine layout for this writer — pass through.
-                    // The post-dump verification sweep will catch residuals.
+                }
+            } else {
+                // Scan inconclusive: fall back to global offsets.
+                void* bp = nullptr;
+                if (!safe_probe((char*)self + g_off_buffer, &bp, sizeof(bp)) ||
+                    !ptr_plausible(bp)) {
+                    // Global offsets also fail — pass through.
                     pthread_mutex_unlock(&g_mutex);
                     g_orig_flush(self);
                     return;
