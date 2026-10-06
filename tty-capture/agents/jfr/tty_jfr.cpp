@@ -6,7 +6,8 @@
  *   Hook: hp::InstanceVtablePatch on the _tty singleton.
  *   Captures: -XX:+PrintCompilation, deopt, thread dumps, etc.
  *
- * Source 2 — LogFileStreamOutput::write (stdout & stderr UL outputs):
+ * Source 2 — LogFileStreamOutput::write (stdout & stderr UL outputs, opt-in):
+ *   Enabled with: capture_ul option.
  *   Hook: hp::VtablePatch on LogStdoutOutput / LogStderrOutput vtables.
  *   Captures: -Xlog:gc, -Xlog:compilation, etc. without needing ::tty routing.
  *   Level and tags are read from the LogDecorations struct at verified offsets
@@ -26,7 +27,11 @@
  *   jfr print --events me.bechberger.TtyLog out.jfr
  *
  * Options (comma-separated, via -agentpath:...=<options>):
- *   verbose      print agent lifecycle messages to stderr
+ *   verbose              print agent lifecycle messages to stderr
+ *   capture_ul           also capture UL output routed to stdout/stderr
+ *                        (e.g. -Xlog:gc, -Xlog:compilation — off by default)
+ *   skip_original_write  capture without forwarding (silences JVM tty output)
+ *   soft_install         continue loading even if a vtable hook fails
  *
  * Startup fails (JNI_ERR) on unknown options.
  *
@@ -60,6 +65,9 @@ static constexpr std::string_view kAgent = "tty-jfr";
 
 struct Config {
     bool verbose = false;
+    bool capture_ul = false;
+    bool skip_original_write = false;
+    bool soft_install = false;
 };
 
 static Config g_config;
@@ -243,7 +251,7 @@ static hp::VtablePatch<XlogWriteFn> g_patch_stderr;
 
 static void hooked_xlog_write(void* self, const void* decorations, const char* msg,
                               XlogWriteFn orig) noexcept {
-    if (orig) orig(self, decorations, msg);
+    if (orig && !g_config.skip_original_write) orig(self, decorations, msg);
     if (!msg) return;
 
     g_stats.writes.fetch_add(1, std::memory_order_relaxed);
@@ -276,7 +284,7 @@ static TtyWriteFn g_orig_tty_write = nullptr;
 static hp::InstanceVtablePatch g_tty_patch;
 
 static void hooked_tty_write(void* self, const char* str, size_t len) noexcept {
-    if (g_orig_tty_write) g_orig_tty_write(self, str, len);
+    if (g_orig_tty_write && !g_config.skip_original_write) g_orig_tty_write(self, str, len);
 
     if (!str || len == 0) return;
 
@@ -440,7 +448,8 @@ static bool install() {
     }
 
     // Hook 2: LogStdoutOutput::write ────────────────────────────────────────────
-    if (g_patch_stdout._init(
+    if (g_config.capture_ul &&
+        g_patch_stdout._init(
             HP_SLOT_INHERITED_ARGS(LogStdoutOutput, LogFileStreamOutput, write, LogDecorations),
             hooked_xlog_stdout)) {
         g_orig_xlog_stdout = g_patch_stdout.orig;
@@ -449,7 +458,8 @@ static bool install() {
     }
 
     // Hook 3: LogStderrOutput::write ────────────────────────────────────────────
-    if (g_patch_stderr._init(
+    if (g_config.capture_ul &&
+        g_patch_stderr._init(
             HP_SLOT_INHERITED_ARGS(LogStderrOutput, LogFileStreamOutput, write, LogDecorations),
             hooked_xlog_stderr)) {
         g_orig_xlog_stderr = g_patch_stderr.orig;
@@ -488,7 +498,9 @@ static void uninstall() {
 
 static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv* env, jthread) {
     if (init_jni(env)) {
-        install();
+        const bool ok = install();
+        if (!ok && !g_config.soft_install)
+            ERR("no hooks installed — JFR events will not be emitted");
         const size_t flushed = drain_buffer(env);
         INFO(g_config.verbose, "flushed %zu pre-init buffered writes", flushed);
         start_drain_thread();
@@ -520,7 +532,11 @@ static bool parse_options(const char* options) {
         } else if (option == "quiet") {
             // no-op: default is already non-verbose; accepted for compatibility
         } else if (option == "capture_ul") {
-            // no-op: tty_jfr always captures UL stdout/stderr
+            g_config.capture_ul = true;
+        } else if (option == "skip_original_write") {
+            g_config.skip_original_write = true;
+        } else if (option == "soft_install") {
+            g_config.soft_install = true;
         } else if (!option.empty()) {
             ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
             return false;
@@ -563,6 +579,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 
     if (!hp::setup_events(jvmti, "tty-jfr", cbs, {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
         return JNI_ERR;
+
+    // Attempt early install so pre-VMInit output (e.g. -XX:+PrintCompilation)
+    // is buffered and skip_original_write takes effect from the start.
+    {
+        void* sym = hp::find_symbol("libjvm", hp::syms::tty);
+        if (sym && *static_cast<void**>(sym))
+            (void)install();
+    }
 
     INFO(g_config.verbose, "loaded — buffering writes until VMInit");
     return JNI_OK;

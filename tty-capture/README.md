@@ -9,7 +9,7 @@ internal `tty` stream (`defaultStream`) — the same stream used by
 |---|---|---|
 | **tty_compressor** | `libtty_compressor` | Writes a gzip-compressed log file on VM exit |
 | **tty_ws** | `libtty_ws` | Streams each line live to a browser over WebSocket; also writes a gz backup |
-| **tty_jfr** | `libtty_jfr` | Emits each write as a custom JFR event (`me.bechberger.TtyLog`); also hooks UL stdout/stderr outputs |
+| **tty_jfr** | `libtty_jfr` | Emits each write as a custom JFR event (`me.bechberger.TtyLog`); add `capture_ul` to also hook UL stdout/stderr outputs |
 
 > **Don't need an agent?** Read [`docs/alternatives.md`](docs/alternatives.md) —
 > `-XX:+UnlockDiagnosticVMOptions -XX:+LogVMOutput -XX:LogFile=jit.log` may be enough.
@@ -60,8 +60,8 @@ Anything written through HotSpot's global `tty` (`defaultStream`):
 | `-XX:+PrintTieredEvents` | ✓ |
 | SIGQUIT / `kill -3` thread dumps | ✓ |
 | `-Xlog:*::tty` (any UL tag routed to tty) | ✓ |
-| `-Xlog:gc` (UL to stdout, not tty) | ✗ by default · ✓ with `capture_ul` (compressor/ws) · ✓ jfr |
-| `-Xlog:gc::stderr` (UL to stderr) | ✗ by default · ✓ with `capture_ul` (compressor/ws) · ✓ jfr |
+| `-Xlog:gc` (UL to stdout, not tty) | ✗ by default · ✓ with `capture_ul` (compressor/ws/jfr) |
+| `-Xlog:gc::stderr` (UL to stderr) | ✗ by default · ✓ with `capture_ul` (compressor/ws/jfr) |
 | `System.out` / `System.err` | ✗ |
 
 Route Unified Logging through `tty` with the third `-Xlog` field for selective capture:
@@ -154,22 +154,25 @@ java -agentpath:/path/to/libtty_jfr.dylib \
 jfr print --events me.bechberger.TtyLog out.jfr
 ```
 
-Hooks both `_tty` (for `PrintCompilation` etc.) **and** `LogStdoutOutput` /
-`LogStderrOutput` (for `-Xlog:...:stdout` / `:stderr`), so it captures all JVM
-diagnostic output without needing `::tty` routing.
+Hooks `_tty` (for `PrintCompilation` etc.) by default. Add `capture_ul` to also
+capture `-Xlog:...:stdout` / `:stderr` output via `LogStdoutOutput` /
+`LogStderrOutput`, without needing `::tty` routing.
 
 **Options:**
 
 | Option | Default | Description |
 |---|---|---|
 | `verbose` | off | Lifecycle messages to stderr |
+| `capture_ul` | off | Also capture UL output routed to stdout/stderr (e.g. `-Xlog:gc`) |
+| `skip_original_write` | off | Capture without forwarding (silences JVM tty output) |
+| `soft_install` | off | Load even if a vtable hook fails |
 
 ---
 
 ## Test suite
 
 ```sh
-make check-all          # 24 checks across all three agents
+make check-all          # 27 checks across all three agents
 make check              # compressor basics
 make check-ws           # WS agent basics
 make check-jfr          # JFR events present in recording
@@ -187,7 +190,7 @@ make bench-renaissance  # Renaissance suite overhead (downloads JAR on first run
 | compressor: no-tty → no gz, soft_install, stress, gz integrity | `check-no-flags-empty` `check-soft-install` `check-stress` `check-gz-content` |
 | GC routing: `::tty` captured, `::stdout` not captured | `check-gc-tty` `check-gc-ul-not-captured` |
 | WS: gz backup, verbose, skip, unknown-opt, gz valid | `check-ws` `check-ws-verbose` `check-ws-skip` `check-ws-unknown-opt` `check-ws-gz` |
-| JFR: events present, verbose, unknown-opt | `check-jfr` `check-jfr-verbose` `check-jfr-unknown-opt` |
+| JFR: events present, verbose, unknown-opt, skip, soft_install, capture_ul | `check-jfr` `check-jfr-verbose` `check-jfr-unknown-opt` `check-jfr-skip` `check-jfr-soft-install` `check-jfr-ul` |
 
 ---
 

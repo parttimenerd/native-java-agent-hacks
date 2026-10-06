@@ -32,6 +32,7 @@ JFR_EVENT_BYTES = agents/jfr/tty_log_event_bytes.h
         check-ws check-ws-verbose check-ws-port check-ws-unknown-opt \
         check-ws-gz check-ws-skip \
         check-jfr check-jfr-verbose check-jfr-unknown-opt \
+        check-jfr-skip check-jfr-soft-install check-jfr-ul \
         bench-overhead bench-renaissance bench-matrix
 
 all: $(TARGET) $(TARGET_WS) $(TARGET_JFR) \
@@ -419,6 +420,41 @@ check-jfr-unknown-opt: $(TARGET_JFR) $(TEST_DIR)/Test.class
 	   && echo "PASS: check-jfr-unknown-opt (exit $$ret)" \
 	   || { echo "FAIL: check-jfr-unknown-opt (expected non-zero)"; exit 1; }
 
+# skip_original_write: JFR still records events but tty output suppressed.
+check-jfr-skip: $(TARGET_JFR) $(TEST_DIR)/Test.class
+	@output=$$(java -agentpath:$(CURDIR)/$(TARGET_JFR)=skip_original_write \
+	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test 2>&1); \
+	 if echo "$$output" | grep -v '^\[' | grep -q '::'; then \
+	     echo "FAIL: check-jfr-skip (compile lines leaked to stderr)"; exit 1; \
+	 else \
+	     echo "PASS: check-jfr-skip"; \
+	 fi
+
+# soft_install: agent loads without error even when hooks may fail.
+check-jfr-soft-install: $(TARGET_JFR) $(TEST_DIR)/Test.class
+	@java -agentpath:$(CURDIR)/$(TARGET_JFR)=soft_install \
+	     -XX:StartFlightRecording=filename=$(CURDIR)/_chk_jfr_soft.jfr,dumponexit=true \
+	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
+	 rm -f _chk_jfr_soft.jfr; \
+	 [ "$$ret" -eq 0 ] \
+	   && echo "PASS: check-jfr-soft-install (exit 0)" \
+	   || { echo "FAIL: check-jfr-soft-install (got exit $$ret)"; exit 1; }
+
+# capture_ul: -Xlog:gc UL output appears as TtyLog events when opt-in.
+check-jfr-ul: $(TARGET_JFR) $(TEST_DIR)/GcLogTest.class
+	@rm -f _chk_jfr_ul.jfr
+	@java -agentpath:$(CURDIR)/$(TARGET_JFR)=capture_ul \
+	     -XX:StartFlightRecording=filename=$(CURDIR)/_chk_jfr_ul.jfr,dumponexit=true \
+	     -Xlog:gc:stdout -Xmx64m \
+	     $(TEST_CP) GcLogTest >/dev/null 2>&1 || true
+	@[ -f _chk_jfr_ul.jfr ] || { echo "FAIL: check-jfr-ul (no .jfr file)"; exit 1; }
+	@events=$$(jfr print --events me.bechberger.TtyLog _chk_jfr_ul.jfr 2>/dev/null \
+	            | grep -ci 'gc\|heap\|pause' || true); \
+	 rm -f _chk_jfr_ul.jfr; \
+	 [ "$$events" -gt 0 ] \
+	   && echo "PASS: check-jfr-ul ($$events GC events captured)" \
+	   || { echo "FAIL: check-jfr-ul (no GC events in recording)"; exit 1; }
+
 # ════════════════════════════════════════════════════════════════════════════════
 # check-all: runs every CI check
 # ════════════════════════════════════════════════════════════════════════════════
@@ -430,7 +466,8 @@ check-all: \
     check-pid check-no-flags-empty check-soft-install \
     check-stress check-gz-content check-gc-tty check-gc-ul-not-captured \
     check-ws check-ws-verbose check-ws-skip check-ws-unknown-opt check-ws-gz \
-    check-jfr check-jfr-verbose check-jfr-unknown-opt
+    check-jfr check-jfr-verbose check-jfr-unknown-opt \
+    check-jfr-skip check-jfr-soft-install check-jfr-ul
 	@echo ""
 	@echo "═══════════════════════════════════"
 	@echo "   ALL CHECKS PASSED"
