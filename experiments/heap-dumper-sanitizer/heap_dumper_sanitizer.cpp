@@ -1347,7 +1347,20 @@ static void JNICALL replacement_flush(void* self) {
     }
 
     void* buf_raw = nullptr;
-    if (!safe_probe((char*)self + off_buf, &buf_raw, sizeof(buf_raw)) || !ptr_plausible(buf_raw)) {
+    if (!safe_probe((char*)self + off_buf, &buf_raw, sizeof(buf_raw))) {
+        g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
+    if (buf_raw == nullptr) {
+        // Buffer already freed — parallel worker finished before our hook ran.
+        // Nothing to sanitize; pass through without counting as degraded.
+        pthread_mutex_unlock(&g_mutex);
+        g_orig_flush(self);
+        return;
+    }
+    if (!ptr_plausible(buf_raw)) {
         g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&g_mutex);
         g_orig_flush(self);
