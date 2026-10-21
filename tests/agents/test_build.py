@@ -13,6 +13,7 @@ AGENTS = [
     "safepoint-logger",
     "jit-suppressor",
     "method-call-counter",
+    "instruction-hooks",
     "experiments/suspend-immunity",
     "experiments/intrinsic-killer",
     "experiments/dcmd-policy",

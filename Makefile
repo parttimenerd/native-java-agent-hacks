@@ -1,4 +1,4 @@
-AGENTS = gc-toggle thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
+AGENTS = gc-toggle thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks instruction-hooks \
 	allocation-tracker method-call-counter \
 	jit-cost osr-detector handshake-watch metaspace-grow-shrink-watch \
 	experiments/suspend-immunity experiments/intrinsic-killer \
