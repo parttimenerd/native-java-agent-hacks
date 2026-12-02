@@ -65,8 +65,8 @@ def test_disjoint_agents_coexist():
     disjoint mechanisms, so both load and the JVM runs to completion."""
     out, code = _load([
         ("experiments/dcmd-policy", "heap_dump=refuse"),
-        ("method-call-counter", "method=java/lang/String.length"),
+        ("experiments/method-call-counter", "method=java/lang/String.length"),
     ])
     assert code == 0, f"disjoint agents must coexist, got {code}:\n{out}"
     assert "dcmd-policy" in out, f"dcmd-policy did not load:\n{out}"
-    assert "method-call-counter" in out, f"method-call-counter did not load:\n{out}"
+    assert "experiments/method-call-counter" in out, f"method-call-counter did not load:\n{out}"

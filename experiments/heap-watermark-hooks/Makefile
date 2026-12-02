@@ -1,4 +1,4 @@
-include ../common.mk
+include ../../common.mk
 
 TARGETS = libheap_watermark_hooks.$(LIB_EXT)
 API_JAR = heap-watermark-hooks-api.jar

@@ -3,7 +3,7 @@ import re
 
 from conftest import REPO, agent, run
 
-_AGENT = agent("metaspace-grow-shrink-watch")
+_AGENT = agent("experiments/metaspace-grow-shrink-watch")
 _CP = f"{REPO}/metaspace-grow-shrink-watch"
 # A low initial MetaspaceSize forces the threshold to actually grow as the demo
 # retains hidden classes; a high cap leaves room to climb.

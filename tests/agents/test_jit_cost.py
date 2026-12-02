@@ -6,7 +6,7 @@ from conftest import _run_agent_demo
 
 def test_jit_cost_patches_both_compilers_and_reports():
     out, code = _run_agent_demo(
-        "jit-cost", "JitCostDemo",
+        "experiments/jit-cost", "JitCostDemo",
         extra_java=["-XX:+TieredCompilation", "-XX:CompileThreshold=200"])
     assert code == 0, f"demo exited {code}:\n{out}"
     # Both tiers patched (distinct vtables).
@@ -22,7 +22,7 @@ def test_jit_cost_patches_both_compilers_and_reports():
 
 def test_jit_cost_top_report_names_a_method():
     out, code = _run_agent_demo(
-        "jit-cost", "JitCostDemo",
+        "experiments/jit-cost", "JitCostDemo",
         extra_java=["-XX:+TieredCompilation", "-XX:CompileThreshold=200"])
     assert code == 0, f"demo exited {code}:\n{out}"
     # Slowest-compiles table must name at least one Java method (Class::method).
@@ -33,7 +33,7 @@ def test_jit_cost_top_report_names_a_method():
 
 def test_jit_cost_clean_jvm_no_crash():
     out, code = _run_agent_demo(
-        "jit-cost", "JitCostDemo",
+        "experiments/jit-cost", "JitCostDemo",
         extra_java=["-XX:+TieredCompilation", "-XX:CompileThreshold=200"])
     assert code == 0, f"exit {code}:\n{out}"
     assert "A fatal error has been detected" not in out, out[-2000:]

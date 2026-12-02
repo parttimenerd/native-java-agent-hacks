@@ -5,7 +5,7 @@ from conftest import _run_agent_demo
 
 
 def test_osr_detector_counts_osr_and_normal():
-    out, code = _run_agent_demo("osr-detector", "OsrDemo",
+    out, code = _run_agent_demo("experiments/osr-detector", "OsrDemo",
                                 extra_java=["-XX:+TieredCompilation"])
     assert code == 0, f"demo exited {code}:\n{out}"
     assert re.search(r"osr-detector: patched Compiler::compile_method", out), \
@@ -20,7 +20,7 @@ def test_osr_detector_counts_osr_and_normal():
 
 
 def test_osr_detector_clean_jvm_no_crash():
-    out, code = _run_agent_demo("osr-detector", "OsrDemo",
+    out, code = _run_agent_demo("experiments/osr-detector", "OsrDemo",
                                 extra_java=["-XX:+TieredCompilation"])
     assert code == 0, f"exit {code}:\n{out}"
     assert "A fatal error has been detected" not in out, out[-2000:]

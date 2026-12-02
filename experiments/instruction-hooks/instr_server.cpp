@@ -176,7 +176,7 @@ static std::string html_page() {
          "Interpreter-only (run the target with <code>-Xint</code>). "
          "Auto-refreshes every 2s.</p>";
     if (!ih::hooking_supported())
-        s += "<p style='color:#f85149'>Hooking is x86_64-only on this build; "
+        s += "<p style='color:#f85149'>Hooking is not supported on this platform; "
              "discovery/counts shown, add is disabled.</p>";
     s += "<table><tr><th>#</th><th>instruction</th><th>codelet</th>"
          "<th>count</th><th>hook</th><th>action</th></tr>";

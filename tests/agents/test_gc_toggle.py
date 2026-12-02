@@ -139,7 +139,7 @@ def test_allocation_tracker_with_gc_toggle_both_load_orders():
     G1CollectedHeap vtable. A naive interaction would shadow one agent's hooks
     depending on -agentpath order. Probe both orders: both agents must count
     and both must revert cleanly."""
-    alloc = agent("allocation-tracker")
+    alloc = agent("experiments/allocation-tracker")
     gct = agent("gc-toggle")  # no =quiet: must observe the VMDeath revert line
     for first, second, tag in [(alloc, gct, "alloc,gct"), (gct, alloc, "gct,alloc")]:
         out, code = run(

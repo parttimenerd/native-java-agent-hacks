@@ -1,4 +1,4 @@
-include ../common.mk
+include ../../common.mk
 
 TARGET = libhandshake_watch.$(LIB_EXT)
 

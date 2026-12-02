@@ -33,7 +33,7 @@
  * Category: 🛠 Useful
  */
 
-#include "../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 #include "hotpatch/hotpatch_jni.h"
 
 #include <jvmti.h>

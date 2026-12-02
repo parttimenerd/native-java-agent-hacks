@@ -1,4 +1,4 @@
-include ../common.mk
+include ../../common.mk
 
 # Collision-free scratch prefix for this agent's test outputs
 # (see HP_TMP_ROOT in common.mk): concurrent pytest/run_tests.sh runs

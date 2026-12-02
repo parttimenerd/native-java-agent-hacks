@@ -1,4 +1,4 @@
-include ../common.mk
+include ../../common.mk
 
 TARGET = libjit_cost.$(LIB_EXT)
 

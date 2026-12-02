@@ -26,7 +26,7 @@ def test_method_call_counter_interpreted_mode():
     """method-call-counter swaps _from_interpreted_entry / _i2i_entry. Under
     -Xint every call flows through the interpreted path only — counts must be
     exact (no compiled-code bypass)."""
-    lib = agent("method-call-counter")
+    lib = agent("experiments/method-call-counter")
     out, code = run(
         ["java", f"-agentpath:{lib}=method=Demo.work1,method=Demo.work2",
          "-Xint", "-cp", f"{REPO}/method-call-counter", "Demo"], timeout=90)
@@ -80,7 +80,7 @@ def test_method_call_counter_concurrent_class_loaders(tmp_path):
     """ClassPrepare can fire concurrently on different loader threads; the
     agent's patch path must be serialized (round-9 fix) so two racing patches
     claim distinct slots and both methods are counted exactly."""
-    lib = agent("method-call-counter")
+    lib = agent("experiments/method-call-counter")
     if not os.path.exists(lib):
         pytest.skip("method-call-counter agent not built")
     if platform.machine().lower() not in ("aarch64", "arm64"):

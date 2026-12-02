@@ -1,4 +1,4 @@
-include ../common.mk
+include ../../common.mk
 
 TARGET = libmetaspace_grow_shrink_watch.$(LIB_EXT)
 

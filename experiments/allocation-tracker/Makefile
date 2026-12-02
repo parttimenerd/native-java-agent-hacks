@@ -1,4 +1,4 @@
-include ../common.mk
+include ../../common.mk
 
 TARGETS = liballocation_tracker.$(LIB_EXT)
 all: $(TARGETS) Demo.class

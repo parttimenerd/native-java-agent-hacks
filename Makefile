@@ -1,6 +1,6 @@
-AGENTS = gc-toggle hello-patch interrupt-suppressor thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
-	allocation-tracker method-call-counter \
-	jit-cost osr-detector handshake-watch metaspace-grow-shrink-watch \
+AGENTS = gc-toggle hello-patch interrupt-suppressor thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor \
+	experiments/heap-watermark-hooks experiments/allocation-tracker experiments/method-call-counter \
+	experiments/jit-cost experiments/osr-detector experiments/handshake-watch experiments/metaspace-grow-shrink-watch \
 	experiments/suspend-immunity experiments/intrinsic-killer \
 	experiments/exception-suppressor experiments/jit-logger experiments/thread-dump-spy \
 	experiments/jfr-throttle-override experiments/memory-pool-faker \

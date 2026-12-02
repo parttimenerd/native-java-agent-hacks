@@ -1,6 +1,6 @@
 // Vtable slots used by osr-detector.
 #pragma once
-#include "../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 
 // C1: base-class Compiler::compile_method(ciEnv*, ciMethod*, int, bool,
 // DirectiveSet*).  HP_SLOT_ARGS pins the ciEnv overload.

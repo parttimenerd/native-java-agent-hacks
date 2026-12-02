@@ -29,8 +29,8 @@
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
 
-#include "../hotpatch/hotpatch.h"
-#include "../hotpatch/hotpatch_jni.h"
+#include "../../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch_jni.h"
 
 #include <jvmti.h>
 #include <atomic>

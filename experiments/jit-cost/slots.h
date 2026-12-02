@@ -1,6 +1,6 @@
 // Vtable slots used by jit-cost.
 #pragma once
-#include "../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 
 // C1 compiler: base class Compiler::compile_method(ciEnv*, ciMethod*, int,
 // bool, DirectiveSet*).  HP_SLOT_ARGS pins the ciEnv overload (there is also a

@@ -9,7 +9,7 @@ from conftest import REPO, run, agent
 def _run_demo(tmp_path):
     repo = tmp_path / "jfrrepo"
     repo.mkdir(exist_ok=True)
-    lib = agent("handshake-watch")
+    lib = agent("experiments/handshake-watch")
     cp = f"{REPO}/handshake-watch"
     return run([
         "java",

@@ -1,4 +1,4 @@
-include ../common.mk
+include ../../common.mk
 
 TARGET = libosr_detector.$(LIB_EXT)
 

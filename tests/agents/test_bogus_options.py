@@ -27,7 +27,7 @@ def test_agents_survive_bogus_options(spec):
 # crashing. (dcmd-policy reads options and has its own strict-parser module.)
 
 OPTIONLESS_AGENTS = [
-    "gc-toggle", "safepoint-logger", "method-call-counter", "allocation-tracker",
+    "gc-toggle", "safepoint-logger", "experiments/method-call-counter", "experiments/allocation-tracker",
     "experiments/suspend-immunity", "experiments/intrinsic-killer",
     "experiments/system-gc-interceptor", "experiments/structured-jvm-log-bridge",
     "experiments/heap-dumper-sanitizer", "experiments/jfr-throttle-override",

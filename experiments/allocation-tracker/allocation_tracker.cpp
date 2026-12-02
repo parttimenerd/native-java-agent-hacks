@@ -30,7 +30,7 @@
  * Verified on: SapMachine 25, 26 aarch64 macOS Sequoia.
  */
 
-#include "../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 #include "hotpatch/hotpatch_jni.h"
 #include <jvmti.h>
 #include <jni.h>
