@@ -29,7 +29,8 @@ all: $(BUILD_DIR)/Makefile
 	@cp $(BUILD_DIR)/libhotpatch_bench.$(LIB_EXT)    libhotpatch_bench.$(LIB_EXT) 2>/dev/null || true
 
 $(BUILD_DIR)/Makefile:
-	@$(HP_LOCK) cmake -B $(BUILD_DIR) -S .
+	@$(HP_LOCK) cmake -B $(BUILD_DIR) -S . \
+	  $(if $(shell xcrun --show-sdk-path 2>/dev/null),-DCMAKE_OSX_SYSROOT=$(shell xcrun --show-sdk-path 2>/dev/null))
 
 # test runs BOTH logging backends: the cmake/ctest suite (HP_USE_SPDLOG) and
 # the tests/ Makefile standalone suite (fprintf backend).
