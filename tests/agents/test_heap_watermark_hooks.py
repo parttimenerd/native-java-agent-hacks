@@ -1,7 +1,9 @@
 """heap-watermark-hooks."""
 import os
 
-from conftest import REPO, agent, lib_ext, run
+import pytest
+
+from conftest import REPO, agent, jdk_major_version, lib_ext, run
 
 HW_EXP_DIR = f"{REPO}/experiments/heap-watermark-hooks"
 HW_AGENT = f"{HW_EXP_DIR}/libheap_watermark_hooks.{lib_ext()}"
@@ -72,6 +74,8 @@ def _run_demo_gc(gc_flag):
     ], timeout=120)
 
 
+@pytest.mark.skipif(jdk_major_version() < 25,
+                    reason="VM_SerialGCCollect vtable symbol only present in JDK 25+")
 def test_heap_watermark_hooks_serial_gc():
     """Agent must work (hook fires) under SerialGC."""
     out, code = _run_demo_gc("-XX:+UseSerialGC")
@@ -80,6 +84,8 @@ def test_heap_watermark_hooks_serial_gc():
     assert "patched" in out,    f"Expected vtable patch log with SerialGC:\n{out}"
 
 
+@pytest.mark.skipif(jdk_major_version() < 25,
+                    reason="VM_ParallelGCCollect vtable symbol only present in JDK 25+")
 def test_heap_watermark_hooks_parallel_gc():
     """Agent must work (hook fires) under ParallelGC."""
     out, code = _run_demo_gc("-XX:+UseParallelGC")

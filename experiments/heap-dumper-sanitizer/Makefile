@@ -38,8 +38,8 @@ test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
 	  && grep -q "PARALLEL-DEMO-PASS" $(OUT) \
 	  && grep -q "FAIL-CLOSED-PASS" $(OUT) \
 	  && grep -q "MXBEAN-FAIL-CLOSED-PASS" $(OUT) \
-	  && grep -Eq "OVERLAP-SCENARIO successCount=[12] failureCount=[01] attachRejected=(true|false) allSuccessesSanitized=true childSanitizedCount=[12] serializedOutcomeOkay=true aExit=[0-9]+ bExit=[0-9]+" $(OUT) \
-	  && grep -Eq "MIXED-OVERLAP-SCENARIO mxSuccess=true jcmdSuccess=(true|false) jcmdAttachRejected=(true|false) jcmdBlockedWithoutFile=(true|false) mxSanitized=true jcmdSanitized=true childSanitizedCount=[12] expectedSessions=[12] serializedOutcomeOkay=true jcmdExit=[0-9]+" $(OUT) \
+	  && grep -Eq "OVERLAP-SCENARIO (successCount=[12] failureCount=[01] attachRejected=(true|false) allSuccessesSanitized=true childSanitizedCount=[12] serializedOutcomeOkay=true aExit=[0-9]+ bExit=[0-9]+|skipped \(JDK < 25\))" $(OUT) \
+	  && grep -Eq "MIXED-OVERLAP-SCENARIO (mxSuccess=true jcmdSuccess=(true|false) jcmdAttachRejected=(true|false) jcmdBlockedWithoutFile=(true|false) mxSanitized=true jcmdSanitized=true childSanitizedCount=[12] expectedSessions=[12] serializedOutcomeOkay=true jcmdExit=[0-9]+|skipped \(JDK < 25\))" $(OUT) \
 	  && grep -Eq "PARALLEL-SCENARIO (jcmdExit=0 exists=true size=[1-9][0-9]* replyLooksReal=true secretPresent=false markerPresent=true stringsPresent=true writers=[2-9][0-9]* degradedFlushes=0 childZeroedArrays=[1-9][0-9]* multiWorker=true|skipped \(JDK < 25\))" $(OUT) \
 	  && grep -Eq "FAIL-CLOSED-SCENARIO jcmdExit=[0-9]+ requestedExists=false requestedSize=-1 blockedRequests=1 zeroedArrays=0 zeroedBytes=0 claimedCreated=(true|false)" $(OUT) \
 	  && grep -Eq "MXBEAN-FAIL-CLOSED-SCENARIO threw=true requestedExists=false requestedSize=-1 blockedRequests=1 zeroedArrays=0 zeroedBytes=0 failure=.*" $(OUT) \

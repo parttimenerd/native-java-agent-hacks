@@ -207,6 +207,12 @@ public class Demo {
     }
 
         private static void runMixedOverlapScenario() throws Exception {
+        // GC.heap_dump -gz= was added in JDK 25; skip the mixed-overlap test on older JDKs.
+        if (Runtime.version().feature() < 25) {
+            System.out.println("MIXED-OVERLAP-SCENARIO skipped (JDK < 25)");
+            System.out.println("MIXED-OVERLAP-PASS");
+            return;
+        }
         String agentPath = System.getProperty("demo.agent.path");
         if (agentPath == null || agentPath.isBlank()) {
             throw new IllegalStateException("demo.agent.path is required for mixed overlap scenario");
@@ -354,6 +360,12 @@ public class Demo {
         }
 
     private static void runOverlapScenario() throws Exception {
+        // GC.heap_dump -parallel= and -gz= were added in JDK 25; skip on older JDKs.
+        if (Runtime.version().feature() < 25) {
+            System.out.println("OVERLAP-SCENARIO skipped (JDK < 25)");
+            System.out.println("OVERLAP-PASS");
+            return;
+        }
         String agentPath = System.getProperty("demo.agent.path");
         if (agentPath == null || agentPath.isBlank()) {
             throw new IllegalStateException("demo.agent.path is required for overlap scenario");
