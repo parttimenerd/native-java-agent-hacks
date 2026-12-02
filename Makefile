@@ -27,16 +27,24 @@ test:
 	  $(MAKE) -C $$d test || exit 1; \
 	done
 
+TECHNIQUES = vtable-shared-patch vtable-instance-patch inline-trampoline method-ptr-surgery
+
 check:
 	@for d in $(AGENTS); do \
 	  $(MAKE) -C $$d check || exit 1; \
 	done
 	$(MAKE) -C math-live check
+	@for d in $(TECHNIQUES); do \
+	  $(MAKE) -C techniques/$$d check || exit 1; \
+	done
 	@echo "=== All checks passed ==="
 
 clean:
 	@for d in $(AGENTS) math-live; do \
 	  $(MAKE) -C $$d clean 2>/dev/null || true; \
+	done
+	@for d in $(TECHNIQUES); do \
+	  $(MAKE) -C techniques/$$d clean 2>/dev/null || true; \
 	done
 
 # Convenience: build + test a single agent

@@ -28,3 +28,4 @@ hotpatch/tests/hotpatch_standalone_tests
 
 # tty-jfr: build-generated class embedding header (generated from TtyLogEvent.class)
 tty-capture/agents/jfr/tty_log_event_bytes.h
+techniques/*/demo
