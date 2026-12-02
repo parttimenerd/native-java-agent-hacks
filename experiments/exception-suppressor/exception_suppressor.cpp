@@ -1,5 +1,5 @@
 /*
- * exception-suppressor — 🤯 crazy bat shit vtable hack
+ * exception-suppressor — vtable patch on AsyncExceptionHandshake
  *
  * Patches AsyncExceptionHandshake::do_thread() (slot 0) — the method
  * the JVM calls to deliver asynchronous exceptions to a thread.
@@ -16,7 +16,7 @@
  * will hang instead of crashing.  Suppressing ThreadDeath makes threads
  * un-stoppable.  This is intentionally dangerous — for educational purposes.
  *
- * Category: 🤯 Crazy bat shit
+ * Category: Dangerous demo
  */
 
 #include <jvmti.h>
@@ -62,7 +62,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable<do_thread_fn_t>(ASYNC_EXCEPTION_DO_THREAD, replacement_do_thread);
+    auto& p = g_ctx.patch_vtable(ASYNC_EXCEPTION_DO_THREAD, (do_thread_fn_t)replacement_do_thread);
     if (!g_ctx.ok()) {
         HP_ERR("exception-suppressor: vtable patch failed");
         return JNI_ERR;
@@ -81,6 +81,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     return JNI_OK;
 }
 
-extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
     cb_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

@@ -20,6 +20,7 @@ REVERT_CASES = [
     # revert proof lives in test_tty_capture_gz_contains_real_tty_output.
     ("safepoint-logger",                   r"safepoint-logger: patches reverted"),
     ("method-call-counter",                r"method-call-counter: reverted [1-9]\d* Method\* patch"),
+    ("handshake-watch",                    r"handshake-watch: patches reverted"),
     ("allocation-tracker",                 r"allocation-tracker: [12] patches reverted"),
     ("heap-watermark-hooks",               r"heap-watermark-hooks: [1-9]\d* GC checks, [1-9]\d* hook firings"),
     ("experiments/suspend-immunity",       r"suspend-immunity: patch reverted on VMDeath"),
@@ -56,7 +57,7 @@ def test_every_patch_agent_reverts_on_vmdeath(agent_dir, marker):
 
 DOUBLE_LOAD_AGENTS = [
     "gc-toggle", "hello-patch", "thread-hider", "thread-namer", "safepoint-logger",
-    "method-call-counter", "allocation-tracker",
+    "method-call-counter", "handshake-watch", "allocation-tracker",
     "experiments/suspend-immunity", "experiments/intrinsic-killer",
     "experiments/dcmd-policy", "experiments/system-gc-interceptor",
     "experiments/structured-jvm-log-bridge", "experiments/heap-dumper-sanitizer",

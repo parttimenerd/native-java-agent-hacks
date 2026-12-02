@@ -14,11 +14,7 @@ JitSuppressor.class: JitSuppressor.java
 JitSuppressorDemo.class: JitSuppressorDemo.java JitSuppressor.class
 	javac JitSuppressorDemo.java
 
-test: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
-	@echo "=== jit-suppressor test ==="
-	java -XX:+PrintCompilation \
-	     -agentpath:$(CURDIR)/$(TARGET) \
-	     -cp . JitSuppressorDemo 2>&1
+test: check
 
 check: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
 	@set -o pipefail; set -e; output=$$(java -XX:+PrintCompilation \

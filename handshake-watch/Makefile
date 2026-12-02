@@ -18,12 +18,7 @@ $(TARGET): handshake_watch.cpp slots.h $(HOTPATCH_H)
 HandshakeDemo.class: HandshakeDemo.java
 	javac HandshakeDemo.java
 
-test: $(TARGET) HandshakeDemo.class
-	@echo "=== handshake-watch smoke test (JFR drives handshakes) ==="
-	@mkdir -p $(JFR_REPO)
-	java $(JFR_FLAGS) \
-	     -agentpath:$(CURDIR)/$(TARGET) \
-	     -cp . HandshakeDemo 2>&1
+test: check
 
 check: $(TARGET) HandshakeDemo.class
 	@mkdir -p $(JFR_REPO)
