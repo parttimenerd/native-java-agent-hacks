@@ -152,6 +152,8 @@ static bool token_ok(const char* query) {
     if (!query_param(query, "token", t, sizeof t)) return false;
     unsigned diff = 0; // constant-time compare
     for (size_t i = 0; i < sizeof g_token; i++)
+        // NOLINTNEXTLINE(clang-analyzer-core.UndefinedBinaryOperatorResult) — t filled by
+        // query_param
         diff |= (unsigned char)(t[i] ^ g_token[i]);
     return diff == 0;
 }
