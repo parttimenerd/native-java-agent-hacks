@@ -31,6 +31,10 @@
 #include <ctime>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libkern/OSCacheControl.h> // sys_icache_invalidate
+#endif
 
 // ── HotSpot DispatchTable geometry (stable on modern HotSpot lol) ────────────────
 // Not readable from gHotSpotVMStructs/IntConstants (TosState and the tables are
@@ -181,11 +185,100 @@ static constexpr int WRAPPER_MAX = 128; // wrapper slot size in the exec page
 static constexpr int IH_PAGE_SIZE = 4096;
 static_assert(NUM_STATES * WRAPPER_MAX <= IH_PAGE_SIZE,
               "all state wrappers must fit in one exec page");
+#elif defined(__aarch64__)
+// clang-format off
+// AArch64 wrapper codelet.
+//
+// Frame layout (288 = 0x120 bytes):
+//   [sp+0x000] x29, x30  (fp, lr)
+//   [sp+0x010] x0 .. x17 (9 stp pairs, caller-saved integer regs)
+//   [sp+0x0A0] q0 .. q7  (4 stp-q pairs, caller-saved SIMD regs)
+//   Literal pool at end of code (after br):
+//     [pc-relative] &ih_dispatch
+//     [pc-relative] orig
+//
+// bc and state are encoded as MOVZ immediates at codegen time.
+// x2 is used as scratch for the blr; x16 (IP0) is used for the final br.
+// HotSpot's dedicated interpreter regs (x19-x28) are callee-saved and
+// are therefore preserved across the ih_dispatch C call automatically.
+static int build_wrapper(void* out, int bc, int state, void* orig) {
+    Emit e(out);
+    // ── instruction encoders ──────────────────────────────────────────────────
+    auto stp_pre = [](int xa, int xb, int imm) -> uint32_t { // stp xA,xB,[sp,#imm]!
+        return 0xA9800000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+    };
+    auto stp_off = [](int xa, int xb, int imm) -> uint32_t { // stp xA,xB,[sp,#imm]
+        return 0xA9000000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+    };
+    auto stp_q   = [](int qa, int qb, int imm) -> uint32_t { // stp qA,qB,[sp,#imm]
+        return 0xAD000000u | (uint32_t)(((imm/16)&0x7f)<<15) | (uint32_t)(qb<<10) | (31u<<5) | (uint32_t)qa;
+    };
+    auto ldp_off = [](int xa, int xb, int imm) -> uint32_t { // ldp xA,xB,[sp,#imm]
+        return 0xA9400000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+    };
+    auto ldp_q   = [](int qa, int qb, int imm) -> uint32_t { // ldp qA,qB,[sp,#imm]
+        return 0xAD400000u | (uint32_t)(((imm/16)&0x7f)<<15) | (uint32_t)(qb<<10) | (31u<<5) | (uint32_t)qa;
+    };
+    auto ldp_post= [](int xa, int xb, int imm) -> uint32_t { // ldp xA,xB,[sp],#imm
+        return 0xA8C00000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+    };
+    auto movz_x  = [](int xd, uint16_t imm) -> uint32_t {    // movz xD,#imm
+        return 0xD2800000u | (uint32_t)((uint32_t)imm<<5) | (uint32_t)xd;
+    };
+    auto ldr_lit = [](int xd, int off) -> uint32_t {          // ldr xD,[pc,#off]
+        return 0x58000000u | (uint32_t)(((off/4)&0x7ffff)<<5) | (uint32_t)xd;
+    };
+    // ── save ──────────────────────────────────────────────────────────────────
+    e.u32(stp_pre(29, 30, -0x120));         // stp x29,x30,[sp,#-0x120]!
+    e.u32(stp_off(0,  1,  0x10));           // stp x0,x1,[sp,#0x10]
+    e.u32(stp_off(2,  3,  0x20));           // stp x2,x3,[sp,#0x20]
+    e.u32(stp_off(4,  5,  0x30));           // stp x4,x5,[sp,#0x30]
+    e.u32(stp_off(6,  7,  0x40));           // stp x6,x7,[sp,#0x40]
+    e.u32(stp_off(8,  9,  0x50));           // stp x8,x9,[sp,#0x50]
+    e.u32(stp_off(10, 11, 0x60));           // stp x10,x11,[sp,#0x60]
+    e.u32(stp_off(12, 13, 0x70));           // stp x12,x13,[sp,#0x70]
+    e.u32(stp_off(14, 15, 0x80));           // stp x14,x15,[sp,#0x80]
+    e.u32(stp_off(16, 17, 0x90));           // stp x16,x17,[sp,#0x90]
+    e.u32(stp_q(0, 1, 0xA0));              // stp q0,q1,[sp,#0xA0]
+    e.u32(stp_q(2, 3, 0xC0));              // stp q2,q3,[sp,#0xC0]
+    e.u32(stp_q(4, 5, 0xE0));              // stp q4,q5,[sp,#0xE0]
+    e.u32(stp_q(6, 7, 0x100));             // stp q6,q7,[sp,#0x100]
+    // ── call ih_dispatch(bc, state) ───────────────────────────────────────────
+    e.u32(movz_x(0, (uint16_t)bc));         // movz x0,#bc
+    e.u32(movz_x(1, (uint16_t)state));      // movz x1,#state
+    // ldr x2 at byte 64; dispatch literal at byte 136 → offset = 72 bytes
+    e.u32(ldr_lit(2, 72));                  // ldr x2,[pc,#72] (&ih_dispatch)
+    e.u32(0xD63F0040u);                     // blr x2
+    // ── restore ───────────────────────────────────────────────────────────────
+    e.u32(ldp_q(0, 1, 0xA0));              // ldp q0,q1,[sp,#0xA0]
+    e.u32(ldp_q(2, 3, 0xC0));              // ldp q2,q3,[sp,#0xC0]
+    e.u32(ldp_q(4, 5, 0xE0));              // ldp q4,q5,[sp,#0xE0]
+    e.u32(ldp_q(6, 7, 0x100));             // ldp q6,q7,[sp,#0x100]
+    e.u32(ldp_off(0,  1,  0x10));          // ldp x0,x1,[sp,#0x10]
+    e.u32(ldp_off(2,  3,  0x20));          // ldp x2,x3,[sp,#0x20]
+    e.u32(ldp_off(4,  5,  0x30));          // ldp x4,x5,[sp,#0x30]
+    e.u32(ldp_off(6,  7,  0x40));          // ldp x6,x7,[sp,#0x40]
+    e.u32(ldp_off(8,  9,  0x50));          // ldp x8,x9,[sp,#0x50]
+    e.u32(ldp_off(10, 11, 0x60));          // ldp x10,x11,[sp,#0x60]
+    e.u32(ldp_off(12, 13, 0x70));          // ldp x12,x13,[sp,#0x70]
+    e.u32(ldp_off(14, 15, 0x80));          // ldp x14,x15,[sp,#0x80]
+    e.u32(ldp_off(16, 17, 0x90));          // ldp x16,x17,[sp,#0x90]
+    e.u32(ldp_post(29, 30, 0x120));        // ldp x29,x30,[sp],#0x120
+    // ── jump to original codelet ─────────────────────────────────────────────
+    // ldr x16 at byte 128; orig literal at byte 144 → offset = 16 bytes
+    e.u32(ldr_lit(16, 16));                 // ldr x16,[pc,#16] (orig)
+    e.u32(0xD61F0200u);                     // br x16
+    // ── literal pool ─────────────────────────────────────────────────────────
+    e.u64((uint64_t)(void*)&ih_dispatch);   // .quad &ih_dispatch  (at byte 136)
+    e.u64((uint64_t)orig);                  // .quad orig          (at byte 144)
+    return e.len(); // 152 bytes
+}
+// clang-format on
+static constexpr int WRAPPER_MAX = 160; // 152 bytes of code + literals, padded to 160
+static constexpr int IH_PAGE_SIZE = 4096;
+static_assert(NUM_STATES * WRAPPER_MAX <= IH_PAGE_SIZE,
+              "all state wrappers must fit in one exec page");
 #else
-// Hook codegen is only verified on x86_64.  A correct aarch64 wrapper (stp/ldp
-// x0..x30 + q0, sp-align, blr, br) needs validation on real Apple Silicon and
-// is a TODO — until then discovery works everywhere but hooking refuses rather
-// than run unverified code on the interpreter's hottest path.
 static int build_wrapper(void*, int, int, void*) {
     return 0;
 }
@@ -195,7 +288,38 @@ static constexpr int IH_PAGE_SIZE = 4096;
 
 } // namespace
 
-// ── Dispatch-table patch / restore for one bytecode (call under g_lock) ──────
+// ── Exec-page helpers (platform-specific) ────────────────────────────────────
+// On macOS aarch64 the kernel enforces W^X strictly: MAP_JIT is required to get
+// a page that can hold JIT code, and pthread_jit_write_protect_np must be called
+// to toggle between write and execute permission.  On all other platforms the
+// hotpatch.h helpers (plain mmap + mprotect) are sufficient.
+#if defined(__APPLE__) && defined(__aarch64__)
+static void* ih_exec_page_alloc(size_t len) {
+    void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    pthread_jit_write_protect_np(false); // allow writes
+    return p;
+}
+static bool ih_exec_page_seal(void* page, size_t len) {
+    pthread_jit_write_protect_np(true); // switch to execute
+    sys_icache_invalidate(page, len);
+    return true;
+}
+static void ih_exec_page_free(void* page, size_t len) {
+    hp::exec_page_free(page, len);
+}
+#else
+static void* ih_exec_page_alloc(size_t len) {
+    return hp::exec_page_alloc(len);
+}
+static bool ih_exec_page_seal(void* page, size_t len) {
+    return hp::exec_page_seal(page, len);
+}
+static void ih_exec_page_free(void* page, size_t len) {
+    hp::exec_page_free(page, len);
+}
+#endif
 
 // Generate one wrapper per populated tos-state into the (still RW) page.  Touches only `h`, never
 // the live tables, so a failure here needs no unwinding beyond releasing the page.
@@ -253,16 +377,16 @@ static bool install_dispatch(int bc) {
                    // page as-is
         // Memory for the tampoline writtin in build_wrapper
         void* page =
-            hp::exec_page_alloc(IH_PAGE_SIZE); // RW; flipped to RX once all wrappers are written
+            ih_exec_page_alloc(IH_PAGE_SIZE); // RW; flipped to RX once all wrappers are written
         if (!page) {
             HP_ERR("exec page alloc failed");
             return false;
         }
         BcHook fresh;
         if (!generate_wrappers(bc, (uint8_t*)page, fresh) ||
-            !hp::exec_page_seal(page, IH_PAGE_SIZE)) {
+            !ih_exec_page_seal(page, IH_PAGE_SIZE)) {
             HP_ERR("could not prepare wrappers for bytecode %d — tables untouched", bc);
-            hp::exec_page_free(page, IH_PAGE_SIZE); // never published, safe to release
+            ih_exec_page_free(page, IH_PAGE_SIZE); // never published, safe to release
             return false;
         }
         fresh.page = page;
@@ -316,8 +440,11 @@ static bool resolve_symbols() {
     }
     const size_t want = (size_t)NUM_STATES * DT_LENGTH * sizeof(void*);
     if (normal_sz == 0 && active_sz == 0) {
-        HP_INFO(
-            "dispatch table sizes unavailable on this platform — discovery only, hooking disabled");
+        // macOS: Mach-O symbol table does not store symbol sizes, so find_local_symbol
+        // always returns size=0.  Trust the geometry (NUM_STATES and DT_LENGTH are
+        // HotSpot constants, not platform-specific) and allow hooking.
+        g_layout_ok = true;
+        HP_INFO("dispatch table sizes unavailable — trusting known HotSpot geometry");
     } else if (normal_sz != want || active_sz != want) {
         HP_ERR("dispatch table size mismatch (_normal_table=%zu _active_table=%zu, expected %zu = "
                "%d states x %d x %zu) — unsupported JVM build",
