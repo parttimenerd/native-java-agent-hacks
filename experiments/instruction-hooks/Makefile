@@ -1,10 +1,10 @@
-include ../common.mk
+include ../../common.mk
 
 TARGET = libinstruction_hooks.$(LIB_EXT)
 # Three translation units: the hot-patch/discovery engine, the HTTP panel, and
 # the JVMTI/JNI agent glue that wires them together.
 SRCS   = instr_core.cpp instr_server.cpp instruction_hooks.cpp
-HDRS   = instr_core.h instr_server.h ../hotpatch/hotpatch.h
+HDRS   = instr_core.h instr_server.h ../../hotpatch/hotpatch.h
 
 all: $(TARGET) InstructionHooks.class
 

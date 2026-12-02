@@ -142,21 +142,21 @@ Example (verified) output:
   inert agent.
 - **Hot path discipline.** The hook runs on every execution of the bytecode
   across all threads — keep it tiny and async-signal-safe.
-- **Hook codegen is x86_64-only (verified).** Discovery and the dispatch-patch
-  primitive work on any arch; the register-preserving hook wrapper is
-  implemented and verified on x86_64. A correct aarch64 wrapper (`stp/ldp`
-  x0–x30 + q0, sp-align, `blr`, `br`) needs validation on real Apple Silicon and
-  is a TODO — on other arches `hook()` returns `false` rather than run
-  unverified code on the hottest path.
+- **Hook codegen verified on x86_64 and aarch64.** Discovery and dispatch-patch
+  work on any arch. The register-preserving wrapper codelets are implemented and
+  verified on both x86_64 (Linux) and aarch64 (macOS Apple Silicon). On other
+  architectures `hook()` returns `false` rather than run unverified code.
 - **Version-specific.** The dispatch-table symbols (`TemplateInterpreter::
   _normal_table` / `_active_table`), `Bytecodes::_name`, and the table geometry
   are HotSpot-internal; sizes are validated against the symbol sizes at load.
 
 ## Verified on
 
-OpenJDK 25 (Temurin 25.0.1) · Linux x86_64. Discovery + hook fire + correct
-arithmetic across the hook + clean revert on `VMDeath`, all confirmed. Hooking is
-x86_64 only; elsewhere `hook()` returns `false` and `make check` reports SKIP for
-the hook step. Discovery needs a libjvm that keeps its symbol table and exposes
-the TemplateInterpreter dispatch-table symbols. Not verified on macOS or
-aarch64.
+OpenJDK 25 (Temurin 25.0.1) · Linux x86_64 — Discovery + hook fire + correct
+arithmetic across the hook + clean revert on `VMDeath`, all confirmed.
+
+SapMachine 26 · macOS aarch64 (Apple Silicon) — same confirmations; aarch64
+wrapper codelet (`stp/ldp x0–x17`, `stp/ldp q0–q7`, MOVZ for bc/state,
+LDR-literal + BLR for dispatch, LDR-literal + BR for original) verified.
+Wrapper page uses `MAP_JIT` + `pthread_jit_write_protect_np` (required by
+macOS PPL for JIT pages).

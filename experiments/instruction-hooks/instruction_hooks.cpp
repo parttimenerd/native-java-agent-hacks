@@ -20,8 +20,8 @@
 
 #include "instr_core.h"
 #include "instr_server.h"
-#include "../hotpatch/hotpatch.h"     // hp::parse_log_level, HP_INFO / HP_ERR
-#include "../hotpatch/hotpatch_jni.h" // hp::setup_events, hp::NativeRegistrar
+#include "../../hotpatch/hotpatch.h"     // hp::parse_log_level, HP_INFO / HP_ERR
+#include "../../hotpatch/hotpatch_jni.h" // hp::setup_events, hp::NativeRegistrar
 
 #include <jvmti.h>
 #include <jni.h>

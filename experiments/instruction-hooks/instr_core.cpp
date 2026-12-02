@@ -17,11 +17,12 @@
  * NOT _safept_table, so we never interfere with the interpreter's safepoint
  * path.  The hook trampoline (ih_dispatch) is leaf / async-signal-safe.
  *
- * Verified on: OpenJDK 25 (Temurin 25.0.1) Linux x86_64.
+ * Verified on: OpenJDK 25 (Temurin 25.0.1) Linux x86_64;
+ *              SapMachine 26 macOS aarch64 (Apple Silicon).
  */
 
 #include "instr_core.h"
-#include "../hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 
 #include <cstdio>
 #include <cstring>

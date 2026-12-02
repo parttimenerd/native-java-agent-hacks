@@ -1,4 +1,4 @@
-AGENTS = gc-toggle hello-patch interrupt-suppressor thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks instruction-hooks \
+AGENTS = gc-toggle hello-patch interrupt-suppressor thread-hider thread-namer tty-capture npe-stub hotpatch safepoint-logger jit-suppressor heap-watermark-hooks \
 	allocation-tracker method-call-counter \
 	jit-cost osr-detector handshake-watch metaspace-grow-shrink-watch \
 	experiments/suspend-immunity experiments/intrinsic-killer \
@@ -8,7 +8,8 @@ AGENTS = gc-toggle hello-patch interrupt-suppressor thread-hider thread-namer tt
 	experiments/vmstructs-probe \
 	experiments/structured-jvm-log-bridge \
 	experiments/heap-dumper-sanitizer \
-	experiments/jfr-gz-writer
+	experiments/jfr-gz-writer \
+	experiments/instruction-hooks
 
 .PHONY: all build test check clean format format-check tidy $(AGENTS)
 

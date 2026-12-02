@@ -9,7 +9,7 @@ import pytest
 
 from conftest import REPO, agent, assert_no_crash, run
 
-IH_DIR = f"{REPO}/instruction-hooks"
+IH_DIR = f"{REPO}/experiments/instruction-hooks"
 
 DRIVER = """
 public class HookDriver {
@@ -61,7 +61,7 @@ def driver(tmp_path_factory):
 
 
 def _java(driver, opts, *args, **kw):
-    return run(["java", "-Xint", f"-agentpath:{agent('instruction-hooks')}={opts}",
+    return run(["java", "-Xint", f"-agentpath:{agent('experiments/instruction-hooks')}={opts}",
                 "-cp", f"{IH_DIR}:{driver}", "HookDriver", *args], **kw)
 
 
@@ -120,7 +120,7 @@ def _hooked(port, op):
 def test_panel_security_and_hook_toggle(driver):
     port = _free_port()
     p = subprocess.Popen(
-        ["java", "-Xint", f"-agentpath:{agent('instruction-hooks')}=quiet,port={port}",
+        ["java", "-Xint", f"-agentpath:{agent('experiments/instruction-hooks')}=quiet,port={port}",
          "-cp", f"{IH_DIR}:{driver}", "HookDriver", "serve"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:

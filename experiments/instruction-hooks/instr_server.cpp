@@ -23,7 +23,7 @@
 
 #include "instr_server.h"
 #include "instr_core.h"
-#include "../hotpatch/hotpatch.h" // HP_INFO / HP_ERR / hp::g_log_level
+#include "../../hotpatch/hotpatch.h" // HP_INFO / HP_ERR / hp::g_log_level
 
 #include <cstdio>
 #include <cstring>
