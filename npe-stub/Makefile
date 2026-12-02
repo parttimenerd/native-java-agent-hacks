@@ -51,24 +51,36 @@ define CHECK_EDGE =
 	  || { printf '%s\n' "$$output"; echo "FAIL: npe-stub edge $(1)"; exit 1; }
 endef
 
+JDK_MAJOR := $(shell java -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p')
+
 check: libnpe_hijack_mode0.$(LIB_EXT) libnpe_hijack_mode1.$(LIB_EXT) TestNPE.class TestNPEEdge.class
 	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/libnpe_hijack_mode0.$(LIB_EXT) -cp . TestNPE 0 2>&1); \
 	printf '%s\n' "$$output" | grep -qE 'MODE 0|not found|disab' \
 	  && printf '%s\n' "$$output" | grep -q 'Caught' \
 	  && echo "PASS: npe-stub" \
 	  || { printf '%s\n' "$$output"; echo "FAIL: npe-stub mode 0"; exit 1; }
-	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/libnpe_hijack_mode1.$(LIB_EXT) -cp . TestNPE 1 2>&1); \
-	printf '%s\n' "$$output" | grep -q 'Caught IllegalStateException' \
-	  && printf '%s\n' "$$output" | grep -q 'TestNPE finished normally' \
-	  && ! printf '%s\n' "$$output" | grep -q 'A fatal error has been detected' \
-	  && echo "PASS: npe-stub mode 1" \
-	  || { printf '%s\n' "$$output"; echo "FAIL: npe-stub mode 1"; exit 1; }
+	@# Mode 1 uses compact object header klass bits (JDK 25+); skip on older JDKs
+	@if [ "$(JDK_MAJOR)" -ge 25 ] 2>/dev/null; then \
+	  set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/libnpe_hijack_mode1.$(LIB_EXT) -cp . TestNPE 1 2>&1); \
+	  printf '%s\n' "$$output" | grep -q 'Caught IllegalStateException' \
+	    && printf '%s\n' "$$output" | grep -q 'TestNPE finished normally' \
+	    && ! printf '%s\n' "$$output" | grep -q 'A fatal error has been detected' \
+	    && echo "PASS: npe-stub mode 1" \
+	    || { printf '%s\n' "$$output"; echo "FAIL: npe-stub mode 1"; exit 1; }; \
+	else \
+	  echo "SKIP: npe-stub mode 1 (requires JDK 25+ compact object headers, got JDK $(JDK_MAJOR))"; \
+	fi
+	@if [ "$(JDK_MAJOR)" -ge 25 ] 2>/dev/null; then \
+	  $(MAKE) -f $(firstword $(MAKEFILE_LIST)) _check_mode1_edges; \
+	else \
+	  echo "SKIP: npe-stub mode 1 edges (requires JDK 25+)"; \
+	fi
+	@echo "PASS: npe-stub"
+
+_check_mode1_edges:
 	$(call CHECK_EDGE,subclass,refusing to mutate,OK: subclass kept its type)
-	@# hash: identity hash installed before the throw must survive the surgery
 	$(call CHECK_EDGE,hash,HASH_PRESERVED)
-	@# sameframe: catch dispatched by ORIGINAL type (documented posting order)
 	$(call CHECK_EDGE,sameframe,NPE_HANDLER caught=java.lang.IllegalStateException)
-	@# escape: uncaught NPE must surface as ISE with normal JVM exit code 1
 	@output=$$(java -agentpath:$(CURDIR)/libnpe_hijack_mode1.$(LIB_EXT) -cp . TestNPEEdge escape 2>&1); code=$$?; \
 	[ "$$code" -eq 1 ] \
 	  && printf '%s\n' "$$output" | grep -q 'Exception in thread "main" java.lang.IllegalStateException' \
