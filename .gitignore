@@ -19,6 +19,7 @@ hotpatch/build-j21/
 hotpatch/build-j24/
 hotpatch/build-jdk21/
 hotpatch/build-jdk24/
+hello-patch/vtable_demo
 __pycache__/
 *.pyc
 

@@ -17,8 +17,9 @@ $(DEMO): vtable_demo.cpp
 	$(CXX) -std=c++17 -O1 -Wall -o $@ $<
 	@echo "Built: $@"
 
-test: $(TARGET) HelloPatch.class $(DEMO)
+test: $(TARGET) HelloPatch.class
 	@echo "=== hello-patch: standalone vtable demo (no JVM required) ==="
+	$(CXX) -std=c++17 -O1 -Wall -o $(DEMO) vtable_demo.cpp
 	./$(DEMO)
 	@echo ""
 	@echo "=== hello-patch: G1CollectedHeap::name() InstanceVtablePatch in JVM ==="
