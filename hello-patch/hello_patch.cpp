@@ -65,9 +65,9 @@ static void JNICALL cb_vm_init(jvmtiEnv * /*jvmti*/, JNIEnv * /*env*/, jthread /
         return;
     }
 
-    // Patch just this object's vtable slot for name() — does not touch the
-    // shared G1CollectedHeap vtable in __DATA_CONST.
-    if (!g_patch.apply(heap_obj, HP_SLOT(G1CollectedHeap, name), (void *)replacement_name)) {
+    // HP_SLOT_ARGS with 'const' anchors the slot search to the const overload,
+    // avoiding accidental match if a non-const overload is added in a future JDK.
+    if (!g_patch.apply(heap_obj, HP_SLOT_ARGS(G1CollectedHeap, name, const), (void *)replacement_name)) {
         HP_ERR("hello-patch: InstanceVtablePatch for G1CollectedHeap::name() failed");
         return;
     }

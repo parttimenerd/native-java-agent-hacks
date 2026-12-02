@@ -12,6 +12,8 @@ from conftest import REPO, agent, assert_no_crash, run
 
 REVERT_CASES = [
     ("gc-toggle",                          r"gc-toggle: [1-9]\d* patches reverted"),
+    ("hello-patch",                        r"hello-patch: reverted after [1-9]\d* name\(\) calls"),
+    ("interrupt-suppressor",               r"interrupt-suppressor: reverted after [1-9]\d* interrupt\(\) calls suppressed"),
     ("thread-hider",                       r"VMDeath — \d+ vtable\(s\) restored"),
     ("thread-namer",                       r"thread-namer: \d+ instance vtable\(s\) restored"),
     # tty-capture runs its make test with =quiet (marker suppressed) — its
@@ -53,7 +55,7 @@ def test_every_patch_agent_reverts_on_vmdeath(agent_dir, marker):
 # installs nothing, so double-load is trivially safe).
 
 DOUBLE_LOAD_AGENTS = [
-    "gc-toggle", "thread-hider", "thread-namer", "safepoint-logger",
+    "gc-toggle", "hello-patch", "thread-hider", "thread-namer", "safepoint-logger",
     "method-call-counter", "allocation-tracker",
     "experiments/suspend-immunity", "experiments/intrinsic-killer",
     "experiments/dcmd-policy", "experiments/system-gc-interceptor",
@@ -84,6 +86,7 @@ def test_agent_survives_double_load(agent_dir):
 
 LOAD_MARKERS = [
     ("gc-toggle",                          "G1CollectedHeap vtable patched"),
+    ("hello-patch",                        "G1CollectedHeap::name() patched"),
     ("thread-namer",                       "patched 'main'"),
     ("safepoint-logger",                   "patched doit_prologue+doit_epilogue"),
     ("allocation-tracker",                 "successfully patched G1CollectedHeap"),

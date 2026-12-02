@@ -5,6 +5,8 @@ from conftest import REPO, lib_ext, run
 
 AGENTS = [
     "gc-toggle",
+    "hello-patch",
+    "interrupt-suppressor",
     "thread-hider",
     "thread-namer",
     "tty-capture",
