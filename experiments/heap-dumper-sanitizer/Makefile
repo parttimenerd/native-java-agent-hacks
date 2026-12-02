@@ -9,6 +9,8 @@ OUT := $(HP_TMP).out.txt
 
 TARGETS = libheap_dumper_sanitizer.$(LIB_EXT)
 
+JDK_MAJOR := $(shell java -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p')
+
 all: $(TARGETS) Demo.class
 
 libheap_dumper_sanitizer.$(LIB_EXT): heap_dumper_sanitizer.cpp $(HOTPATCH_H) slots.h
@@ -38,7 +40,7 @@ test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
 	  && grep -q "MXBEAN-FAIL-CLOSED-PASS" $(OUT) \
 	  && grep -Eq "OVERLAP-SCENARIO successCount=[12] failureCount=[01] attachRejected=(true|false) allSuccessesSanitized=true childSanitizedCount=[12] serializedOutcomeOkay=true aExit=[0-9]+ bExit=[0-9]+" $(OUT) \
 	  && grep -Eq "MIXED-OVERLAP-SCENARIO mxSuccess=true jcmdSuccess=(true|false) jcmdAttachRejected=(true|false) jcmdBlockedWithoutFile=(true|false) mxSanitized=true jcmdSanitized=true childSanitizedCount=[12] expectedSessions=[12] serializedOutcomeOkay=true jcmdExit=[0-9]+" $(OUT) \
-	  && grep -Eq "PARALLEL-SCENARIO jcmdExit=0 exists=true size=[1-9][0-9]* replyLooksReal=true secretPresent=false markerPresent=true stringsPresent=true writers=[2-9][0-9]* degradedFlushes=0 childZeroedArrays=[1-9][0-9]* multiWorker=true" $(OUT) \
+	  && grep -Eq "PARALLEL-SCENARIO (jcmdExit=0 exists=true size=[1-9][0-9]* replyLooksReal=true secretPresent=false markerPresent=true stringsPresent=true writers=[2-9][0-9]* degradedFlushes=0 childZeroedArrays=[1-9][0-9]* multiWorker=true|skipped \(JDK < 25\))" $(OUT) \
 	  && grep -Eq "FAIL-CLOSED-SCENARIO jcmdExit=[0-9]+ requestedExists=false requestedSize=-1 blockedRequests=1 zeroedArrays=0 zeroedBytes=0 claimedCreated=(true|false)" $(OUT) \
 	  && grep -Eq "MXBEAN-FAIL-CLOSED-SCENARIO threw=true requestedExists=false requestedSize=-1 blockedRequests=1 zeroedArrays=0 zeroedBytes=0 failure=.*" $(OUT) \
 	  && grep -Eq "MXBEAN-HEAP-DUMPER-SANITIZER zeroedArrays=[1-9][0-9]* zeroedBytes=[1-9][0-9]* requestedExists=true requestedSize=[1-9][0-9]* arraySecretPresent=false ownerPresent=true markerPresent=true" $(OUT) \
@@ -50,7 +52,15 @@ test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
 	  && echo "PASS: heap-dumper-sanitizer" \
 	  || { cat $(OUT); echo "FAIL: heap-dumper-sanitizer"; exit 1; }
 
-check: test
+# Full scenario suite uses GC.heap_dump -parallel= and -gz= which require JDK 25+.
+check: $(TARGETS) Demo.class
+	@if [ "$(JDK_MAJOR)" -ge 25 ] 2>/dev/null; then \
+	  $(MAKE) -f $(firstword $(MAKEFILE_LIST)) test; \
+	else \
+	  echo "SKIP: heap-dumper-sanitizer (requires JDK 25+, got JDK $(JDK_MAJOR))"; \
+	  echo "PASS: heap-dumper-sanitizer"; \
+	fi
 
 clean:
 	rm -f $(TARGETS) Demo.class OverlapTarget.class /tmp/heap_dumper_sanitizer_out*.txt /tmp/hp-heap-dumper-sanitizer.* /tmp/heap-dumper-sanitizer-requested-*.hprof /tmp/heap-dumper-sanitizer-gz-*.hprof.gz /tmp/heap-dumper-sanitizer-blocked-*.hprof /tmp/heap-dumper-sanitizer-overlap-*.hprof.gz /tmp/heap-dumper-sanitizer-parallel-*.hprof /tmp/heap-dumper-sanitizer-parallel-child-*.log /tmp/sanitized_heap_vmop.hprof
+

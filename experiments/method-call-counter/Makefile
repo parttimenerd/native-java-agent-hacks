@@ -23,11 +23,11 @@ test: $(TARGETS) Demo.class
 	java $(AGENT) -cp . Demo 2>&1
 
 check: $(TARGETS) Demo.class
-	@java $(AGENT) -cp . Demo > $(HP_TMP).out 2>&1 \
-	  || { cat $(HP_TMP).out; echo "FAIL: method-call-counter (demo exit)"; exit 1; }
-	@if grep -q "SKIP-ARCH" $(HP_TMP).out; then \
-	  echo "PASS: method-call-counter (skipped: unsupported arch)"; exit 0; fi
-	@grep -q "DEMO-PASS" $(HP_TMP).out \
+	@java $(AGENT) -cp . Demo > $(HP_TMP).out 2>&1; RC=$$?; \
+	if grep -q "SKIP-ARCH" $(HP_TMP).out; then \
+	  echo "PASS: method-call-counter (skipped: unsupported arch)"; exit 0; fi; \
+	[ $$RC -eq 0 ] || { cat $(HP_TMP).out; echo "FAIL: method-call-counter (demo exit)"; exit 1; }; \
+	grep -q "DEMO-PASS" $(HP_TMP).out \
 	  && grep -q "METHOD-COUNTER Demo.work1=3 Demo.work2=5000 total=5003" $(HP_TMP).out \
 	  && echo "PASS: method-call-counter" \
 	  || { cat $(HP_TMP).out; echo "FAIL: method-call-counter"; exit 1; }

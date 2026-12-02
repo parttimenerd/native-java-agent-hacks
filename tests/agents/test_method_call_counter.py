@@ -114,7 +114,7 @@ MCC_MALFORMED = ["method=NoDot", "method=.m", "method=C.", "method="]
                          ids=["no-dot", "empty-class", "empty-method", "empty-value"])
 def test_malformed_method_target_rejected_without_crash(opts):
     out, code = run(["java",
-                     f"-agentpath:{agent('method-call-counter')}={opts}",
+                     f"-agentpath:{agent('experiments/method-call-counter')}={opts}",
                      "-version"], timeout=60)
     assert code == 0, f"rc={code} for '{opts}':\n{out}"
     assert "A fatal error has been detected" not in out, out
@@ -128,7 +128,7 @@ def test_target_cap_refuses_17th():
         pytest.skip("method-call-counter is aarch64-only")
     opts = ",".join(f"method=C.m{i}" for i in range(17))
     out, code = run(["java",
-                     f"-agentpath:{agent('method-call-counter')}={opts}",
+                     f"-agentpath:{agent('experiments/method-call-counter')}={opts}",
                      "-version"], timeout=60)
     assert code == 0, f"rc={code}:\n{out}"
     assert "target cap (16) reached" in out, f"missing cap report:\n{out}"

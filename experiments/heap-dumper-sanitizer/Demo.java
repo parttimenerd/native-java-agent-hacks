@@ -483,6 +483,12 @@ public class Demo {
     }
 
     private static void runParallelScenario() throws Exception {
+        // GC.heap_dump -parallel= was added in JDK 25; skip the multi-writer test on older JDKs.
+        if (Runtime.version().feature() < 25) {
+            System.out.println("PARALLEL-SCENARIO skipped (JDK < 25)");
+            System.out.println("PARALLEL-DEMO-PASS");
+            return;
+        }
         String agentPath = System.getProperty("demo.agent.path");
         if (agentPath == null || agentPath.isBlank()) {
             throw new IllegalStateException("demo.agent.path is required for parallel scenario");

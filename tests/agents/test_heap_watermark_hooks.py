@@ -126,7 +126,7 @@ def test_heap_watermark_throwing_listener_is_contained(tmp_path):
     out, code = run(["javac", "-cp", api_jar, "-d", str(tmp_path), str(src)])
     assert code == 0, f"javac failed:\n{out}"
     out, code = run(
-        ["java", "-Xmx128m", f"-agentpath:{agent('heap-watermark-hooks')}",
+        ["java", "-Xmx128m", f"-agentpath:{agent('experiments/heap-watermark-hooks')}",
          "-cp", str(tmp_path), "DemoThrow"], timeout=120)
     # Containment is two-layer: HeapWatermark.fire() catches Throwable in Java
     # ("listener for hook #N threw"), and the native fire path additionally
@@ -187,7 +187,7 @@ def test_heap_watermark_allocating_listener_survives(tmp_path):
     out, code = run(["javac", "-cp", api_jar, "-d", str(tmp_path), str(src)])
     assert code == 0, f"javac failed:\n{out}"
     out, code = run(
-        ["java", "-Xmx512m", f"-agentpath:{agent('heap-watermark-hooks')}",
+        ["java", "-Xmx512m", f"-agentpath:{agent('experiments/heap-watermark-hooks')}",
          "-cp", str(tmp_path), "DemoAlloc"], timeout=120)
     assert code == 0, f"JVM died or hung with allocating listener (exit {code}):\n{out}"
     assert "HW-ALLOC-PASS" in out, f"allocating listener did not complete:\n{out}"
