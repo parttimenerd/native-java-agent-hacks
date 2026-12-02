@@ -44,6 +44,7 @@ Agents must use one of:
 | `hp::InlinePatch` | In-place trampoline into a non-virtual static function (no vtable, no Method*) |
 | JNI field read/write | Read or update Java object fields |
 | Mach-O/ELF symbol scan (`hp::find_symbol`) | Locate private JVM symbols at runtime |
+| `TemplateInterpreter::_normal_table` / `_active_table` patch | Intercept every dispatch of a given bytecode in the template interpreter; generates wrapper codelets that call a C hook then jump the original handler |
 
 Standalone C++ demos (no JVM) that explain a technique are encouraged. Place
 them in the agent directory (e.g. `hello-patch/vtable_demo.cpp`) and build them
