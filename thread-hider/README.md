@@ -18,11 +18,15 @@ This agent patches that slot to return `true` for the target thread. One
 
 - `JVMTI GetAllThreads` / `GetAllStackTraces`
 - `Thread.getAllStackTraces()` (Java API)
+- `ThreadMXBean.getAllThreadIds()` (MXBean API)
 - JConsole, VisualVM thread panels
 - JFR thread event stream
-- `jstack -l` output
 - `jcmd <pid> Thread.print` output
 - `kill -3` JVM thread dump to stderr
+
+Note: `jstack` on SapMachine/OpenJDK 25 uses a parallel enumeration path that
+calls `is_hidden_from_external_view` inconsistently — hiding is not guaranteed
+from `jstack` on this JVM version.
 
 The thread is still alive and scheduled normally — it just does not appear in
 any diagnostic tool.

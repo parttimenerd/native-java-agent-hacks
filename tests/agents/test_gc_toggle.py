@@ -180,6 +180,71 @@ def test_gc_toggle_double_agentpath_is_stable(tmp_path):
     assert "hs_err" not in out, f"crash:\n{out}"
 
 
+def test_gc_toggle_vmdeath_message():
+    """VMDeath handler must log that all patches were restored."""
+    out, code = run([
+        "java", "-Xmx2g", "-Xms64m",
+        f"-agentpath:{agent('gc-toggle')}",
+        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+    ], timeout=120)
+    assert code == 0, f"exit {code}:\n{out}"
+    assert "VMDeath — all patches restored" in out, \
+        f"Missing VMDeath revert log:\n{out}"
+
+
+def test_gc_toggle_jvm_stable():
+    """Explicit G1GC: JVM must exit cleanly with no crash."""
+    out, code = run([
+        "java", "-Xmx2g", "-Xms64m", "-XX:+UseG1GC",
+        f"-agentpath:{agent('gc-toggle')}",
+        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+    ], timeout=120)
+    assert code == 0, f"exit {code}:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert "hs_err" not in out, out[-2000:]
+
+
+def test_gc_toggle_suppressed_count_nonzero():
+    """The demo must report at least 1 suppressed GC attempt while disabled."""
+    out, code = run([
+        "java", "-Xmx2g", "-Xms64m",
+        f"-agentpath:{agent('gc-toggle')}",
+        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+    ], timeout=120)
+    assert code == 0, f"exit {code}:\n{out}"
+    m = re.search(r"GC attempts suppressed while disabled:\s*(\d+)", out)
+    assert m, f"suppressed-count line not found:\n{out}"
+    assert int(m.group(1)) >= 1, f"expected >=1 suppression, got {m.group(1)}:\n{out}"
+
+
+def test_gc_toggle_parallel_gc_degrades_honestly():
+    """Under ParallelGC the agent degrades honestly: exit 1 with DEMO-FAIL,
+    patches still revert, no crash."""
+    out, code = run([
+        "java", "-Xmx512m", "-Xms64m", "-XX:+UseParallelGC",
+        "-Xlog:gc*:stdout:level,tags",
+        f"-agentpath:{agent('gc-toggle')}",
+        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+    ], timeout=120)
+    assert code == 1, \
+        f"expected honest DEMO-FAIL exit 1 under ParallelGC, got {code}:\n{out}"
+    assert "DEMO-FAIL: no GC attempts were suppressed" in out, \
+        f"demo neither degraded honestly nor succeeded:\n{out}"
+    assert "patches reverted" in out, f"VMDeath revert marker missing:\n{out}"
+    assert "A fatal error has been detected" not in out, out
+
+
+def test_gc_toggle_load_message():
+    """Agent_OnLoad must log 'agent loaded'."""
+    out, code = run([
+        "java", "-Xmx2g", "-Xms64m",
+        f"-agentpath:{agent('gc-toggle')}",
+        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+    ], timeout=120)
+    assert code == 0, f"exit {code}:\n{out}"
+    assert "agent loaded" in out, f"Missing 'agent loaded' log:\n{out}"
+
+
 def test_gc_toggle_overflow_headroom_boundary():
     """gc-toggle while heaps fill: suppression must forward rather than hang
     once the fallback region is exhausted — surface NOTICES the true OOM line.

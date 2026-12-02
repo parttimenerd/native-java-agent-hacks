@@ -17,7 +17,7 @@
  * JVMTI SuspendThread/SuspendThreadList does — so the VM stays healthy.
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
- * Category: 🤯 Crazy bat shit (with a legitimate guard-rail angle)
+ * Category: Crazy demo — vtable drop with legitimate guard-rail applications
  */
 
 #include <jvmti.h>

@@ -1,4 +1,6 @@
 """experiments/heap-dumper-sanitizer."""
+import re
+
 from conftest import REPO, run
 
 def test_heap_dumper_sanitizer():
@@ -45,6 +47,125 @@ def test_heap_dumper_sanitizer():
         f"Expected hprof-analyzer check-redacted to confirm the dump is redacted:\n{out}"
     assert "Heap dump file created [" in out, \
         f"Expected a real heap dump to be written to disk:\n{out}"
+
+
+def test_heap_dumper_sanitizer_jvm_stable():
+    """Robustness baseline: normal demo run exits cleanly with no JVM crash."""
+    d = f"{REPO}/experiments/heap-dumper-sanitizer"
+    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    out, code = run([
+        "java", f"-Ddemo.agent.path={lib}", f"-agentpath:{lib}",
+        "-cp", d, "Demo",
+    ], timeout=180)
+    assert code == 0, f"demo crashed (exit {code}):\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert "hs_err" not in out, out[-2000:]
+
+
+def test_heap_dumper_sanitizer_vmdeath_reverts():
+    """VMDeath handler must revert all patches and log the revert message."""
+    d = f"{REPO}/experiments/heap-dumper-sanitizer"
+    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    out, code = run([
+        "java", f"-Ddemo.agent.path={lib}", f"-agentpath:{lib}",
+        "-cp", d, "Demo",
+    ], timeout=180)
+    assert code == 0, f"demo crashed (exit {code}):\n{out}"
+    assert "reverted on VMDeath" in out, f"Expected revert-on-VMDeath log line:\n{out}"
+    assert "4 patches reverted" in out, f"Expected '4 patches reverted' in output:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+
+
+def test_heap_dumper_sanitizer_unknown_option_fails():
+    """An unknown option must cause Agent_OnLoad to return JNI_ERR (non-zero exit)
+    and print an 'unknown option' error message."""
+    d = f"{REPO}/experiments/heap-dumper-sanitizer"
+    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    out, code = run([
+        "java", f"-agentpath:{lib}=bogus_option",
+        "-cp", d, "Demo",
+    ], timeout=60)
+    assert code != 0, f"Expected non-zero exit for unknown option, got {code}:\n{out}"
+    assert "unknown option" in out.lower() or "bogus_option" in out, \
+        f"Expected unknown-option error message:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+
+
+_SKIP_MARKER_SRC = """\
+import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import com.sun.management.HotSpotDiagnosticMXBean;
+import java.util.HexFormat;
+
+public class SkipMarkerCheck {
+    static boolean contains(byte[] hay, byte[] needle) {
+        outer: for (int i = 0; i <= hay.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) if (hay[i+j] != needle[j]) continue outer;
+            return true;
+        }
+        return false;
+    }
+    public static void main(String[] a) throws Exception {
+        // Keep a secret array in the heap so we can check whether it was zeroed.
+        long[] secret = {0x0102030405060708L, 0xABCDABCDABCDABCDL};
+        Path p = Path.of("/tmp/skip-marker-check-" + ProcessHandle.current().pid() + ".hprof");
+        Files.deleteIfExists(p);
+        ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class)
+            .dumpHeap(p.toString(), true);
+        Thread.sleep(500);
+        byte[] dump = Files.exists(p) ? Files.readAllBytes(p) : new byte[0];
+        byte[] marker = HexFormat.of().parseHex("DE000000000000000E4850524f462d5245444143540100");
+        byte[] secretBytes = HexFormat.of().parseHex("0102030405060708");
+        boolean markerPresent = contains(dump, marker);
+        boolean secretPresent = contains(dump, secretBytes);
+        boolean dumpExists = dump.length > 32;
+        System.out.println("SKIP-MARKER-CHECK markerPresent=" + markerPresent
+            + " secretPresent=" + secretPresent + " dumpExists=" + dumpExists);
+        Files.deleteIfExists(p);
+        // arrays must be zeroed (secretPresent==false) and no marker injected
+        if (!dumpExists || secretPresent || markerPresent) System.exit(1);
+        System.out.println("SKIP-MARKER-PASS");
+        secret[0]++; // keep secret alive
+    }
+}
+"""
+
+
+def test_heap_dumper_sanitizer_skip_marker_option(tmp_path):
+    """With skip_marker option, arrays must still be zeroed but the 0xDE marker
+    must NOT appear in the dump."""
+    d = f"{REPO}/experiments/heap-dumper-sanitizer"
+    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    src = tmp_path / "SkipMarkerCheck.java"
+    src.write_text(_SKIP_MARKER_SRC)
+    out, code = run(["javac", "-cp", d, "-d", str(tmp_path), str(src)])
+    assert code == 0, f"javac failed:\n{out}"
+    out, code = run([
+        "java", f"-agentpath:{lib}=skip_marker",
+        "-cp", f"{tmp_path}:{d}", "SkipMarkerCheck",
+    ], timeout=120)
+    assert code == 0, f"skip_marker demo failed (exit {code}):\n{out}"
+    assert "SKIP-MARKER-PASS" in out, f"Expected SKIP-MARKER-PASS:\n{out}"
+    assert "markerPresent=false" in out, f"Expected no 0xDE marker when skip_marker set:\n{out}"
+    assert "secretPresent=false" in out, f"Expected array secret zeroed with skip_marker:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+
+
+def test_heap_dumper_sanitizer_no_verify_sweep_option():
+    """With no_verify_sweep option the demo must still complete with DEMO-PASS —
+    the in-stream sanitizer handles everything without the post-dump file sweep."""
+    d = f"{REPO}/experiments/heap-dumper-sanitizer"
+    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    out, code = run([
+        "java", f"-Ddemo.agent.path={lib}", f"-agentpath:{lib}=no_verify_sweep",
+        "-cp", d, "Demo",
+    ], timeout=180)
+    assert code == 0, f"demo crashed with no_verify_sweep (exit {code}):\n{out}"
+    assert "DEMO-PASS" in out, f"Expected DEMO-PASS with no_verify_sweep:\n{out}"
+    assert "arraySecretPresent=false" in out, \
+        f"Expected arrays zeroed even without verify sweep:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
 
 
 def test_heap_dumper_sanitizer_compressed_oops(tmp_path):

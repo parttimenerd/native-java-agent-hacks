@@ -326,3 +326,100 @@ def test_tty_ws_captures_ul_gc_output(tmp_path):
     data = gzip.decompress(gz_files[0].read_bytes())
     assert b"GC(" in data, \
         f"GC log not in gz backup (capture_ul hook missing?): {data[:300]!r}"
+
+
+# ── tty-jfr variant targeted tests ──────────────────────────────────────────
+
+
+def test_tty_jfr_loads_without_crash(tmp_path):
+    """JFR agent loads cleanly, logs lifecycle messages, exits 0."""
+    out, code = run([
+        "java",
+        f"-agentpath:{_jfr()}=verbose",
+        "-XX:+PrintCompilation",
+        *_TEST_CP, "Test",
+    ], cwd=tmp_path, timeout=90)
+    assert code == 0, f"tty-jfr exited {code}:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert "hs_err" not in out, out[-2000:]
+    # Verbose lifecycle lines
+    assert "[tty-jfr] loaded" in out, f"Missing load log:\n{out}"
+    assert "[tty-jfr] JNI bridge ready" in out, f"Missing JNI bridge line:\n{out}"
+    assert "[tty-jfr] drain thread started" in out, f"Missing drain-thread line:\n{out}"
+
+
+def test_tty_jfr_reverts_on_vmdeath(tmp_path):
+    """JFR agent uninstalls cleanly at VMDeath and logs the stats line."""
+    out, code = run([
+        "java",
+        f"-agentpath:{_jfr()}=verbose",
+        "-XX:+PrintCompilation",
+        *_TEST_CP, "Test",
+    ], cwd=tmp_path, timeout=90)
+    assert code == 0, f"tty-jfr exited {code}:\n{out}"
+    # VMDeath → uninstall() logs "uninstalled  captured=N writes / M bytes"
+    assert "[tty-jfr] uninstalled" in out, \
+        f"Missing VMDeath uninstall log:\n{out}"
+    assert "writes" in out and "bytes" in out, \
+        f"Stats line missing from uninstall log:\n{out}"
+
+
+def test_tty_jfr_produces_jfr_file(tmp_path):
+    """When StartFlightRecording is active the agent emits events and a .jfr
+    file is produced on exit — proves the JNI bridge can emit events without
+    crashing the JVM."""
+    jfr_out = tmp_path / "tty_jfr_test.jfr"
+    out, code = run([
+        "java",
+        f"-agentpath:{_jfr()}=verbose",
+        f"-XX:StartFlightRecording=filename={jfr_out},dumponexit=true",
+        "-XX:+PrintCompilation",
+        *_TEST_CP, "Test",
+    ], cwd=tmp_path, timeout=120)
+    assert code == 0, f"tty-jfr with StartFlightRecording exited {code}:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert jfr_out.exists(), f".jfr file not written:\n{out}"
+    assert jfr_out.stat().st_size > 0, ".jfr file is empty"
+    # Agent must have captured something (PrintCompilation produces many writes)
+    assert "[tty-jfr] uninstalled" in out, f"Missing VMDeath uninstall:\n{out}"
+    # The captured counts should be non-zero
+    import re
+    m = re.search(r"captured=(\d+) writes / (\d+) bytes", out)
+    assert m, f"Could not parse captured counts:\n{out}"
+    assert int(m.group(1)) > 0, f"No writes captured (agent hook inactive?):\n{out}"
+    assert int(m.group(2)) > 0, f"No bytes captured:\n{out}"
+
+
+def test_tty_jfr_captures_gc_output_with_capture_ul(tmp_path):
+    """capture_ul option hooks LogStdoutOutput::write; the agent runs without
+    crash alongside -Xlog:gc output and reports non-zero bytes captured."""
+    import re
+    out, code = run([
+        "java",
+        f"-agentpath:{_jfr()}=verbose,capture_ul",
+        "-Xlog:gc:stdout",
+        *_TEST_CP, "GcLogTest",
+    ], cwd=tmp_path, timeout=90)
+    assert code == 0, f"tty-jfr capture_ul exited {code}:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert "[tty-jfr] LogStdoutOutput::write hooked" in out, \
+        f"capture_ul hook not installed:\n{out}"
+    # Shutdown stats must reflect at least some captured writes
+    m = re.search(r"captured=(\d+) writes / (\d+) bytes", out)
+    assert m, f"Could not parse captured counts:\n{out}"
+    assert int(m.group(1)) > 0, f"No writes captured:\n{out}"
+
+
+def test_tty_jfr_unknown_option_errors_with_message(tmp_path):
+    """An unknown option to the JFR agent causes a clean JNI_ERR (non-zero exit,
+    no crash) with an error naming the bad token."""
+    out, code = run([
+        "java",
+        f"-agentpath:{_jfr()}=bad_option_xyz",
+        *_TEST_CP, "Test",
+    ], cwd=tmp_path, timeout=60)
+    assert code != 0, f"expected non-zero exit for unknown option, got {code}:\n{out}"
+    assert "unknown option" in out, f"expected 'unknown option' in output:\n{out}"
+    assert "bad_option_xyz" in out, f"expected bad token named in output:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert "hs_err" not in out, out[-2000:]
