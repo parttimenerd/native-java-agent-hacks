@@ -109,6 +109,14 @@ def main():
                 "REPL banner (port already in use? agent failed to load?)",
             )
         )
+        # On non-aarch64 hosts the agent logs a skip message and does nothing.
+        if b"aarch64-only agent" in captured[0]:
+            proc.stdin.write(b"exit\n")
+            proc.stdin.flush()
+            proc.wait(timeout=TIMEOUT_S)
+            print("PASS: math-live (skipped: aarch64-only agent on this arch)")
+            return
+
         # Sanity: the agent must actually have patched Math.random.
         if b"patched Math.random" not in captured[0]:
             fail("agent did not patch Math.random", captured[0])
