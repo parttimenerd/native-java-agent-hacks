@@ -25,13 +25,14 @@ check: $(TARGET) HandshakeDemo.class
 	@set -o pipefail; out=$$(java $(JFR_FLAGS) \
 	     -agentpath:$(CURDIR)/$(TARGET) \
 	     -cp . HandshakeDemo 2>&1); rc=$$?; \
+	printf '%s\n' "$$out"; \
 	printf '%s\n' "$$out" | grep -q 'handshake-watch: patched VM_HandshakeAllThreads::doit' \
 	  && printf '%s\n' "$$out" | grep -qE '\[handshake-watch\] [0-9]+ all-threads handshakes' \
 	  && printf '%s\n' "$$out" | grep -q 'handshake-watch: patches reverted' \
 	  && printf '%s\n' "$$out" | grep -q 'HandshakeDemo done' \
 	  && [ $$rc -eq 0 ] \
 	  && echo "PASS: handshake-watch" \
-	  || { printf '%s\n' "$$out"; echo "FAIL: handshake-watch"; exit 1; }
+	  || { echo "FAIL: handshake-watch"; exit 1; }
 
 clean:
 	rm -f $(TARGET) HandshakeDemo.class
