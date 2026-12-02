@@ -3,7 +3,7 @@ import os
 
 from conftest import REPO, agent, lib_ext, run
 
-HW_EXP_DIR = f"{REPO}/heap-watermark-hooks"
+HW_EXP_DIR = f"{REPO}/experiments/heap-watermark-hooks"
 HW_AGENT = f"{HW_EXP_DIR}/libheap_watermark_hooks.{lib_ext()}"
 HW_API_JAR = f"{HW_EXP_DIR}/heap-watermark-hooks-api.jar"
 HW_CLASSES = f"{HW_EXP_DIR}/target/classes"
@@ -122,7 +122,7 @@ def test_heap_watermark_throwing_listener_is_contained(tmp_path):
     continue."""
     src = tmp_path / "DemoThrow.java"
     src.write_text(_HW_THROW_SRC)
-    api_jar = f"{REPO}/heap-watermark-hooks/heap-watermark-hooks-api.jar"
+    api_jar = f"{REPO}/experiments/heap-watermark-hooks/heap-watermark-hooks-api.jar"
     out, code = run(["javac", "-cp", api_jar, "-d", str(tmp_path), str(src)])
     assert code == 0, f"javac failed:\n{out}"
     out, code = run(
@@ -183,7 +183,7 @@ def test_heap_watermark_allocating_listener_survives(tmp_path):
     attached worker thread — this allocating listener must complete cleanly."""
     src = tmp_path / "DemoAlloc.java"
     src.write_text(_HW_ALLOC_SRC)
-    api_jar = f"{REPO}/heap-watermark-hooks/heap-watermark-hooks-api.jar"
+    api_jar = f"{REPO}/experiments/heap-watermark-hooks/heap-watermark-hooks-api.jar"
     out, code = run(["javac", "-cp", api_jar, "-d", str(tmp_path), str(src)])
     assert code == 0, f"javac failed:\n{out}"
     out, code = run(

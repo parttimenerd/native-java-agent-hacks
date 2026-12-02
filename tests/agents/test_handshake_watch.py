@@ -10,7 +10,7 @@ def _run_demo(tmp_path):
     repo = tmp_path / "jfrrepo"
     repo.mkdir(exist_ok=True)
     lib = agent("experiments/handshake-watch")
-    cp = f"{REPO}/handshake-watch"
+    cp = f"{REPO}/experiments/handshake-watch"
     return run([
         "java",
         f"-XX:FlightRecorderOptions=repository={repo}",

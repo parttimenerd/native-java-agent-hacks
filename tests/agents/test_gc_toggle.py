@@ -144,7 +144,7 @@ def test_allocation_tracker_with_gc_toggle_both_load_orders():
     for first, second, tag in [(alloc, gct, "alloc,gct"), (gct, alloc, "gct,alloc")]:
         out, code = run(
             ["java", f"-agentpath:{first}", f"-agentpath:{second}", "-XX:+UseG1GC",
-             "-cp", f"{REPO}/allocation-tracker", "Demo"], timeout=120)
+             "-cp", f"{REPO}/experiments/allocation-tracker", "Demo"], timeout=120)
         assert code == 0, f"[{tag}] exit {code}:\n{out}"
         assert "PASS: allocation-tracker demo completed" in out, f"[{tag}]\n{out}"
         assert re.search(r"slow-path \(mem_allocate\) allocations: [1-9]", out), \

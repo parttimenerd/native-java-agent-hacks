@@ -7,7 +7,7 @@ import pytest
 from conftest import REPO, agent, run
 
 def test_method_call_counter():
-    out, code = run(["make", "-C", f"{REPO}/method-call-counter", "test"],
+    out, code = run(["make", "-C", f"{REPO}/experiments/method-call-counter", "test"],
                     timeout=120)
     if "SKIP-ARCH" in out:
         import pytest
@@ -29,7 +29,7 @@ def test_method_call_counter_interpreted_mode():
     lib = agent("experiments/method-call-counter")
     out, code = run(
         ["java", f"-agentpath:{lib}=method=Demo.work1,method=Demo.work2",
-         "-Xint", "-cp", f"{REPO}/method-call-counter", "Demo"], timeout=90)
+         "-Xint", "-cp", f"{REPO}/experiments/method-call-counter", "Demo"], timeout=90)
     if "SKIP-ARCH" in out:
         pytest.skip("method-call-counter is aarch64-only")
     assert code == 0, f"exit {code} (-Xint):\n{out}"
@@ -91,12 +91,12 @@ def test_method_call_counter_concurrent_class_loaders(tmp_path):
         "public class WTwo { public static int m() { return 2; } }")
     (tmp_path / "MccRace.java").write_text(_MCC_RACE_SRC)
     for src in ("WOne.java", "WTwo.java", "MccRace.java"):
-        out, code = run(["javac", "-cp", f"{REPO}/method-call-counter",
+        out, code = run(["javac", "-cp", f"{REPO}/experiments/method-call-counter",
                          "-d", str(tmp_path), str(tmp_path / src)], timeout=60)
         assert code == 0, f"javac {src} failed:\n{out}"
     out, code = run(
         ["java", f"-agentpath:{lib}=method=WOne.m,method=WTwo.m",
-         "-cp", f"{REPO}/method-call-counter:{tmp_path}", "MccRace",
+         "-cp", f"{REPO}/experiments/method-call-counter:{tmp_path}", "MccRace",
          str(tmp_path)], timeout=90)
     assert code == 0, f"exit {code}:\n{out}"
     assert "MCC-RACE-PASS" in out, f"concurrent-loader counts wrong:\n{out}"

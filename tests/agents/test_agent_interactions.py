@@ -69,4 +69,4 @@ def test_disjoint_agents_coexist():
     ])
     assert code == 0, f"disjoint agents must coexist, got {code}:\n{out}"
     assert "dcmd-policy" in out, f"dcmd-policy did not load:\n{out}"
-    assert "experiments/method-call-counter" in out, f"method-call-counter did not load:\n{out}"
+    assert "method-call-counter" in out, f"method-call-counter did not load:\n{out}"
