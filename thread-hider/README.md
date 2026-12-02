@@ -117,4 +117,5 @@ while hidden and reappears after `showCurrentThread()`.
 
 ## Verified on
 
-SapMachine 25 · aarch64 · macOS Sequoia.
+SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

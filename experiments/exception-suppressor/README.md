@@ -32,4 +32,5 @@ it does.
 - Suppressing `ThreadDeath` makes threads impossible to stop via `Thread.stop()`.
 - This is an educational experiment demonstrating async-exception delivery
   internals, not a production pattern.
-- Verified on: SapMachine 25, 26 aarch64 macOS Sequoia.
+- Verified on: SapMachine 25, 26 · aarch64 · macOS Sequoia  
+  SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

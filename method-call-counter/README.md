@@ -73,4 +73,5 @@ still exact because `Demo.work2` itself never compiles.
   `set_not_compilable` prevents exactly that.
 - The stub cost is ~10 instructions per call on interpreted paths.
 
-Verified on: SapMachine 25 aarch64 macOS Sequoia.
+Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

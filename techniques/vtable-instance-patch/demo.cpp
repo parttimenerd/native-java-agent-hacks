@@ -14,7 +14,6 @@
  *                            └── fido's vptr (redirected)
  */
 
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,10 +49,9 @@ static void** get_vptr(void* obj) {
 }
 static void set_vptr(void* obj, void** vt) {
     void*** vptr_field = reinterpret_cast<void***>(obj);
-    uintptr_t page = reinterpret_cast<uintptr_t>(vptr_field) & ~(uintptr_t)(4095);
-    mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE);
+    // The object (stack or heap) is already writable — no mprotect needed.
+    // A direct write to the vptr field is safe.
     *vptr_field = vt;
-    mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ);
 }
 
 // Count the vtable length by walking until a null or non-code-looking entry.

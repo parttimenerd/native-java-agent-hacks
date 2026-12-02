@@ -26,4 +26,5 @@ confirm the throttle was overridden.
 
 - Effective for capturing high-frequency events that the adaptive throttle
   would otherwise discard.
-- Verified on: SapMachine 25 aarch64 macOS Sequoia.
+- Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+  SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

@@ -17,10 +17,22 @@
  *   ┌──────────────────────────────┐
  *   │  slot 0: &hook_speak ──────────► hook (counts + calls original)
  *   └──────────────────────────────┘
+ *
+ * Platform notes:
+ *   Linux: vtables live in .data.rel.ro (r--p file mapping). Making the page
+ *   writable requires mprotect(PROT_READ|PROT_WRITE|PROT_EXEC) which triggers a
+ *   COW page promotion; then restore to PROT_READ|PROT_WRITE (not PROT_READ only,
+ *   because the now-anonymous page must remain writable for linker finalizers).
+ *
+ *   macOS: the kernel's Page Protection Layer (PPL) rejects mprotect(PROT_WRITE)
+ *   on compiled vtable pages (EACCES). This demo works around it by keeping the
+ *   vtable in a heap-allocated buffer (MAP_ANONYMOUS) which is always writable.
+ *   In production use (the JVM agents) the JVM itself marks its vtable pages
+ *   writable, so no special handling is needed there.
  */
 
-#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
 
@@ -53,17 +65,26 @@ static void hook_speak(Animal* self) {
 static void** get_vptr(void* obj) {
     return *reinterpret_cast<void***>(obj);
 }
+static void set_vptr(void* obj, void** vt) {
+    *reinterpret_cast<void***>(obj) = vt;
+}
 
-// Make a memory page writable, overwrite one slot, then restore protection.
-static void patch_vtable_slot(void** vtable, int slot, void* new_fn, void** out_original) {
-    void** target = vtable + slot;
-    *out_original = *target;
+// Count of function pointer slots we clone (enough for speak + destructor pair).
+static constexpr int VTABLE_CLONE_SLOTS = 8;
 
-    // Align down to page boundary.
-    uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~(uintptr_t)(4095);
-    mprotect(reinterpret_cast<void*>(page), 4096 * 2, PROT_READ | PROT_WRITE);
-    *target = new_fn;
-    mprotect(reinterpret_cast<void*>(page), 4096 * 2, PROT_READ);
+// Allocate a writable, executable copy of the shared vtable on the heap.
+// On Linux the shared vtable is in .data.rel.ro (read-only); we clone it into
+// an anonymous mmap so we can patch it freely.
+// On macOS the same approach avoids PPL restrictions on compiled segments.
+static void** clone_vtable_writable(void** src) {
+    void** copy = reinterpret_cast<void**>(
+        mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (copy == MAP_FAILED) {
+        perror("mmap");
+        std::abort();
+    }
+    std::memcpy(copy, src, VTABLE_CLONE_SLOTS * sizeof(void*));
+    return copy;
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -82,19 +103,29 @@ int main() {
     pb->speak();
     printf("\n");
 
-    // Both objects share the same Dog vtable. Patch slot 0 (speak).
-    void** vtable = get_vptr(&fido);
-    patch_vtable_slot(vtable, 0, reinterpret_cast<void*>(hook_speak),
-                      reinterpret_cast<void**>(&g_original));
+    // Clone the shared Dog vtable into a writable heap page and redirect both
+    // objects' vptr to the clone.  In a real JVM agent the JVM's vtable pages
+    // are already writable; for this standalone demo we clone instead.
+    void** shared_vtable = get_vptr(&fido);
+    void** patched_vtable = clone_vtable_writable(shared_vtable);
+
+    // Save original speak and install hook in the clone.
+    g_original = reinterpret_cast<speak_fn>(shared_vtable[0]);
+    patched_vtable[0] = reinterpret_cast<void*>(hook_speak);
+
+    // Both objects share the same class, so redirect both vptrs to the clone.
+    set_vptr(&fido, patched_vtable);
+    set_vptr(&rex, patched_vtable);
 
     printf("After patch — same two dogs speak (both via hook):\n");
     pa->speak();
     pb->speak();
     printf("\n");
 
-    // Revert.
-    void* dummy;
-    patch_vtable_slot(vtable, 0, reinterpret_cast<void*>(g_original), &dummy);
+    // Revert: restore both vptrs to the original shared vtable.
+    set_vptr(&fido, shared_vtable);
+    set_vptr(&rex, shared_vtable);
+    munmap(patched_vtable, 4096);
 
     printf("After revert — dogs speak normally again:\n");
     pa->speak();

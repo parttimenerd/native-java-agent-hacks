@@ -75,4 +75,5 @@ trajectory line, and a clean revert.
 
 ## Platform
 
-SapMachine / OpenJDK 25 aarch64 macOS Sequoia.
+SapMachine / OpenJDK 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

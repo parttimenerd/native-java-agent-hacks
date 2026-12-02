@@ -7,4 +7,5 @@ substring filter.
 Purpose: unblock offset-free investigation of private HotSpot structs while
 staying within repo rules.
 
-Verified on: SapMachine 25 aarch64 macOS Sequoia.
+Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

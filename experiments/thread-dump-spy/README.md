@@ -40,4 +40,5 @@ Triggers three thread dumps via different APIs: `ThreadMXBean.dumpAllThreads()`,
 - `ThreadMXBean.getThreadInfo` with a stack depth less than
   `Integer.MAX_VALUE` may not invoke `VM_ThreadDump` and will not be
   intercepted.
-- Verified on: SapMachine 25 aarch64 macOS Sequoia.
+- Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+  SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

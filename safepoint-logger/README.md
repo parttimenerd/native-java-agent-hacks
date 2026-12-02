@@ -85,4 +85,5 @@ Expected output includes `[safepoint]` lines for G1 GC operations and
 
 ## Platform
 
-SapMachine / OpenJDK 25 aarch64 macOS Sequoia.
+SapMachine / OpenJDK 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

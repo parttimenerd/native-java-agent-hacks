@@ -43,6 +43,7 @@ make -C experiments/structured-jvm-log-bridge check
 ## Verified on
 
 - 🍎 SapMachine 25, aarch64 macOS Sequoia
+- 🐧 SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 
 ## Limitations
 

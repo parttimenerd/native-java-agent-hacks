@@ -10,10 +10,13 @@ demo: demo.cpp
 run: demo
 	./demo
 
-check: demo
+test:
+	$(CXX) $(CXXFLAGS) -o demo demo.cpp
 	@./demo | grep -q 'PASS: method-ptr-surgery' \
 	  && echo "PASS: method-ptr-surgery" \
 	  || { ./demo; echo "FAIL: method-ptr-surgery"; exit 1; }
+
+check: test
 
 clean:
 	rm -f demo

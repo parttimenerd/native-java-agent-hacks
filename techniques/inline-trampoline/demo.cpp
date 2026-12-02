@@ -170,7 +170,11 @@ int main() {
     }
 
     printf("After patch:\n");
-    int r1 = add(3, 4);
+    // Use volatile inputs to prevent the compiler from CSE-ing the add(3,4)
+    // call above with the one below: without volatility, -O1 computes add(3,4)
+    // once before the patch and reuses the result here.
+    volatile int va = 3, vb = 4;
+    int r1 = add(va, vb);
     printf("  add(3, 4) = %d  (expect 1007)\n\n", r1);
 
     int r2 = add(10, 20);

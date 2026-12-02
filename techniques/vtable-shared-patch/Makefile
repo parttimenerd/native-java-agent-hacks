@@ -10,10 +10,13 @@ demo: demo.cpp
 run: demo
 	./demo
 
-check: demo
+test:
+	$(CXX) $(CXXFLAGS) -o demo demo.cpp
 	@./demo | grep -q 'PASS: vtable-shared-patch' \
 	  && echo "PASS: vtable-shared-patch" \
 	  || { ./demo; echo "FAIL: vtable-shared-patch"; exit 1; }
+
+check: test
 
 clean:
 	rm -f demo

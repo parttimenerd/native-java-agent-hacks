@@ -46,6 +46,7 @@ make -C experiments/system-gc-interceptor check   # PASS: system-gc-interceptor
 ## Verified on
 
 - 🍎 SapMachine 25, aarch64 macOS Sequoia
+- 🐧 SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 
 ## Limitations
 

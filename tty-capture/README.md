@@ -216,7 +216,8 @@ Run `make bench-overhead` and `make bench-renaissance` to reproduce on your mach
 
 ## Compatibility
 
-Verified on **SapMachine / OpenJDK 11, 17, 21, 25** — aarch64 macOS Sequoia.
+Verified on **SapMachine / OpenJDK 11, 17, 21, 25** — aarch64 macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 `defaultStream` vtable slot 1 = `write(const char*, size_t)` across all versions.
 
 Run `make bench-matrix` (or `bash bench/test_matrix.sh`) to validate against

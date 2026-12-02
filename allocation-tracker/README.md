@@ -41,4 +41,5 @@ asserts that a zero counter fails the test.
   G1CollectedHeap::mem_allocate()`).
 - The fast path is counted per *TLAB chunk*, not per Java object — object-level
   statistics are not knowable at this hook.
-- Verified on: SapMachine 21, 25, 26 aarch64 macOS Sequoia.
+- Verified on: SapMachine 21, 25, 26 · aarch64 · macOS Sequoia  
+  SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

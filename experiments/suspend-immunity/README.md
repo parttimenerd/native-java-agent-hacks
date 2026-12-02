@@ -39,6 +39,7 @@ make -C experiments/suspend-immunity check   # PASS: suspend-immunity
 ## Verified on
 
 - 🍎 SapMachine 25, aarch64 macOS Sequoia
+- 🐧 SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 - 🍎 SapMachine 24, aarch64 macOS Sequoia (same slot layout — auto-verify passes)
 - 🍎 SapMachine 21, aarch64 macOS Sequoia (same slot layout — auto-verify passes)
 

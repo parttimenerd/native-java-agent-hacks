@@ -127,6 +127,7 @@ The pytest suite also runs the demo under SerialGC and ParallelGC.
 
 ## Platform
 
-SapMachine / OpenJDK 25 aarch64 macOS Sequoia.
+SapMachine / OpenJDK 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)  
 Vtable slot numbers confirmed for this build; verify with `nm`/`lldb` on
 other JVM versions before use.

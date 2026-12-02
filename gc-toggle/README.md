@@ -98,6 +98,7 @@ make bench   # -Xmx14g, measures raw allocation throughput with GC off
 
 ## Verified on
 
-SapMachine 25 · aarch64 · macOS Sequoia.
+SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 G1CollectedHeap vtable slots 23/24 = `collect`/`do_full_collection`.
 Slot numbers are version-specific — check with `lldb` if the JVM version differs.

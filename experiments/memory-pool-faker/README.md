@@ -26,4 +26,5 @@ via JMX and prints a pool table. G1 Eden shows deflated used/committed values.
 - Demonstrates how monitoring-surface manipulation is possible without changing
   actual heap behaviour.
 - ARM64 sret calling convention handled explicitly.
-- Verified on: SapMachine 25 aarch64 macOS Sequoia.
+- Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+  SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

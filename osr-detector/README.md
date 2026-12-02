@@ -43,4 +43,5 @@ make check      # asserted self-check (prints PASS: osr-detector)
 
 `quiet` | `verbose` (verbose live-logs each OSR compile as it happens).
 
-Verified on: SapMachine 25 aarch64 macOS Sequoia.
+Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

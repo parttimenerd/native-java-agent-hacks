@@ -70,4 +70,5 @@ Passed after `=` on `-agentpath`, comma- or space-separated:
   top-N table. No JNI object allocation, no JVMTI safepoint calls.
 - All patches reverted on VMDeath and Agent_OnUnload via `g_ctx.shutdown()`.
 
-Verified on: SapMachine 25 aarch64 macOS Sequoia.
+Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

@@ -44,4 +44,5 @@ scratch dir so no `hotspot-pid-*.jfr` artifact is left in the repo.
 
 `quiet` | `verbose` (verbose logs each handshake's duration as it happens).
 
-Verified on: SapMachine 25 aarch64 macOS Sequoia.
+Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

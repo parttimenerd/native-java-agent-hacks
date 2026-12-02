@@ -93,5 +93,6 @@ Production-paranoid profile:
   the observability that the removed `attach-audit` agent used to provide —
   this agent is now both halves of observe-and-enforce for the attach surface.
 
-Verified on: SapMachine 25, aarch64 macOS Sequoia.
+Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 Category: 🛡️ Good-karma policy guard

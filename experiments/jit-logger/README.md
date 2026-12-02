@@ -27,4 +27,5 @@ compilation. `[jit-logger]` lines appear on stderr for each compiled method.
   Merge both streams (`2>&1`) for intact lines.
 - If `ciMethod::print_short_name()` or the `tty` global is not resolvable,
   the log line still includes BCI and install status without the method name.
-- Verified on: SapMachine 25 aarch64 macOS Sequoia.
+- Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
+  SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
