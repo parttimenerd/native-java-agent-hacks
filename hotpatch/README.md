@@ -6,44 +6,47 @@ A single-header C++ library for hot-patching HotSpot JVM internals at runtime �
 
 ```cpp
 #include "../../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch_jni.h"
 #include <jvmti.h>
 
 using DoitFn = void(*)(void*);
 static hp::AgentContext g_ctx("my-agent");
 static DoitFn g_orig = nullptr;
 
-static void JNICALL my_hook(void* self) { g_orig(self); }
+static void my_hook(void* self) { g_orig(self); }
 
-extern "C" JNIEXPORT jint JNICALL
+JNIEXPORT jint JNICALL
 Agent_OnLoad(JavaVM* vm, char* options, void*) {
     hp::g_log_level = hp::parse_log_level(options);
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) return JNI_ERR;
 
-    static const hp::VtableSlot MY_SLOT = {
-        "libjvm", "__ZTV...", "_ZN...4doitEv", "MyClass::doit()"
-    };
-    auto& p = g_ctx.patch_vtable<DoitFn>(
-        MY_SLOT.lib, MY_SLOT.vtable_sym, MY_SLOT.method_sym, my_hook);
+    // HP_SLOT discovers the vtable slot by scanning the live vtable at runtime.
+    auto& p = g_ctx.patch_vtable(HP_SLOT(MyClass, doit), (DoitFn)my_hook);
     if (!g_ctx.ok()) return JNI_ERR;
     g_orig = p.orig;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = [](jvmtiEnv*, JNIEnv*) { g_ctx.revert_all(); };
-    // Use the same cleanup path from Agent_OnUnload if your agent can be removed.
-    jvmti->SetEventCallbacks(&cbs, sizeof(cbs));
-    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
+    if (!hp::setup_events(jvmti, "my-agent", cbs, {JVMTI_EVENT_VM_DEATH}))
+        return JNI_ERR;
     return JNI_OK;
 }
+
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) { g_ctx.revert_all(); }
 ```
+
+For a complete working example, see [`hello-patch/`](../hello-patch/) — it patches
+`G1CollectedHeap::name()` via `InstanceVtablePatch` in ~80 lines and is the
+canonical starting point for new agents.
 
 ## Patch types
 
 | Method | What it patches | `orig` type |
 |--------|-----------------|-------------|
-| `g_ctx.patch_vtable<Fn>(lib, vtable_sym, method_sym, hook)` | Shared vtable (all instances) | `Fn` (typed, callable) |
-| `g_ctx.patch_inline<Fn>(lib, sym, hook)` | Non-virtual function (bounce stub) | `Fn` (bounce, callable) |
-| `g_ctx.patch_instance_vtable(obj, slot, hook, nslots)` | Single object's vptr | `void*` |
+| `g_ctx.patch_vtable(HP_SLOT(Cls, method), hook)` | Shared vtable (all instances) | `void*` (cast to your fn type) |
+| `patch.apply(obj, HP_SLOT_ARGS(Cls, method, const), hook)` | Single object's vptr (`InstanceVtablePatch`) | `void*` |
+| `MethodEntryPatch::apply(mid, offsets, resolver, stub)` | Java method entry-points (`_i2i_entry` / `_from_interpreted_entry`) | — |
 
 All patches are attempted even if earlier ones fail. Check `g_ctx.ok()` after all patches.
 
@@ -64,9 +67,9 @@ Method symbols start with `__ZN` (macOS) or `_ZN` (Linux).
 ## Error handling
 
 ```cpp
-auto& p = g_ctx.patch_vtable<Fn>(...);
+auto& p = g_ctx.patch_vtable(HP_SLOT(MyClass, doit), (DoitFn)my_hook);
 if (!g_ctx.ok()) {
-    fprintf(stderr, "patch failed: %s\n", g_ctx.error_message().data());
+    // g_ctx.ok() is false when any patch failed; last error is logged automatically.
     return JNI_ERR;
 }
 ```

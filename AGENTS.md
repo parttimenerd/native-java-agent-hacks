@@ -40,9 +40,13 @@ Agents must use one of:
 |---|---|
 | `hp::VtablePatch` | Patch a shared C++ vtable slot (all instances) |
 | `hp::InstanceVtablePatch` | Patch one object's vtable without touching others |
-| `Method*` surgery (`_from_interpreted_entry` / `_i2i_entry`) | Intercept static Java methods (no vtable) |
+| `Method*` surgery (`_from_interpreted_entry` / `_i2i_entry`) | Intercept any Java method (instance or static); works without a vtable |
 | JNI field read/write | Read or update Java object fields |
 | Mach-O/ELF symbol scan (`hp::find_symbol`) | Locate private JVM symbols at runtime |
+
+Standalone C++ demos (no JVM) that explain a technique are encouraged. Place
+them in the agent directory (e.g. `hello-patch/vtable_demo.cpp`) and build them
+from the agent's `Makefile` as a secondary target.
 
 ### 4. Vtable slots: compile-time constants + runtime auto-recovery
 
@@ -103,8 +107,8 @@ in `namespace hp::syms` in `hotpatch.h`; agent-specific ones go at file scope
 of the agent's `.cpp`. Never "normalize" an existing working literal when
 naming it — `find_symbol` strips exactly one leading underscore from the
 query, so `"__Z…"` and `"_Z…"` are different probes on some platforms.
-A pytest gate (`test_agents.py`) scans for raw symbol literals outside
-`HP_MANGLE`/`HP_CSYM` declarations.
+A pytest gate (`tests/agents/test_meta.py`) scans for raw symbol
+literals outside `HP_MANGLE`/`HP_CSYM` declarations.
 
 ### 10. Checked JVMTI lifecycle glue
 
@@ -116,9 +120,10 @@ the checked wrappers in `hotpatch/hotpatch_jni.h`:
 `hp::setup_events()` (callbacks + events in one call). Each logs
 `<agent>: <what> failed: JVMTI_ERROR_<name>` and returns `false` so
 `Agent_OnLoad` can bail with `JNI_ERR`. A pytest gate
-(`test_event_glue_goes_through_checked_helpers` in `test_agents.py`) scans for
-raw calls outside the wrappers (only documented special cases are exempted,
-e.g. `npe_hijack` mode 1, which logs the raw error codes deliberately).
+(`test_event_glue_goes_through_checked_helpers` in
+`tests/agents/test_hygiene_gates.py`) scans for raw calls outside the wrappers
+(only documented special cases are exempted, e.g. `npe_hijack` mode 1, which
+logs the raw error codes deliberately).
 
 ---
 
@@ -161,10 +166,11 @@ e.g. `npe_hijack` mode 1, which logs the raw error codes deliberately).
 
 - Every agent must have a `make test` target with at least one assertion
   (not just "does it build")
-- Behavioural assertions live in `tests/test_agents.py` (pytest) and
-  `tests/run_tests.sh`
-- CI runs `pytest tests/test_agents.py -v` — all tests must pass
+- Behavioural assertions live in `tests/agents/test_<agent_name>.py` (pytest)
+- CI runs `pytest tests/ -v` — all tests must pass
 - `npe-stub` mode 2 is exempt from runtime testing (crash demo)
+- `Method*` surgery demos that require `-Xint` must document this in their
+  README and in the `make check` target comment
 
 ---
 
@@ -176,6 +182,9 @@ e.g. `npe_hijack` mode 1, which logs the raw error codes deliberately).
   mechanism (JNI field access is fine for reading fields, not for patching
   dispatch)
 - Do not write agents that only work with `-Xint` unless that limitation is
-  explicitly documented and accepted
+  explicitly documented and accepted. `Method*` surgery demos that suppress
+  or redirect Java methods often require `-Xint` to prevent JIT-compiled
+  callers from bypassing the patched interpreter entry — this is acceptable
+  when stated in the README and enforced by the `make check` target.
 - Do not add `HOTPATCH_TEST_AGENT`-style guards without updating the
   corresponding `make test` target
