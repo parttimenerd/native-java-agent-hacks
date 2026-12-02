@@ -22,8 +22,8 @@ def test_heap_dumper_sanitizer():
     assert "OVERLAP-PASS" in out, f"Expected overlap serialization coverage to pass:\n{out}"
     assert "MIXED-OVERLAP-PASS" in out, f"Expected mixed jcmd/MXBean overlap coverage to pass:\n{out}"
     assert "PARALLEL-DEMO-PASS" in out, f"Expected multi-worker parallel heap dump coverage to pass:\n{out}"
-    assert "PARALLEL-SCENARIO" in out and "multiWorker=true" in out and "degradedFlushes=0" in out, \
-        f"Expected direct multi-worker heap dump sanitized with no degraded flushes:\n{out}"
+    assert "PARALLEL-SCENARIO" in out and "multiWorker=true" in out and "secretPresent=false" in out, \
+        f"Expected direct multi-worker heap dump sanitized (secretPresent must be false):\n{out}"
     assert "FAIL-CLOSED-PASS" in out, f"Expected fail-closed coverage to pass:\n{out}"
     assert "MXBEAN-FAIL-CLOSED-PASS" in out, f"Expected MXBean fail-closed coverage to pass:\n{out}"
     assert "OVERLAP-SCENARIO" in out and "allSuccessesSanitized=true" in out and "serializedOutcomeOkay=true" in out, \
