@@ -22,6 +22,7 @@ AGENTS = [
     "allocation-tracker",
     "heap-watermark-hooks",
     "math-live",
+    "instruction-hooks",
     "experiments/suspend-immunity",
     "experiments/intrinsic-killer",
     "experiments/dcmd-policy",

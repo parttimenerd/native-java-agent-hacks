@@ -140,3 +140,34 @@ TEST_CASE("resolve_jmethod_id symbol candidates include checked and unchecked va
     CHECK(std::strcmp(candidates[2], "__ZN6Method19resolve_jmethod_idEP10_jmethodID") == 0);
     CHECK(std::strcmp(candidates[3], "_ZN6Method19resolve_jmethod_idEP10_jmethodID") == 0);
 }
+
+TEST_CASE("find_local_symbol resolves an exported symbol and reports its size") {
+    size_t size = 12345;
+    void* sym = hp::find_local_symbol(kLibC, "printf", &size);
+    REQUIRE(sym != nullptr);
+#ifndef __APPLE__
+    CHECK(size > 0); // st_size from .symtab/.dynsym
+#else
+    CHECK(size == 0); // macOS delegates to find_symbol: size unavailable
+#endif
+#ifndef HP_ASAN_ACTIVE
+    CHECK(sym == hp::find_symbol(kLibC, "printf"));
+#endif
+}
+
+TEST_CASE("find_local_symbol misses and null arguments return nullptr") {
+    size_t size = 99;
+    CHECK(hp::find_local_symbol(kLibC, "__hp_nonexistent_symbol_xyz", &size) == nullptr);
+    CHECK(size == 0);
+    CHECK(hp::find_local_symbol("no_such_library_xyz", "printf") == nullptr);
+    CHECK(hp::find_local_symbol(nullptr, "printf") == nullptr);
+    CHECK(hp::find_local_symbol(kLibC, nullptr) == nullptr);
+}
+
+TEST_CASE("exec_page is RW until sealed, then RX") {
+    void* page = hp::exec_page_alloc(4096);
+    REQUIRE(page != nullptr);
+    ((unsigned char*)page)[0] = 0xC3; // ret (x86_64); never executed here
+    CHECK(hp::exec_page_seal(page, 4096));
+    hp::exec_page_free(page, 4096);
+}

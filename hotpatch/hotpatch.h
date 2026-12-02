@@ -107,14 +107,29 @@
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
 #include <dlfcn.h>
+#include <sys/mman.h> // mmap/mprotect (exec pages)
 #else
 #include <dlfcn.h>
 #include <elf.h>
-#include <fcntl.h>    // open, O_RDONLY, O_CLOEXEC
+#include <fcntl.h>    // open (find_local_symbol)
 #include <link.h>     // dl_iterate_phdr, ElfW
 #include <sys/mman.h> // mprotect, PROT_*
+#include <sys/stat.h> // fstat (find_local_symbol)
 #include <unistd.h>
 #include <cerrno> // errno (mprotect/mmap error paths)
+#endif
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+// Full memory barrier: publish prior stores (e.g. patched table cells) before later ones.
+#ifndef HP_FULL_BARRIER
+#if defined(__aarch64__)
+#define HP_FULL_BARRIER() __asm__ volatile("dmb ish" ::: "memory")
+#else
+#define HP_FULL_BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #endif
 
 namespace hp {
@@ -1596,6 +1611,142 @@ inline size_t find_symbol_size(const char* lib_substr, const char* sym_name) {
         &ctx);
     return ctx.size;
 #endif
+}
+
+/*
+ * find_local_symbol(lib_substr, sym_name, size_out)
+ *
+ * Like find_symbol(), but also finds *local* (non-exported) symbols and reports
+ * the symbol's size (0 if unknown).  Same exactly-one-leading-underscore
+ * stripping as find_symbol().
+ * Linux: reads the on-disk .symtab of the matching image (then .dynsym) and adds
+ *   the load bias.  A stripped libjvm has no .symtab, so only exported symbols
+ *   resolve there.  Every file offset is validated against the mapped file size.
+ * macOS: delegates to find_symbol() (its __LINKEDIT scan includes local
+ *   symbols); size_out is set to 0.
+ */
+#ifdef __APPLE__
+inline void* find_local_symbol(const char* lib_substr, const char* sym_name,
+                               size_t* size_out = nullptr) {
+    if (size_out) *size_out = 0;
+    return find_symbol(lib_substr, sym_name);
+}
+#else
+namespace detail {
+inline bool elf_range_ok(size_t file_size, uint64_t off, uint64_t len) {
+    return off <= file_size && len <= file_size - off;
+}
+
+inline void* elf_symtab_find(const char* path, uintptr_t bias, const char* want, size_t* size_out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return nullptr;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ElfW(Ehdr))) {
+        close(fd);
+        return nullptr;
+    }
+    const size_t fsize = (size_t)st.st_size;
+    void* map = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return nullptr;
+    const uint8_t* base = (const uint8_t*)map;
+    const ElfW(Ehdr)* eh = (const ElfW(Ehdr)*)base;
+    void* result = nullptr;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) == 0 && eh->e_shoff &&
+        eh->e_shentsize == sizeof(ElfW(Shdr)) &&
+        elf_range_ok(fsize, eh->e_shoff, (uint64_t)eh->e_shnum * sizeof(ElfW(Shdr)))) {
+        const ElfW(Shdr)* sh = (const ElfW(Shdr)*)(base + eh->e_shoff);
+        for (int pass = 0; pass < 2 && !result; pass++) { // .symtab, then .dynsym
+            uint32_t want_type = (pass == 0) ? SHT_SYMTAB : SHT_DYNSYM;
+            for (int i = 0; i < eh->e_shnum && !result; i++) {
+                if (sh[i].sh_type != want_type || sh[i].sh_entsize != sizeof(ElfW(Sym))) continue;
+                if (sh[i].sh_link >= eh->e_shnum) continue;
+                const ElfW(Shdr) & str = sh[sh[i].sh_link];
+                if (!elf_range_ok(fsize, sh[i].sh_offset, sh[i].sh_size)) continue;
+                if (!elf_range_ok(fsize, str.sh_offset, str.sh_size)) continue;
+                const ElfW(Sym)* syms = (const ElfW(Sym)*)(base + sh[i].sh_offset);
+                const char* strs = (const char*)(base + str.sh_offset);
+                size_t count = sh[i].sh_size / sh[i].sh_entsize;
+                for (size_t k = 0; k < count; k++) {
+                    if (syms[k].st_shndx == SHN_UNDEF || syms[k].st_value == 0) continue;
+                    if (syms[k].st_name >= str.sh_size) continue;
+                    size_t room = (size_t)str.sh_size - syms[k].st_name;
+                    if (!memchr(strs + syms[k].st_name, 0, room)) continue; // unterminated
+                    if (strcmp(strs + syms[k].st_name, want) == 0) {
+                        result = (void*)(bias + (uintptr_t)syms[k].st_value);
+                        if (size_out) *size_out = (size_t)syms[k].st_size;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    munmap(map, fsize);
+    return result;
+}
+} // namespace detail
+
+inline void* find_local_symbol(const char* lib_substr, const char* sym_name,
+                               size_t* size_out = nullptr) {
+    if (size_out) *size_out = 0;
+    if (!lib_substr || !sym_name) {
+        HP_ERR("find_local_symbol: null argument");
+        return nullptr;
+    }
+    struct Req {
+        const char* lib;
+        const char* want;
+        size_t* size_out;
+        void* result;
+    };
+    Req r{lib_substr, sym_name + (sym_name[0] == '_' ? 1 : 0), size_out, nullptr};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+            Req* q = (Req*)data;
+            const char* name = info->dlpi_name;
+            char self[4096];
+            if (!name || !name[0]) { // main executable
+                ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+                if (n <= 0) return 0;
+                self[n] = '\0';
+                name = self;
+            }
+            if (!strstr(name, q->lib)) return 0;
+            void* a =
+                detail::elf_symtab_find(name, (uintptr_t)info->dlpi_addr, q->want, q->size_out);
+            if (a) {
+                q->result = a;
+                return 1;
+            }
+            return 0;
+        },
+        &r);
+    if (!r.result && !g_find_symbol_quiet)
+        HP_ERR("find_local_symbol: '%s' not found in images containing '%s'", sym_name, lib_substr);
+    return r.result;
+}
+#endif
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Executable pages (W^X): allocate RW, fill, then exec_page_seal() to RX.
+// Verified on Linux x86_64; macOS arm64 would additionally need MAP_JIT (see
+// jit_memory.h).
+// ─────────────────────────────────────────────────────────────────────────────
+
+inline void* exec_page_alloc(size_t len) {
+    void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+
+// Flip a filled page to RX and flush the instruction cache.  False if the kernel refuses.
+inline bool exec_page_seal(void* page, size_t len) {
+    if (mprotect(page, len, PROT_READ | PROT_EXEC) != 0) return false;
+    __builtin___clear_cache((char*)page, (char*)page + len);
+    return true;
+}
+
+inline void exec_page_free(void* page, size_t len) {
+    if (page) munmap(page, len);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
