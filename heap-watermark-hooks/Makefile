@@ -1,6 +1,6 @@
 include ../common.mk
 
-TARGETS = libheap_watermark_hooks.dylib
+TARGETS = libheap_watermark_hooks.$(LIB_EXT)
 API_JAR = heap-watermark-hooks-api.jar
 DEMO_CLASS = target/classes/me/bechberger/agent/Demo.class
 
@@ -16,13 +16,13 @@ $(API_JAR): pom.xml src/main/java/me/bechberger/agent/HeapWatermark.java
 $(DEMO_CLASS): $(API_JAR) src/main/java/me/bechberger/agent/Demo.java
 	mvn -q compile -DskipTests
 
-libheap_watermark_hooks.dylib: heap_watermark_hooks.cpp $(HOTPATCH_H)
+libheap_watermark_hooks.$(LIB_EXT): heap_watermark_hooks.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
 test: $(TARGETS) $(API_JAR) $(DEMO_CLASS)
 	@echo "=== heap-watermark-hooks: Java Runnable callbacks on GC watermarks ==="
-	java -agentpath:$(CURDIR)/libheap_watermark_hooks.dylib=verbose \
+	java -agentpath:$(CURDIR)/libheap_watermark_hooks.$(LIB_EXT)=verbose \
 	     -XX:+UseG1GC -Xmx128m \
 	     -cp target/classes:$(API_JAR) \
 	     me.bechberger.agent.Demo 2>&1

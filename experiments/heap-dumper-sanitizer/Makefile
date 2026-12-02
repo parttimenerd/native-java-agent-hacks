@@ -16,7 +16,7 @@ libheap_dumper_sanitizer.$(LIB_EXT): heap_dumper_sanitizer.cpp $(HOTPATCH_H) slo
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java OverlapTarget.java
+	javac $(JAVAC_FLAGS) Demo.java OverlapTarget.java
 
 test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
 	@rm -f $(OUT)

@@ -744,6 +744,11 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     fprintf(stderr, "math_live: agent loaded (pid=%d)\n", (int)getpid());
 
+#if !defined(__aarch64__)
+    fprintf(stderr, "math_live: aarch64-only agent — disabled on this arch (needs x86_64 stubs)\n");
+    return 0; // load succeeds but does nothing, to avoid crashing the JVM
+#endif
+
     if (options && strncmp(options, "port=", 5) == 0) {
         int p = atoi(options + 5);
         // Reject non-numeric / out-of-range ports (atoi maps "abc"→0, and

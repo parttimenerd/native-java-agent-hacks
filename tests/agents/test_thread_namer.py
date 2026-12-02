@@ -1,11 +1,11 @@
 """thread-namer."""
 import re
 
-from conftest import REPO, agent, run
+from conftest import REPO, agent, lib_ext, run
 
 def test_thread_namer_produces_names():
     out, code = run([
-        "java", f"-agentpath:{REPO}/thread-namer/libthread_namer.dylib",
+        "java", f"-agentpath:{REPO}/thread-namer/libthread_namer.{lib_ext()}",
         "-cp", f"{REPO}/thread-namer", "ThreadNamer",
     ])
     assert code == 0, f"thread-namer exited {code}:\n{out}"

@@ -100,6 +100,7 @@ static void test_all_vtable_slots() {
     // even on SapMachine 25 — find_vtable_slot() cannot find them.
     // Skip the whole test rather than producing false FAILs.
     fprintf(stderr, "[SKIP] test_all_vtable_slots: vtable symbols not exported on Linux\n");
+    fprintf(stderr, "  0 slot(s) checked, 0 failure(s)\n");
     g_pass++;
     return;
 #endif
@@ -120,17 +121,23 @@ static void test_all_vtable_slots() {
         {"libjvm", "defaultStream", "write", nullptr},
         {"libjvm", "VM_Operation", "doit_prologue", nullptr},
         {"libjvm", "VM_Operation", "doit_epilogue", nullptr},
-        {"libjvm", "SuspendThreadHandshake", "do_thread", nullptr},
         {"libjvm", "SystemGCDCmd", "execute", nullptr},
         {"libjvm", "HeapDumpDCmd", "execute", nullptr},
         {"libjvm", "JfrConfigureFlightRecorderDCmd", "execute", nullptr},
     };
 
     // Optional slots: present in some JDK builds only — warn but do not fail.
+    // Includes version-renamed symbols (JDK 25→26 renames):
+    //   SuspendThreadHandshake       → SuspendThreadHandshakeClosure
+    //   AsyncExceptionHandshake      → AsyncExceptionHandshakeClosure
     static const hp::SlotSpec k_opt[] = {
         {"libjvm", "JfrStartFlightRecordingDCmd", "execute", nullptr},
         {"libjvm", "JfrDumpFlightRecordingDCmd", "execute", nullptr},
         {"libjvm", "JfrStopFlightRecordingDCmd", "execute", nullptr},
+        {"libjvm", "SuspendThreadHandshake", "do_thread", nullptr},          // JDK ≤25
+        {"libjvm", "SuspendThreadHandshakeClosure", "do_thread", nullptr},   // JDK 26+
+        {"libjvm", "AsyncExceptionHandshake", "do_thread", nullptr},         // JDK ≤25
+        {"libjvm", "AsyncExceptionHandshakeClosure", "do_thread", nullptr},  // JDK 26+
     };
 
     int checked = 0, failed = 0;

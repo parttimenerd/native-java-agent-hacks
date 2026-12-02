@@ -6,12 +6,17 @@
  * that can trigger a GC cycle. When g_gc_disabled == 1, all GC cycles are dropped.
  *
  * Patched VM operation vtables (all in __DATA_CONST, require vm_protect Mach API):
- *   VM_G1CollectForAllocation::doit() — allocation-pressure young GC
- *   VM_G1CollectFull::doit()          — full compaction (evacuation failure upgrade)
- *   VM_G1TryInitiateConcMark::doit()  — concurrent mark start (triggers young GC)
- *   VM_G1PauseConcurrent::doit()      — concurrent phase pauses
- *   VM_G1PauseRemark::doit()          — remark pause
- *   VM_G1PauseCleanup::doit()         — cleanup pause
+ *   VM_G1CollectForAllocation::doit() — allocation-pressure young GC     (suppressed)
+ *   VM_G1CollectFull::doit()          — full compaction                   (suppressed)
+ *   VM_G1TryInitiateConcMark::doit()  — concurrent mark start             (always forwarded)
+ *   VM_G1PauseConcurrent::doit()      — concurrent phase pauses           (always forwarded)
+ *   VM_G1PauseRemark::doit()          — remark pause                      (suppressed)
+ *   VM_G1PauseCleanup::doit()         — cleanup pause                     (suppressed)
+ *
+ * VM_G1TryInitiateConcMark and VM_G1PauseConcurrent are always forwarded even
+ * when GC is "disabled". G1 requires concurrent marking to manage the heap;
+ * suppressing these causes a spin loop on JDK 27 where G1 retries concurrent-
+ * mark initiation thousands of times per allocation when the heap is full.
  *
  * Also patches G1CollectedHeap vtable (per-instance copy-on-write):
  *   collect(GCCause)         — explicit System.gc() calls
@@ -126,8 +131,20 @@ static doit_fn_t g_orig_collect_for_alloc_doit = nullptr;
         if (ORIG) ORIG(op);                                                                        \
     }
 
-HP_GC_TOGGLE_OP_HOOK(replacement_conc_mark_doit, g_orig_conc_mark_doit)
-HP_GC_TOGGLE_OP_HOOK(replacement_pause_concurrent_doit, g_orig_pause_concurrent_doit)
+// VM_G1TryInitiateConcMark and VM_G1PauseConcurrent are concurrent (non-STW)
+// phases that G1 needs to manage the heap regardless of GC pause suppression.
+// Suppressing them on JDK 27 causes a spin loop: G1 retries concurrent-mark
+// initiation continuously when the heap is under allocation pressure.
+// These hooks always forward; we still count them so callers can observe that
+// concurrent GC is running even during "GC disabled" mode.
+static void replacement_conc_mark_doit(void* op) {
+    count_forwarded();
+    if (g_orig_conc_mark_doit) g_orig_conc_mark_doit(op);
+}
+static void replacement_pause_concurrent_doit(void* op) {
+    count_forwarded();
+    if (g_orig_pause_concurrent_doit) g_orig_pause_concurrent_doit(op);
+}
 HP_GC_TOGGLE_OP_HOOK(replacement_pause_remark_doit, g_orig_pause_remark_doit)
 HP_GC_TOGGLE_OP_HOOK(replacement_pause_cleanup_doit, g_orig_pause_cleanup_doit)
 HP_GC_TOGGLE_OP_HOOK(replacement_collect_full_doit, g_orig_collect_full_doit)
@@ -138,43 +155,69 @@ static void replacement_collect_for_alloc_doit(void* op) {
         if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
         return;
     }
-    // VM_CollectForAllocation in SapMachine 25 (gcVMOperations.hpp):
-    //   VM_Operation:  vptr@0x00, _calling_thread@0x08
-    //   VM_GC_Operation (via VM_GC_Sync_Operation, no fields):
-    //     _gc_count_before@0x10, _full_gc_count_before@0x14,
-    //     _full@0x18, _prologue_succeeded@0x19, _gc_cause@0x1c
-    //   VM_CollectForAllocation: _word_size@0x20, _result@0x28
-    // These fields are NOT exported in gHotSpotVMStructs, so runtime discovery
-    // is impossible; the header derivation above is validated on first use
-    // before the agent ever writes into the op (a layout shift must never turn
-    // the _result write below into silent heap corruption).
-    static std::atomic<uint8_t> g_layout_state{0}; // 0=unchecked 1=valid 2=bogus
+    // VM_CollectForAllocation layout (NOT in gHotSpotVMStructs — discovered by
+    // disassembling the constructor on each JDK version):
+    //
+    //   JDK 25 (SapMachine 25):
+    //     VM_Operation:            vptr@0x00, _calling_thread@0x08
+    //     VM_GC_Operation (no VM_GC_Sync_Operation intermediate):
+    //       _gc_count_before@0x10, _full_gc_count_before@0x14,
+    //       _full@0x18, _prologue_succeeded@0x19, _gc_cause@0x1c
+    //     VM_CollectForAllocation: _word_size@0x20, _result@0x28
+    //
+    //   JDK 21 (SapMachine 21): VM_GC_Sync_Operation adds 8 bytes before
+    //   VM_CollectForAllocation's own fields, shifting them by +0x08:
+    //     VM_CollectForAllocation: _word_size@0x28, _result@0x30
+    //
+    // A layout probe tries both known variants on first use and locks in
+    // whichever satisfies: _result==nullptr AND _word_size in (0, 2^33).
+    // If neither satisfies, suppression is disabled and the op is forwarded.
+    static std::atomic<uint8_t> g_layout_state{0}; // 0=unchecked 1=v25 2=v21 3=bogus
+    static size_t g_off_word_size = 0;
+    static size_t g_off_result = 0;
     uint8_t st = g_layout_state.load(std::memory_order_acquire);
     if (st == 0) {
-        size_t probe_words = 0;
-        void* probe_result = reinterpret_cast<void*>(0x1);
-        memcpy(&probe_words, (char*)op + 0x20, sizeof(probe_words));
-        memcpy(&probe_result, (char*)op + 0x28, sizeof(probe_result));
-        // _result is constructor-initialized to null and _word_size is a byte/
-        // word request issued before any GC ran — both must hold at doit time.
-        bool sane = probe_result == nullptr && probe_words > 0 && probe_words < (size_t{1} << 33);
-        st = sane ? 1 : 2;
-        g_layout_state.store(st, std::memory_order_release);
-        if (!sane) {
-            HP_ERR("VM_CollectForAllocation layout probe failed "
-                   "(word_size=%zu result=%p) — allocation suppression disabled",
-                   probe_words, probe_result);
+        // Try JDK 25 layout first (+0x20/+0x28), then JDK 21 (+0x28/+0x30)
+        struct Layout { size_t off_ws; size_t off_res; uint8_t tag; };
+        static constexpr Layout layouts[] = {{0x20, 0x28, 1}, {0x28, 0x30, 2}};
+        uint8_t chosen = 3;
+        size_t chosen_ws = 0, chosen_res = 0;
+        for (auto& lay : layouts) {
+            size_t probe_words = 0;
+            void* probe_result = reinterpret_cast<void*>(0x1);
+            memcpy(&probe_words, (char*)op + lay.off_ws, sizeof(probe_words));
+            memcpy(&probe_result, (char*)op + lay.off_res, sizeof(probe_result));
+            if (probe_result == nullptr && probe_words > 0 && probe_words < (size_t{1} << 33)) {
+                chosen = lay.tag;
+                chosen_ws = lay.off_ws;
+                chosen_res = lay.off_res;
+                break;
+            }
         }
+        if (chosen != 3) {
+            g_off_word_size = chosen_ws;
+            g_off_result = chosen_res;
+            HP_INFO("VM_CollectForAllocation layout: _word_size@+0x%zx _result@+0x%zx",
+                    chosen_ws, chosen_res);
+        } else {
+            size_t fallback_ws = 0;
+            void* fallback_res = reinterpret_cast<void*>(0x1);
+            memcpy(&fallback_ws, (char*)op + 0x20, sizeof(fallback_ws));
+            memcpy(&fallback_res, (char*)op + 0x28, sizeof(fallback_res));
+            HP_ERR("VM_CollectForAllocation layout probe failed "
+                   "(tried +0x20: ws=%zu res=%p; +0x28: ...) — suppression disabled",
+                   fallback_ws, fallback_res);
+        }
+        g_layout_state.store(chosen, std::memory_order_release);
+        st = chosen;
     }
-    if (st != 1) {
+    if (st == 3) {
         count_forwarded();
         if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
         return;
     }
-    // +0x20 = _word_size (size_t), +0x28 = _result (HeapWord*) — see derivation
-    // above; validated once on first use by the probe.
     size_t word_size = 0;
-    memcpy(&word_size, (char*)op + 0x20, sizeof(word_size));
+    memcpy(&word_size, (char*)op + g_off_word_size, sizeof(word_size));
     void* result = nullptr;
     if (g_g1_heap && g_attempt_at_safepoint && word_size > 0)
         result = g_attempt_at_safepoint(g_g1_heap, word_size, false);
@@ -193,7 +236,7 @@ static void replacement_collect_for_alloc_doit(void* op) {
     HP_INFO("VM_G1CollectForAllocation::doit() intercepted (word_size=%zu) — "
             "satisfied with region %p, GC skipped",
             word_size, result);
-    memcpy((char*)op + 0x28, &result, sizeof(result));
+    memcpy((char*)op + g_off_result, &result, sizeof(result));
 }
 
 // ---------------------------------------------------------------------------

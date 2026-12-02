@@ -8,7 +8,7 @@ def test_jit_logger_sees_c2_compilations():
         "experiments/jit-logger", "Demo",
         extra_java=["-XX:+TieredCompilation", "-XX:CompileThreshold=100"])
     assert code == 0, f"demo exited {code}:\n{out}"
-    assert "jit-logger: C2Compiler::compile_method patched at slot 4" in out, \
+    assert re.search(r"jit-logger: C2Compiler::compile_method patched at slot \d+", out), \
         f"Missing patch log:\n{out}"
     assert re.search(r"#\d+\s+bci=\d+", out), \
         f"Expected at least one compilation entry:\n{out}"

@@ -10,7 +10,7 @@
  *   Memory-mode recordings bypass both safepoint VM operations entirely.
  *
  *   On Write::doit():
- *     1. Navigate: this→service (+16)→storage (+32)→JfrChunkWriter (+32)
+ *     1. Call JfrRepository::chunkwriter() to get the JfrChunkWriter* directly.
  *     2. Read the current fd at JfrChunkWriter+72.  If fd is valid (≥0), dup()
  *        it to keep a read reference, record the path, and enqueue a task.
  *     3. Call original doit — JFR writes safepoint checkpoint events.
@@ -28,18 +28,27 @@
  * suspenders, but this fails on macOS arm64 where PPL blocks __TEXT patching of
  * JDK libraries.  The vtable hooks are the primary (and sufficient) path.
  *
- * JfrChunkWriter layout verified by disassembly of SapMachine 25 aarch64:
+ * JfrChunkWriter layout verified by disassembly on both platforms:
  *   +0:  char*    buf_base
  *   +8:  char*    buf_cur
  *   +72: int      fd          ← set to -1 when chunk is closed
  *   +80: JfrChunk*            ← path() returns const char*
  *
- * Object navigation verified by disassembly of JfrSafepointWriteVMOperation::doit:
- *   service      = *(void**)(this + 16)
- *   storage      = *(void**)(service + 32)
- *   chunk_writer = *(void**)(storage + 32)
+ * JfrChunkWriter* retrieval: JfrRepository::chunkwriter() — a zero-arg static
+ * function that returns the global JfrChunkWriter* directly.  This avoids
+ * navigating through JfrSafepointWriteVMOperation/JfrRecorderService/JfrStorage
+ * structs whose layouts differ between macOS aarch64 and Linux x86_64 (e.g.
+ * the chunkwriter field lives at RecorderService+8 on Linux but via Storage+32
+ * on macOS).  Using the accessor function is portable and version-stable.
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * CAVEAT: CW_OFFSET_FD (72) and CW_OFFSET_CHUNK_PTR (80) are confirmed by
+ * disassembly of JfrChunkWriter::open and ::close on:
+ *   - SapMachine 25 aarch64 macOS Sequoia
+ *   - SapMachine 25 x86_64 Linux (linux-host)
+ * They are NOT in gHotSpotVMStructs, so there is no runtime-discovery path.
+ * If a future JDK refactors JfrChunkWriter, these will need to be re-verified.
+ *
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia, SapMachine 25 x86_64 Linux.
  * Category: 🔬 Experimental internals
  */
 
@@ -72,13 +81,13 @@
 #define MAXPATHLEN 1024
 #endif
 
-// ── Verified struct offsets (SapMachine 25 aarch64, disassembly-confirmed) ───
+// ── JfrChunkWriter field offsets (disassembly-confirmed on both platforms) ───
+// Not in gHotSpotVMStructs — no runtime-discovery path exists.
+// Verified: SapMachine 25 aarch64 macOS (JfrChunkWriter::open disasm) and
+//           SapMachine 25 x86_64 Linux  (JfrChunkWriter::open + close disasm).
 
-static constexpr int CW_OFFSET_FD = 72;           // JfrChunkWriter: int fd
-static constexpr int CW_OFFSET_CHUNK_PTR = 80;    // JfrChunkWriter: JfrChunk*
-static constexpr int SERVICE_OFFSET_STORAGE = 32; // JfrRecorderService: JfrStorage*
-static constexpr int STORAGE_OFFSET_CW = 32;      // JfrStorage: JfrChunkWriter*
-static constexpr int THIS_OFFSET_SERVICE = 16;    // JfrSafepointWriteVMOperation: service ptr
+static constexpr int CW_OFFSET_FD = 72;        // JfrChunkWriter: int fd
+static constexpr int CW_OFFSET_CHUNK_PTR = 80; // JfrChunkWriter: JfrChunk*
 
 // ── JfrChunk::path() function pointer ────────────────────────────────────────
 
@@ -96,17 +105,6 @@ static char g_output_path[MAXPATHLEN] = {}; // fixed output path (optional)
 enum class Compress { GZ, GZ9, ZSTD, ZSTDMAX };
 static Compress g_compress = Compress::GZ9; // default: gzip level 9
 static int g_zstd_level = 0;                // 0 = use algorithm default
-
-// ── Navigate from doit 'this' → JfrChunkWriter* ──────────────────────────────
-
-static void* get_chunk_writer(void* op_this) {
-    void* service = *(void**)((uint8_t*)op_this + THIS_OFFSET_SERVICE);
-    if (!service) return nullptr;
-    void* storage = *(void**)((uint8_t*)service + SERVICE_OFFSET_STORAGE);
-    if (!storage) return nullptr;
-    void* chunk_writer = *(void**)((uint8_t*)storage + STORAGE_OFFSET_CW);
-    return chunk_writer;
-}
 
 // ── Get path of an open fd ────────────────────────────────────────────────────
 
@@ -538,7 +536,10 @@ static void hooked_cw_close(void* self) {
 static void hooked_write_doit(void* self) {
     // Capture fd and path BEFORE calling original — safepoint_write() closes
     // the chunk (fd → -1) before returning, so enqueue must happen first.
-    void* cw = get_chunk_writer(self);
+    // Use JfrRepository::chunkwriter() to get the JfrChunkWriter* directly;
+    // navigating through RecorderService/JfrStorage struct fields is avoided
+    // because those layouts differ between macOS aarch64 and Linux x86_64.
+    void* cw = g_chunkwriter_fn ? g_chunkwriter_fn() : nullptr;
     if (cw) {
         int* fd_ptr = (int*)((uint8_t*)cw + CW_OFFSET_FD);
         int cur_fd = *fd_ptr;

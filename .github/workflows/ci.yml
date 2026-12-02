@@ -7,97 +7,26 @@ on:
     branches: [ main, master ]
 
 jobs:
-  build-and-test:
+  # ── macOS aarch64 — primary platform, full suite ──────────────────────────
+  macos-arm64:
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: ['21', '25']
+    name: macOS aarch64 / JDK ${{ matrix.jdk }}
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up JDK 25
+      - name: Set up JDK ${{ matrix.jdk }}
         uses: actions/setup-java@v4
         with:
-          java-version: '25'
+          java-version: ${{ matrix.jdk }}
           distribution: 'sapmachine'
 
-      - name: Install Node.js (for math-live Playwright tests)
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Build hotpatch
-        run: make -C hotpatch all
-
-      - name: Test hotpatch (includes slot descriptor verification against live libjvm)
-        run: make -C hotpatch test
-
-      - name: Install clang-format / clang-tidy (LLVM 20, pinned)
-        run: pip install "clang-format==20.1.*" "clang-tidy==20.1.*"
-
-      - name: clang-format check
-        run: make format-check
-
-      - name: clang-tidy (needs hotpatch built above for doctest headers)
-        run: make tidy
-
-      - name: Build gc-toggle
-        run: make -C gc-toggle all
-
-      - name: Test gc-toggle
-        run: make -C gc-toggle test
-
-      - name: Build thread-hider
-        run: make -C thread-hider all
-
-      - name: Test thread-hider
-        run: make -C thread-hider test
-
-      - name: Build thread-namer
-        run: make -C thread-namer all
-
-      - name: Test thread-namer
-        run: make -C thread-namer test
-
-      - name: Build tty-capture
-        run: make -C tty-capture all
-
-      - name: Test tty-capture
-        run: make -C tty-capture test
-
-      - name: Build npe-stub
-        run: make -C npe-stub all
-
-      - name: Test npe-stub (safe modes only)
-        run: make -C npe-stub test
-
-      - name: Build safepoint-logger
-        run: make -C safepoint-logger all
-
-      - name: Test safepoint-logger
-        run: make -C safepoint-logger test
-
-      - name: Build jit-suppressor
-        run: make -C jit-suppressor all
-
-      - name: Test jit-suppressor
-        run: make -C jit-suppressor test
-
-      - name: Build heap-watermark-hooks
-        run: make -C heap-watermark-hooks all
-
-      - name: Test heap-watermark-hooks
-        run: make -C heap-watermark-hooks test
-
-      - name: Build math-live
-        run: make -C math-live all
-
-      - name: Build allocation-tracker
-        run: make -C allocation-tracker all
-
-      - name: Test allocation-tracker
-        run: make -C allocation-tracker test
-
-      - name: Install hprof-analyzer (heap dump redaction check tool)
-        run: brew install parttimenerd/hprof-analyzer/hprof-analyzer
+      - name: Build all agents
+        run: make -j4 all
 
       - name: Run make check (all agents)
         run: make check
@@ -108,6 +37,48 @@ jobs:
       - name: Run pytest harness
         run: pytest tests/agents -v
 
-      # math-live Playwright tests need a running server — skip in CI for now
-      # To run locally: make -C math-live run  (in one terminal)
-      #                 make -C math-live test  (in another terminal)
+      # clang-format / tidy only on JDK 25 (tool availability, not JDK-specific)
+      - name: Install clang-format / clang-tidy (LLVM 20)
+        if: matrix.jdk == '25'
+        run: pip install "clang-format==20.1.*" "clang-tidy==20.1.*"
+
+      - name: clang-format check
+        if: matrix.jdk == '25'
+        run: make format-check
+
+      - name: clang-tidy (needs hotpatch built above for doctest headers)
+        if: matrix.jdk == '25'
+        run: make tidy
+
+  # ── Linux amd64 — cross-platform validation ───────────────────────────────
+  linux-x64:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: ['21', '25']
+    name: Linux x86_64 / JDK ${{ matrix.jdk }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.jdk }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ matrix.jdk }}
+          distribution: 'sapmachine'
+
+      - name: Install g++ and binutils
+        run: sudo apt-get install -y g++ binutils
+
+      - name: Build all agents
+        run: make -j4 all
+
+      - name: Run make check (all agents)
+        run: make check
+
+      - name: Install pytest
+        run: pip install pytest
+
+      - name: Run pytest harness
+        run: pytest tests/agents -v

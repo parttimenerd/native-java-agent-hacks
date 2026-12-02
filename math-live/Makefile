@@ -1,26 +1,28 @@
-JAR     = target/math-live-1.0-jar-with-dependencies.jar
-DYLIB   = agent/libmath_live.dylib
+include ../common.mk
+
+JAR   = target/math-live-1.0-jar-with-dependencies.jar
+AGENT = agent/libmath_live.$(LIB_EXT)
 
 .PHONY: all run run-xint test check clean
 
-all: $(JAR) $(DYLIB)
+all: $(JAR) $(AGENT)
 
 $(JAR): pom.xml src/main/java/MathCalc.java
 	mvn package -q
 
-$(DYLIB): agent/math_live_agent.cpp $(HOTPATCH_H)
-	$(MAKE) -C agent
+$(AGENT): agent/math_live_agent.cpp $(HOTPATCH_H)
+	$(MAKE) -C agent JAVA_HOME=$(JAVA_HOME)
 
 # Normal run: interpreter-only patches work in the REPL;
 # JIT-compiled call sites bypass the stubs.
 run: all
-	java -agentpath:$(CURDIR)/$(DYLIB) -jar $(JAR)
+	java -agentpath:$(CURDIR)/$(AGENT) -jar $(JAR)
 
 # Interpreter-only run: -Xint disables the JIT entirely so the
 # Method* stubs intercept every call site in the whole JVM.
 # ~10-50x slower but patches are universally effective.
 run-xint: all
-	java -Xint -agentpath:$(CURDIR)/$(DYLIB) -jar $(JAR)
+	java -Xint -agentpath:$(CURDIR)/$(AGENT) -jar $(JAR)
 
 # Playwright browser tests — requires `make run` in another terminal first.
 test: all
@@ -33,7 +35,7 @@ test: all
 # terminal geometry — a "return 0" patch would break the REPL's rendering mid-
 # test.
 check: all
-	python3 $(CURDIR)/check_headless.py $(CURDIR)/$(JAR) $(CURDIR)/$(DYLIB)
+	python3 $(CURDIR)/check_headless.py $(CURDIR)/$(JAR) $(CURDIR)/$(AGENT)
 
 clean:
 	mvn -q clean

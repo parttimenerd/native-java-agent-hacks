@@ -10,7 +10,7 @@ $(TARGET): interrupt_suppressor.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 InterruptDemo.class: InterruptDemo.java
-	javac InterruptDemo.java
+	javac $(JAVAC_FLAGS) InterruptDemo.java
 
 test: $(TARGET) InterruptDemo.class
 	@echo "=== interrupt-suppressor: Thread.interrupt() Method* surgery demo ==="

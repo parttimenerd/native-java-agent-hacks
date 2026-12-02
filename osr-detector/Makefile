@@ -9,7 +9,7 @@ $(TARGET): osr_detector.cpp slots.h $(HOTPATCH_H)
 	@echo "Built: $@"
 
 OsrDemo.class: OsrDemo.java
-	javac OsrDemo.java
+	javac $(JAVAC_FLAGS) OsrDemo.java
 
 test: $(TARGET) OsrDemo.class
 	@echo "=== osr-detector smoke test ==="

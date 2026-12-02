@@ -71,14 +71,35 @@ inline bool read_method_entry_offsets(MethodEntryOffsets& out) {
     return true;
 }
 
+// find_resolve_jmethod_id()
+//
+// Resolves jmethodID → Method* across JDK versions:
+//   JDK <= 25: jmethodID is Method** (double-pointer); resolver dereferences once.
+//   JDK >= 26: jmethodID is an opaque JmethodIDTable handle; a dedicated resolver
+//              function (Method::checked_resolve_jmethod_id or resolve_jmethod_id)
+//              must be used instead of the double-pointer trick.
+//
+// Strategy: probe mangled names first (fast, works on the verified JDK), then
+// fall back to demangled-name scan (finds the symbol on JDKs where the mangling
+// differs, e.g. because a class was renamed in JDK 26+).
 inline resolve_jmethod_id_fn find_resolve_jmethod_id() {
+    // 1. Mangled-name probe (macOS Mach-O + Linux ELF forms).
     size_t candidate_count = 0;
     const char* const* candidates = resolve_jmethod_id_symbol_candidates(candidate_count);
     for (size_t i = 0; i < candidate_count; i++) {
-        const char* sym = candidates[i];
-        if (void* addr = find_symbol("libjvm", sym)) {
+        if (void* addr = find_symbol("libjvm", candidates[i])) {
             return reinterpret_cast<resolve_jmethod_id_fn>(addr);
         }
+    }
+    // 2. Demangled-name fallback: handles JDK variants where the class holding
+    //    this method was renamed or reorganised (e.g. JDK 26 JmethodIDTable).
+    if (void* addr = find_fn_by_demangled(
+            HP_FN_ARGS(Method, checked_resolve_jmethod_id, _jmethodID*))) {
+        return reinterpret_cast<resolve_jmethod_id_fn>(addr);
+    }
+    if (void* addr = find_fn_by_demangled(
+            HP_FN_ARGS(Method, resolve_jmethod_id, _jmethodID*))) {
+        return reinterpret_cast<resolve_jmethod_id_fn>(addr);
     }
     return nullptr;
 }

@@ -38,7 +38,11 @@
 #include <jni.h>
 #include <zlib.h>
 
+#if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h> // SHA-1, ships with macOS
+#else
+#include <openssl/sha.h> // SHA-1 on Linux
+#endif
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -148,9 +152,15 @@ static std::string base64_encode(const uint8_t* data, size_t len) {
 static std::string ws_accept_key(const std::string& key) {
     static constexpr char GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     const std::string concat = key + GUID;
+#if defined(__APPLE__)
     uint8_t sha1[CC_SHA1_DIGEST_LENGTH];
     CC_SHA1(concat.data(), static_cast<CC_LONG>(concat.size()), sha1);
     return base64_encode(sha1, CC_SHA1_DIGEST_LENGTH);
+#else
+    uint8_t sha1[SHA_DIGEST_LENGTH];
+    SHA1(reinterpret_cast<const unsigned char*>(concat.data()), concat.size(), sha1);
+    return base64_encode(sha1, SHA_DIGEST_LENGTH);
+#endif
 }
 
 static void ws_send_text(int fd, const char* data, size_t len) {

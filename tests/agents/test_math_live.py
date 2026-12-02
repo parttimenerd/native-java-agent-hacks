@@ -1,5 +1,6 @@
 """math-live (headless check + HTTP control-plane robustness)."""
 import glob
+import platform
 import socket
 import subprocess
 import threading
@@ -9,6 +10,13 @@ import pytest
 
 from conftest import REPO, lib_ext, run, _start_sleeper, post_control, stop, \
     wait_for_port, write_sleeper
+
+# math-live uses hand-written aarch64 stubs — not yet ported to x86_64.
+# The agent loads gracefully on other arches but disables itself.
+pytestmark = pytest.mark.skipif(
+    platform.machine() not in ("arm64", "aarch64"),
+    reason="math-live stubs are aarch64-only; x86_64 port not yet implemented"
+)
 
 def test_math_live_headless_check():
     """math-live is excluded from the root test loop (its Playwright target

@@ -1,6 +1,6 @@
 include ../common.mk
 
-TARGET = libjit_suppressor.dylib
+TARGET = libjit_suppressor.$(LIB_EXT)
 
 all: $(TARGET) JitSuppressor.class JitSuppressorDemo.class
 
@@ -9,10 +9,10 @@ $(TARGET): jit_suppressor.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 JitSuppressor.class: JitSuppressor.java
-	javac JitSuppressor.java
+	javac $(JAVAC_FLAGS) JitSuppressor.java
 
 JitSuppressorDemo.class: JitSuppressorDemo.java JitSuppressor.class
-	javac JitSuppressorDemo.java
+	javac $(JAVAC_FLAGS) JitSuppressorDemo.java
 
 test: check
 

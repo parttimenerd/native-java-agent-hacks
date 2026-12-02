@@ -69,6 +69,17 @@ def _gc_supported(gc_flags):
     return code == 0
 
 
+import functools
+
+@functools.lru_cache(maxsize=1)
+def jdk_major_version():
+    """Return the major version of the active JDK (e.g. 21, 25, 26)."""
+    out, _ = run(["java", "-version"], timeout=15)
+    import re
+    m = re.search(r'version "(\d+)', out)
+    return int(m.group(1)) if m else 0
+
+
 # -- process / source-launcher helpers -----------------------------------------
 
 

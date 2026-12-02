@@ -3,12 +3,12 @@ import re
 
 import pytest
 
-from conftest import REPO, agent, run
+from conftest import REPO, agent, lib_ext, run
 
 def test_safepoint_logger_logs_ops():
     out, code = run([
         "java", "-Xmx128m", "-Xms32m",
-        f"-agentpath:{REPO}/safepoint-logger/libsafepoint_logger.dylib",
+        f"-agentpath:{REPO}/safepoint-logger/libsafepoint_logger.{lib_ext()}",
         "-cp", f"{REPO}/safepoint-logger", "SafepointLoggerDemo",
     ], timeout=90)
     assert code == 0, f"safepoint-logger exited {code}:\n{out}"
@@ -104,12 +104,14 @@ public class AllocStorm {
 """
 
 
-@pytest.mark.parametrize("gc_flags,want_op", [
-    (["-XX:+UseSerialGC"], "SerialGCCollect"),
-    (["-XX:+UseParallelGC"], "ParallelGCCollect"),
-    (["-XX:+UseG1GC"], "G1CollectFull"),
+@pytest.mark.parametrize("gc_flags,want_ops", [
+    # JDK <= 21 uses VM_GenCollect* names; JDK 22+ renamed to VM_SerialGCCollect
+    (["-XX:+UseSerialGC"], ["SerialGCCollect", "GenCollect"]),
+    # JDK <= 21 uses VM_ParallelGCSystemGC; JDK 22+ renamed to VM_ParallelGCCollect
+    (["-XX:+UseParallelGC"], ["ParallelGCCollect", "ParallelGCSystemGC", "GenParallel"]),
+    (["-XX:+UseG1GC"], ["G1CollectFull"]),
 ])
-def test_safepoint_logger_collector_matrix_names_ops(gc_flags, want_op, tmp_path):
+def test_safepoint_logger_collector_matrix_names_ops(gc_flags, want_ops, tmp_path):
     """Every collector must produce NAMED safepoint lines — System.gc()
     dispatches collector-specific op classes (SerialGCCollect, ParallelGCCollect,
     G1CollectFull), so a G1-only hook table silently reports nothing under
@@ -121,6 +123,6 @@ def test_safepoint_logger_collector_matrix_names_ops(gc_flags, want_op, tmp_path
                      f"-agentpath:{lib}", str(src)], timeout=120)
     assert code == 0, f"exit {code}:\n{out[-2000:]}"
     named = re.findall(r"^\[safepoint\] (?!GC\b)\S+", out, re.M)
-    assert any(want_op in n for n in named), \
-        f"expected a named op line containing {want_op}, got {named[:8]}:\n{out[-2000:]}"
+    assert any(any(w in n for w in want_ops) for n in named), \
+        f"expected a named op line containing one of {want_ops}, got {named[:8]}:\n{out[-2000:]}"
     assert "A fatal error has been detected" not in out, out[-2000:]

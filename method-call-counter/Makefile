@@ -16,7 +16,7 @@ libmethod_call_counter.$(LIB_EXT): method_call_counter.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: $(TARGETS) Demo.class
 	@echo "=== method-call-counter: _i2i_entry counting-forwarder stubs ==="

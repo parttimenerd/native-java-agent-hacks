@@ -11,7 +11,7 @@ $(TARGET): hello_patch.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 HelloPatch.class: HelloPatch.java
-	javac HelloPatch.java
+	javac $(JAVAC_FLAGS) HelloPatch.java
 
 $(DEMO): vtable_demo.cpp
 	$(CXX) -std=c++17 -O1 -Wall -o $@ $<

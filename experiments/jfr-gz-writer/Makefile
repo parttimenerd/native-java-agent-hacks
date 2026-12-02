@@ -22,10 +22,10 @@ libjfr_gz_writer.$(LIB_EXT): jfr_gz_writer.cpp $(HOTPATCH_H) slots.h
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 Bench.class: Bench.java
-	javac Bench.java
+	javac $(JAVAC_FLAGS) Bench.java
 
 # ── Smoke test ────────────────────────────────────────────────────────────────
 

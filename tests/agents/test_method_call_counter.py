@@ -124,6 +124,8 @@ def test_malformed_method_target_rejected_without_crash(opts):
 def test_target_cap_refuses_17th():
     """Only kMaxTargets (16) method= specs may be active; the 17th must be
     refused with an explicit log line, not silently dropped or overflowing."""
+    if platform.machine().lower() not in ("aarch64", "arm64"):
+        pytest.skip("method-call-counter is aarch64-only")
     opts = ",".join(f"method=C.m{i}" for i in range(17))
     out, code = run(["java",
                      f"-agentpath:{agent('method-call-counter')}={opts}",

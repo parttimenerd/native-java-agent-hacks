@@ -9,7 +9,7 @@ libmemory_pool_faker.$(LIB_EXT): memory_pool_faker.cpp $(HOTPATCH_H) slots.h
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: libmemory_pool_faker.$(LIB_EXT) Demo.class
 	@echo "=== memory-pool-faker: G1EdenPool::get_memory_usage vtable patch ==="

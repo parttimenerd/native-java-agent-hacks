@@ -18,7 +18,7 @@ libinjector.$(LIB_EXT): injector.cpp $(HOTPATCH_H) slots.h
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: $(TARGETS) Demo.class
 	@echo "=== exception-suppressor: AsyncExceptionHandshake::do_thread vtable patch ==="

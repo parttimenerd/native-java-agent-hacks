@@ -1,4 +1,5 @@
 """experiments/jfr-gz-writer."""
+import platform
 import pytest
 
 from conftest import REPO, agent, assert_no_crash, run

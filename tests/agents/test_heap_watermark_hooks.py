@@ -1,10 +1,10 @@
 """heap-watermark-hooks."""
 import os
 
-from conftest import REPO, agent, run
+from conftest import REPO, agent, lib_ext, run
 
 HW_EXP_DIR = f"{REPO}/heap-watermark-hooks"
-HW_AGENT = f"{HW_EXP_DIR}/libheap_watermark_hooks.dylib"
+HW_AGENT = f"{HW_EXP_DIR}/libheap_watermark_hooks.{lib_ext()}"
 HW_API_JAR = f"{HW_EXP_DIR}/heap-watermark-hooks-api.jar"
 HW_CLASSES = f"{HW_EXP_DIR}/target/classes"
 

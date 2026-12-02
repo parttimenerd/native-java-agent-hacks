@@ -14,7 +14,7 @@ libsystem_gc_interceptor.$(LIB_EXT): system_gc_interceptor.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: libsystem_gc_interceptor.$(LIB_EXT) Demo.class
 	@echo "=== system-gc-interceptor: Method* entry patch on System.gc / Runtime.gc ==="

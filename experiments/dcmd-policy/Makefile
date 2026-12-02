@@ -17,7 +17,7 @@ libdcmd_policy.$(LIB_EXT): dcmd_policy.cpp $(HOTPATCH_H) slots.h
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: $(TARGETS)
 	@echo "=== dcmd-policy scenario main: $(OPTS_MAIN) ==="

@@ -110,6 +110,7 @@
 #else
 #include <dlfcn.h>
 #include <elf.h>
+#include <fcntl.h>   // open, O_RDONLY, O_CLOEXEC
 #include <link.h>     // dl_iterate_phdr, ElfW
 #include <sys/mman.h> // mprotect, PROT_*
 #include <unistd.h>
@@ -808,6 +809,88 @@ inline int insn_boundary(const uint8_t* p, int min_bytes, int max_bytes = 32) {
     return pos;
 }
 
+// Copy `len` bytes from `src` (at address `src_addr`) to `dst` (at address
+// `dst_addr`), patching PC-relative offsets so they still reach the same
+// targets.  Handles: near call/jmp (E8/E9 rel32), short jmp (EB rel8 →
+// expanded to E9 rel32), short Jcc (70-7F → 0F 8x rel32), near Jcc (0F 80-8F
+// rel32), and copies all other instructions verbatim.
+// Returns bytes written to dst (may be > len due to expansion).
+// Returns -1 if relocation fails (distance overflow or dst_cap exceeded).
+inline int relocate_insns(const uint8_t* src, uintptr_t src_addr,
+                          uint8_t* dst, uintptr_t dst_addr,
+                          int len, int dst_cap) {
+    int si = 0, di = 0;
+    while (si < len) {
+        uint8_t opc = src[si];
+        // skip legacy prefixes (groups 1-4)
+        if (opc == 0xF0 || opc == 0xF2 || opc == 0xF3 ||
+            opc == 0x2E || opc == 0x36 || opc == 0x3E || opc == 0x26 ||
+            opc == 0x64 || opc == 0x65 || opc == 0x66 || opc == 0x67) {
+            if (di >= dst_cap) return -1;
+            dst[di++] = src[si++]; continue;
+        }
+        // skip REX prefix
+        if ((opc & 0xF0) == 0x40) {
+            if (di >= dst_cap) return -1;
+            dst[di++] = src[si++]; continue;
+        }
+        // E8: near call rel32  E9: near jmp rel32
+        if ((opc == 0xE8 || opc == 0xE9) && si + 5 <= len && di + 5 <= dst_cap) {
+            int32_t rel; memcpy(&rel, src + si + 1, 4);
+            uintptr_t target = src_addr + si + 5 + (uint32_t)rel;
+            uintptr_t new_rip = dst_addr + di + 5;
+            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
+            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
+            dst[di++] = opc;
+            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
+            si += 5; continue;
+        }
+        // EB: short jmp rel8 → E9 rel32
+        if (opc == 0xEB && si + 2 <= len && di + 5 <= dst_cap) {
+            int8_t rel8 = (int8_t)src[si + 1];
+            uintptr_t target = src_addr + si + 2 + rel8;
+            uintptr_t new_rip = dst_addr + di + 5;
+            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
+            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
+            dst[di++] = 0xE9;
+            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
+            si += 2; continue;
+        }
+        // 70-7F: short Jcc rel8 → 0F 8x rel32
+        if (opc >= 0x70 && opc <= 0x7F && si + 2 <= len && di + 6 <= dst_cap) {
+            int8_t rel8 = (int8_t)src[si + 1];
+            uintptr_t target = src_addr + si + 2 + rel8;
+            uintptr_t new_rip = dst_addr + di + 6;
+            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
+            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
+            dst[di++] = 0x0F; dst[di++] = 0x80 | (opc & 0x0F);
+            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
+            si += 2; continue;
+        }
+        // 0F 80-8F: near Jcc rel32
+        if (opc == 0x0F && si + 1 < len && src[si + 1] >= 0x80 && src[si + 1] <= 0x8F &&
+            si + 6 <= len && di + 6 <= dst_cap) {
+            int32_t rel; memcpy(&rel, src + si + 2, 4);
+            uintptr_t target = src_addr + si + 6 + (uint32_t)rel;
+            uintptr_t new_rip = dst_addr + di + 6;
+            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
+            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
+            dst[di++] = 0x0F; dst[di++] = src[si + 1];
+            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
+            si += 6; continue;
+        }
+        // All other instructions: copy verbatim (including RIP-relative memory
+        // refs — in practice function prologues use push/mov-to-frame patterns
+        // that don't reference arbitrary data via RIP, so this is acceptable).
+        int ilen = insn_len(src + si, len - si);
+        if (ilen <= 0 || di + ilen > dst_cap) return -1;
+        memcpy(dst + di, src + si, ilen);
+        di += ilen;
+        si += ilen;
+    }
+    return di;
+}
+
 } // namespace x86
 #endif // __x86_64__
 
@@ -1050,6 +1133,63 @@ found:;
                     return 1; // stop iteration
                 }
             }
+
+            // Fallback: open the .so file from disk and scan its static SHT_SYMTAB
+            // for LOCAL/HIDDEN symbols not visible in the dynamic symbol table
+            // (e.g. vtable symbols in libjvm.so which are LOCAL HIDDEN on Linux ELF).
+            // Section headers are not guaranteed to be mapped in memory, so we read
+            // the file directly.
+            {
+                const char* path = info->dlpi_name;
+                if (!path || !*path) return 0;
+                HP_DBG("find_symbol: disk scan '%s' for '%s'", path, c->want);
+                int fd = open(path, O_RDONLY | O_CLOEXEC);
+                if (fd < 0) return 0;
+                ElfW(Ehdr) ehdr;
+                if (read(fd, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr) ||
+                    ehdr.e_ident[EI_MAG0] != ELFMAG0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+                    ehdr.e_shoff == 0 || ehdr.e_shnum == 0 ||
+                    ehdr.e_shentsize != sizeof(ElfW(Shdr))) {
+                    close(fd);
+                    return 0;
+                }
+                std::vector<ElfW(Shdr)> shdrs(ehdr.e_shnum);
+                if (pread(fd, shdrs.data(), ehdr.e_shnum * sizeof(ElfW(Shdr)), (off_t)ehdr.e_shoff) !=
+                    (ssize_t)(ehdr.e_shnum * sizeof(ElfW(Shdr)))) {
+                    close(fd);
+                    return 0;
+                }
+                for (ElfW(Half) si = 0; si < ehdr.e_shnum; si++) {
+                    if (shdrs[si].sh_type != SHT_SYMTAB) continue;
+                    if (shdrs[si].sh_link >= ehdr.e_shnum) continue;
+                    ElfW(Off) sym_off = shdrs[si].sh_offset;
+                    ElfW(Xword) sym_sz = shdrs[si].sh_size;
+                    ElfW(Off) str_off = shdrs[shdrs[si].sh_link].sh_offset;
+                    ElfW(Xword) str_sz = shdrs[shdrs[si].sh_link].sh_size;
+                    if (sym_sz == 0 || str_sz == 0) break;
+                    uint32_t s_nsyms = (uint32_t)(sym_sz / sizeof(ElfW(Sym)));
+                    std::vector<ElfW(Sym)> s_syms(s_nsyms);
+                    std::vector<char> s_strtab(str_sz);
+                    if (pread(fd, s_syms.data(), sym_sz, (off_t)sym_off) != (ssize_t)sym_sz ||
+                        pread(fd, s_strtab.data(), str_sz, (off_t)str_off) != (ssize_t)str_sz) {
+                        break;
+                    }
+                    for (uint32_t k = 1; k < s_nsyms; k++) {
+                        const ElfW(Sym) & sym = s_syms[k];
+                        if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
+                        if (sym.st_name >= (uint32_t)str_sz) continue;
+                        const char* sname = s_strtab.data() + sym.st_name;
+                        if (strcmp(sname, c->want) == 0) {
+                            HP_DBG("find_symbol: disk found '%s' in '%s'", c->want, path);
+                            c->result = (void*)(info->dlpi_addr + sym.st_value);
+                            close(fd);
+                            return 1;
+                        }
+                    }
+                    break; // only one SHT_SYMTAB per image
+                }
+                close(fd);
+            }
             return 0;
         },
         &ctx);
@@ -1084,6 +1224,212 @@ inline void* find_symbol_quiet(const char* lib_substr, const char* sym_name) {
 }
 
 // (find_symbols_batch removed — find_symbol() caches results after first call)
+
+/*
+ * demangle(sym)
+ *
+ * Demangle an Itanium-mangled C++ symbol (e.g. "__ZN25VM_G1CollectForAllocation4doitEv")
+ * into a human-readable form (e.g. "VM_G1CollectForAllocation::doit()").
+ * Returns the input unchanged if demangling fails (symbol is already readable).
+ *
+ * Useful for building description strings and for diagnostic output.
+ * Thread-safe: uses a local allocation per call.
+ */
+inline std::string demangle(const char* sym) {
+    if (!sym) return {};
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(sym, nullptr, nullptr, &status);
+    if (status == 0 && demangled) {
+        std::string result(demangled);
+        free(demangled);
+        return result;
+    }
+    return std::string(sym);
+}
+
+#ifndef __APPLE__
+namespace detail {
+/*
+ * static_symname_at(lib_substr, addr, out)
+ *
+ * On Linux ELF: finds the nearest function/object symbol (from the static
+ * SHT_SYMTAB) whose address is ≤ addr, within the library whose path contains
+ * lib_substr, and within the same mapping as addr.
+ *
+ * Returns true and writes the symbol name into `out` on success.
+ * Returns false if the library or symbol table is not found.
+ *
+ * This is used by find_vtable_slot(SlotSpec) as a fallback when dladdr returns
+ * no dli_sname (e.g. for LOCAL/HIDDEN vtable functions in libjvm.so on Linux).
+ */
+inline bool static_symname_at(const char* lib_substr, void* addr, std::string& out) {
+    struct Ctx {
+        const char* lib;
+        uintptr_t target;
+        uintptr_t best_addr;
+        std::string name;
+    };
+    Ctx ctx{lib_substr, (uintptr_t)addr, 0, {}};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+            Ctx* c = (Ctx*)data;
+            if (!info->dlpi_name || !strstr(info->dlpi_name, c->lib)) return 0;
+            // Only consider the library that actually contains the target address.
+            bool in_range = false;
+            for (int i = 0; i < info->dlpi_phnum; i++) {
+                if (info->dlpi_phdr[i].p_type != PT_LOAD) continue;
+                uintptr_t seg_start = info->dlpi_addr + info->dlpi_phdr[i].p_vaddr;
+                uintptr_t seg_end = seg_start + info->dlpi_phdr[i].p_memsz;
+                if (c->target >= seg_start && c->target < seg_end) {
+                    in_range = true;
+                    break;
+                }
+            }
+            if (!in_range) return 0;
+            const char* path = info->dlpi_name;
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return 0;
+            ElfW(Ehdr) ehdr;
+            if (read(fd, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr) ||
+                ehdr.e_ident[EI_MAG0] != ELFMAG0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+                ehdr.e_shoff == 0 || ehdr.e_shnum == 0 ||
+                ehdr.e_shentsize != sizeof(ElfW(Shdr))) {
+                close(fd);
+                return 0;
+            }
+            std::vector<ElfW(Shdr)> shdrs(ehdr.e_shnum);
+            if (pread(fd, shdrs.data(), ehdr.e_shnum * sizeof(ElfW(Shdr)), (off_t)ehdr.e_shoff) !=
+                (ssize_t)(ehdr.e_shnum * sizeof(ElfW(Shdr)))) {
+                close(fd);
+                return 0;
+            }
+            for (ElfW(Half) si = 0; si < ehdr.e_shnum; si++) {
+                if (shdrs[si].sh_type != SHT_SYMTAB) continue;
+                if (shdrs[si].sh_link >= ehdr.e_shnum) continue;
+                ElfW(Xword) sym_sz = shdrs[si].sh_size;
+                ElfW(Xword) str_sz = shdrs[shdrs[si].sh_link].sh_size;
+                if (sym_sz == 0 || str_sz == 0) break;
+                uint32_t s_nsyms = (uint32_t)(sym_sz / sizeof(ElfW(Sym)));
+                std::vector<ElfW(Sym)> s_syms(s_nsyms);
+                std::vector<char> s_strtab(str_sz);
+                if (pread(fd, s_syms.data(), sym_sz, (off_t)shdrs[si].sh_offset) != (ssize_t)sym_sz ||
+                    pread(fd, s_strtab.data(), str_sz, (off_t)shdrs[shdrs[si].sh_link].sh_offset) !=
+                        (ssize_t)str_sz) {
+                    break;
+                }
+                for (uint32_t k = 1; k < s_nsyms; k++) {
+                    const ElfW(Sym)& sym = s_syms[k];
+                    if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
+                    if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC &&
+                        ELF64_ST_TYPE(sym.st_info) != STT_GNU_IFUNC) continue;
+                    if (sym.st_name >= (uint32_t)str_sz) continue;
+                    uintptr_t sym_addr = info->dlpi_addr + sym.st_value;
+                    // Pick the symbol whose address is the closest ≤ target.
+                    if (sym_addr <= c->target && sym_addr >= c->best_addr) {
+                        // If the symbol has a known size, only pick it if target falls within it.
+                        if (sym.st_size > 0 && c->target >= sym_addr + sym.st_size) continue;
+                        c->best_addr = sym_addr;
+                        c->name = s_strtab.data() + sym.st_name;
+                    }
+                }
+                break;
+            }
+            close(fd);
+            return 1; // stop at the first matching library
+        },
+        &ctx);
+    if (!ctx.name.empty()) {
+        out = std::move(ctx.name);
+        return true;
+    }
+    return false;
+}
+
+/*
+ * find_fn_by_demangled_disk(lib_substr, prefix, arg_types, out_addr)
+ *
+ * On Linux ELF: finds a function whose demangled name starts with `prefix`
+ * (e.g. "MetaspaceGC::compute_new_size(") by scanning SHT_SYMTAB on disk.
+ * This handles LOCAL/HIDDEN functions that are absent from DT_GNU_HASH.
+ *
+ * Returns true and writes the runtime address into `out_addr` on success.
+ */
+inline bool find_fn_by_demangled_disk(const char* lib_substr, const std::string& prefix,
+                                      const char* arg_types, void*& out_addr) {
+    struct Ctx {
+        const char* lib;
+        const std::string* prefix;
+        const char* arg_types;
+        void* result;
+    };
+    Ctx ctx{lib_substr, &prefix, arg_types, nullptr};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+            Ctx* c = (Ctx*)data;
+            if (!info->dlpi_name || !strstr(info->dlpi_name, c->lib)) return 0;
+            const char* path = info->dlpi_name;
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return 0;
+            ElfW(Ehdr) ehdr;
+            if (read(fd, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr) ||
+                ehdr.e_ident[EI_MAG0] != ELFMAG0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+                ehdr.e_shoff == 0 || ehdr.e_shnum == 0 ||
+                ehdr.e_shentsize != sizeof(ElfW(Shdr))) {
+                close(fd);
+                return 0;
+            }
+            std::vector<ElfW(Shdr)> shdrs(ehdr.e_shnum);
+            if (pread(fd, shdrs.data(), ehdr.e_shnum * sizeof(ElfW(Shdr)), (off_t)ehdr.e_shoff) !=
+                (ssize_t)(ehdr.e_shnum * sizeof(ElfW(Shdr)))) {
+                close(fd);
+                return 0;
+            }
+            for (ElfW(Half) si = 0; si < ehdr.e_shnum; si++) {
+                if (shdrs[si].sh_type != SHT_SYMTAB) continue;
+                if (shdrs[si].sh_link >= ehdr.e_shnum) continue;
+                ElfW(Xword) sym_sz = shdrs[si].sh_size;
+                ElfW(Xword) str_sz = shdrs[shdrs[si].sh_link].sh_size;
+                if (sym_sz == 0 || str_sz == 0) break;
+                uint32_t s_nsyms = (uint32_t)(sym_sz / sizeof(ElfW(Sym)));
+                std::vector<ElfW(Sym)> s_syms(s_nsyms);
+                std::vector<char> s_strtab(str_sz);
+                if (pread(fd, s_syms.data(), sym_sz, (off_t)shdrs[si].sh_offset) != (ssize_t)sym_sz ||
+                    pread(fd, s_strtab.data(), str_sz, (off_t)shdrs[shdrs[si].sh_link].sh_offset) !=
+                        (ssize_t)str_sz) {
+                    break;
+                }
+                for (uint32_t k = 1; k < s_nsyms; k++) {
+                    const ElfW(Sym)& sym = s_syms[k];
+                    if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
+                    if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC &&
+                        ELF64_ST_TYPE(sym.st_info) != STT_GNU_IFUNC) continue;
+                    if (sym.st_name >= (uint32_t)str_sz) continue;
+                    const char* sname = s_strtab.data() + sym.st_name;
+                    std::string dm = demangle(sname);
+                    if (dm.find(*c->prefix) == 0) {
+                        if (c->arg_types && c->arg_types[0] != '\0') {
+                            if (dm.find(c->arg_types, c->prefix->size() - 1) == std::string::npos)
+                                continue;
+                        }
+                        c->result = (void*)(info->dlpi_addr + sym.st_value);
+                        close(fd);
+                        return 1;
+                    }
+                }
+                break;
+            }
+            close(fd);
+            return 0; // keep searching other matching libraries
+        },
+        &ctx);
+    if (ctx.result) {
+        out_addr = ctx.result;
+        return true;
+    }
+    return false;
+}
+} // namespace detail
+#endif // !__APPLE__
 
 /*
  * find_symbol_size(lib_substr, sym_name)
@@ -1757,34 +2103,19 @@ inline int vtable_nslots(const char* lib, const char* vtable_sym, int max_scan =
         if (!fn) break; // null slot marks end of vtable
         // Verify this looks like a code pointer via dladdr — stops at the first
         // slot that doesn't resolve to a known function (e.g. past-the-end padding).
+        // On Linux ELF, vtable function pointers are often LOCAL/non-exported, so
+        // dli_sname may be null even for valid slots; use dli_fname (library path)
+        // as the liveness check instead.
         Dl_info info{};
+#ifdef __APPLE__
         if (!dladdr(fn, &info) || !info.dli_sname) break;
+#else
+        if (!dladdr(fn, &info) || !info.dli_fname) break;
+#endif
         n = i + 1;
     }
     HP_DBG("vtable_nslots: %s → %d slots", vtable_sym, n);
     return n;
-}
-
-/*
- * demangle(sym)
- *
- * Demangle an Itanium-mangled C++ symbol (e.g. "__ZN25VM_G1CollectForAllocation4doitEv")
- * into a human-readable form (e.g. "VM_G1CollectForAllocation::doit()").
- * Returns the input unchanged if demangling fails (symbol is already readable).
- *
- * Useful for building description strings and for diagnostic output.
- * Thread-safe: uses a local allocation per call.
- */
-inline std::string demangle(const char* sym) {
-    if (!sym) return {};
-    int status = 0;
-    char* demangled = abi::__cxa_demangle(sym, nullptr, nullptr, &status);
-    if (status == 0 && demangled) {
-        std::string result(demangled);
-        free(demangled);
-        return result;
-    }
-    return std::string(sym);
 }
 
 /*
@@ -1818,9 +2149,21 @@ inline int find_vtable_slot(const SlotSpec& s, int max_scan = 512) {
         if (!detail::is_readable(base + i)) break;
         if (!base[i]) break;
         // Use dladdr to get the mangled symbol name for the function at this slot.
+        // On Linux ELF, vtable functions are often LOCAL/non-exported, so dladdr
+        // may not return dli_sname; fall back to a disk-based static symtab scan.
         Dl_info info{};
-        if (!dladdr(base[i], &info) || !info.dli_sname) continue;
-        std::string dm = demangle(info.dli_sname);
+        const char* sname_ptr = nullptr;
+        std::string sname_buf; // used if dladdr fallback needed
+        if (dladdr(base[i], &info) && info.dli_sname) {
+            sname_ptr = info.dli_sname;
+        }
+#ifndef __APPLE__
+        else if (detail::static_symname_at(s.lib, base[i], sname_buf)) {
+            sname_ptr = sname_buf.c_str();
+        }
+#endif
+        if (!sname_ptr) continue;
+        std::string dm = demangle(sname_ptr);
         if (dm.find("::") == std::string::npos) continue;
         auto pos = dm.find(prefix);
         if (pos == std::string::npos) continue;
@@ -2020,6 +2363,15 @@ inline void* find_fn_by_demangled(const FnSpec& s) {
     if (ctx.result) {
         HP_INFO("find_fn_by_demangled: %s::%s found @ %p", s.class_name, s.method_name, ctx.result);
         return ctx.result;
+    }
+    // DT_GNU_HASH only contains exported (dynamic) symbols; LOCAL/HIDDEN
+    // functions (e.g. MetaspaceGC::compute_new_size) are absent. Fall back to
+    // a full SHT_SYMTAB scan on disk.
+    void* disk_result = nullptr;
+    if (detail::find_fn_by_demangled_disk(s.lib, prefix, s.arg_types, disk_result)) {
+        HP_INFO("find_fn_by_demangled: %s::%s found @ %p (disk scan)", s.class_name, s.method_name,
+                disk_result);
+        return disk_result;
     }
 #endif
 
@@ -2970,25 +3322,35 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
 #endif
 
         uint8_t* p = (uint8_t*)bounce_;
+#if defined(__x86_64__)
+        // On x86_64, the saved bytes may contain PC-relative instructions
+        // (call rel32, jmp rel32, short jmp, Jcc) that must be patched for
+        // the new bounce page address.  relocate_insns handles these.
+        int relocated = detail::x86::relocate_insns(
+            saved_, (uintptr_t)fn_,
+            p,      (uintptr_t)p,
+            saved_len_, 4096 - 12);
+        if (relocated < 0) {
+            HP_ERR("InlinePatch: relocate_insns failed for bounce @ %p", fn_);
+            return false;
+        }
+        uint64_t resume = (uint64_t)fn_ + saved_len_;
+        p[relocated + 0] = 0x48;
+        p[relocated + 1] = 0xB8;
+        memcpy(p + relocated + 2, &resume, 8);
+        p[relocated + 10] = 0xFF;
+        p[relocated + 11] = 0xE0;
+        __builtin___clear_cache((char*)bounce_, (char*)bounce_ + relocated + 12);
+#elif defined(__aarch64__)
         memcpy(p, saved_, saved_len_); // original saved bytes (instruction-aligned)
-
-#if defined(__aarch64__)
         uint32_t ldr_x9 = 0x58000049u;
         uint32_t br_x9 = 0xD61F0120u;
         uint64_t resume = (uint64_t)fn_ + saved_len_;
         memcpy(p + saved_len_, &ldr_x9, 4);
         memcpy(p + saved_len_ + 4, &br_x9, 4);
         memcpy(p + saved_len_ + 8, &resume, 8);
-#elif defined(__x86_64__)
-        uint64_t resume = (uint64_t)fn_ + saved_len_;
-        p[saved_len_ + 0] = 0x48;
-        p[saved_len_ + 1] = 0xB8;
-        memcpy(p + saved_len_ + 2, &resume, 8);
-        p[saved_len_ + 10] = 0xFF;
-        p[saved_len_ + 11] = 0xE0;
-#endif
-
         __builtin___clear_cache((char*)bounce_, (char*)bounce_ + saved_len_ + 16);
+#endif
 #ifdef __APPLE__
         if (vm_protect(task, (vm_address_t)bounce_, 4096, false, VM_PROT_READ | VM_PROT_EXECUTE) !=
             KERN_SUCCESS) {

@@ -10,7 +10,7 @@ Shared-vtable patches on `G1CollectedHeap`:
 | Path | Slot method | What it counts |
 |---|---|---|
 | Fast (TLAB refill) | `allocate_new_tlab(unsigned long, unsigned long, unsigned long*)` | per-refill requested chunk size, in bytes |
-| Slow / humongous | `mem_allocate(unsigned long, bool*)` | per-allocation word size, in bytes |
+| Slow / humongous | `mem_allocate(unsigned long, bool*)` (JDK ≤25) / `mem_allocate(unsigned long)` (JDK 26+) | per-allocation word size, in bytes |
 
 Each replacement atomically bumps its counters, then calls the original
 method. Patching only `mem_allocate` (the original design here) silently
@@ -41,4 +41,4 @@ asserts that a zero counter fails the test.
   G1CollectedHeap::mem_allocate()`).
 - The fast path is counted per *TLAB chunk*, not per Java object — object-level
   statistics are not knowable at this hook.
-- Verified on: SapMachine 25 aarch64 macOS Sequoia.
+- Verified on: SapMachine 21, 25, 26 aarch64 macOS Sequoia.

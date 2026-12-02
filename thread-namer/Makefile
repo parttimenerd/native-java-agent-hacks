@@ -1,6 +1,6 @@
 include ../common.mk
 
-TARGET = libthread_namer.dylib
+TARGET = libthread_namer.$(LIB_EXT)
 
 all: $(TARGET) ThreadNamer.class
 
@@ -9,7 +9,7 @@ $(TARGET): thread_namer.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 ThreadNamer.class: ThreadNamer.java
-	javac ThreadNamer.java
+	javac $(JAVAC_FLAGS) ThreadNamer.java
 
 test: $(TARGET) ThreadNamer.class
 	@echo "=== thread-namer smoke test ==="

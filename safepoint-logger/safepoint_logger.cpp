@@ -111,7 +111,7 @@ static void log_safepoint(const char* name, double ms) {
     char buf[256];
     int n = snprintf(buf, sizeof(buf), "[safepoint] %s %.3fms thread=%s\n", name ? name : "?", ms,
                      tname);
-    if (n > 0) write(STDOUT_FILENO, buf, (size_t)n);
+    if (n > 0) { ssize_t r = write(STDOUT_FILENO, buf, (size_t)n); (void)r; }
 }
 
 // ── Per-op-name wall-clock dashboard ─────────────────────────────────────────
@@ -260,9 +260,15 @@ static const char* k_op_classes[] = {
     // Serial
     "VM_SerialGCCollect",
     "VM_SerialCollectForAllocation",
-    // Parallel
+    // JDK 21 Serial names (renamed to VM_Serial* in JDK 22+)
+    "VM_GenCollectFull",
+    "VM_GenCollectForAllocation",
+    // Parallel (JDK 22+)
     "VM_ParallelGCCollect",
     "VM_ParallelCollectForAllocation",
+    // JDK 21 Parallel names (renamed to VM_ParallelGCCollect in JDK 22+)
+    "VM_ParallelGCSystemGC",
+    "VM_ParallelGCFailedAllocation",
     // Generic / metadata-triggered GC
     "VM_CollectForAllocation",
     "VM_CollectForMetadataAllocation",
@@ -319,10 +325,36 @@ static int try_patch_class(const char* cls) {
 }
 
 static bool patch_all() {
-    // VM_Operation::name() const — const anchor pins the virtual overload.
-    // The slot INDEX is identical in every concrete op vtable (single
-    // inheritance layout), so one base-class scan pins them all.
-    g_slot_vm_op_name = hp::find_vtable_slot(HP_SLOT_ARGS(VM_Operation, name, const));
+    // VM_Operation::name() const — scan for the slot across base and concrete classes.
+    // On macOS, the base vtable scan works (no null pure-virtual entries in Mach-O).
+    // On Linux ELF, pure-virtual entries in the base vtable are NULL and break the scan
+    // early; use concrete subclass vtables instead (slot index is identical across all
+    // concrete subclasses in a single-inheritance hierarchy).
+    // The muted first probe (VM_Operation) is expected to fail on Linux; subsequent
+    // concrete-class probes are logged normally so failures are visible.
+    {
+        int saved = hp::g_log_level;
+        hp::g_log_level = -1; // VM_Operation base vtable probe: expected to fail on Linux
+        g_slot_vm_op_name =
+            hp::find_vtable_slot(hp::SlotSpec{"libjvm", "VM_Operation", "name", "const", "VM_Operation"});
+        hp::g_log_level = saved;
+        if (g_slot_vm_op_name >= 0)
+            HP_INFO("safepoint-logger: VM_Operation::name() found at slot %d (via VM_Operation)", g_slot_vm_op_name);
+    }
+    // Linux fallback: probe concrete subclasses.  Runs only if the base probe failed.
+    static const char* k_name_fallback_classes[] = {
+        "VM_G1CollectForAllocation",
+        "VM_GC_Operation",
+        "VM_SerialGCCollect",
+        nullptr
+    };
+    for (const char* cls : k_name_fallback_classes) {
+        if (g_slot_vm_op_name >= 0) break;
+        if (!cls) break;
+        g_slot_vm_op_name = hp::find_vtable_slot(hp::SlotSpec{"libjvm", cls, "name", "const", "VM_Operation"});
+        if (g_slot_vm_op_name >= 0)
+            HP_INFO("safepoint-logger: VM_Operation::name() found at slot %d (via %s)", g_slot_vm_op_name, cls);
+    }
     if (g_slot_vm_op_name < 0) {
         HP_ERR("safepoint-logger: could not resolve VM_Operation::name() slot — names unavailable");
     }

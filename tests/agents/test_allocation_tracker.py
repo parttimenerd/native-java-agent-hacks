@@ -8,7 +8,7 @@ from conftest import _run_agent_demo, _gc_supported
 def test_allocation_tracker_prints_stats():
     out, code = _run_agent_demo("allocation-tracker", "Demo")
     assert code == 0, f"demo exited {code}:\n{out}"
-    assert "successfully patched G1CollectedHeap::mem_allocate()" in out, \
+    assert re.search(r"patched G1CollectedHeap::mem_allocate", out), \
         f"Expected mem_allocate patch confirmation:\n{out}"
     assert "successfully patched G1CollectedHeap::allocate_new_tlab()" in out, \
         f"Expected allocate_new_tlab patch confirmation:\n{out}"

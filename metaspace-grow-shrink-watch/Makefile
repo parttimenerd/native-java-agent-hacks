@@ -1,6 +1,6 @@
 include ../common.mk
 
-TARGET = libmetaspace_grow_shrink_watch.dylib
+TARGET = libmetaspace_grow_shrink_watch.$(LIB_EXT)
 
 all: $(TARGET) MetaspaceGswDemo.class
 
@@ -9,7 +9,7 @@ $(TARGET): metaspace_grow_shrink_watch.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 MetaspaceGswDemo.class: MetaspaceGswDemo.java
-	javac MetaspaceGswDemo.java
+	javac $(JAVAC_FLAGS) MetaspaceGswDemo.java
 
 test: $(TARGET) MetaspaceGswDemo.class
 	@echo "=== metaspace-grow-shrink-watch test ==="

@@ -9,7 +9,7 @@ libthread_dump_spy.$(LIB_EXT): thread_dump_spy.cpp $(HOTPATCH_H) slots.h
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: libthread_dump_spy.$(LIB_EXT) Demo.class
 	@echo "=== thread-dump-spy: concrete-op doit vtable patches ==="

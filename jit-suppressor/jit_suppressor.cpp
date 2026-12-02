@@ -63,11 +63,23 @@ typedef void (*set_not_compilable_fn)(void* method, const char* reason, int comp
 static set_not_compilable_fn g_set_not_compilable = nullptr;
 
 // ── jmethodID → Method* ───────────────────────────────────────────────────────
+//
+// JDK <= 25: jmethodID is Method** (double-pointer); dereference once.
+// JDK >= 26: jmethodID is an opaque handle into JmethodIDTable; use
+//            JmethodIDTable::resolve_jmethod_id(_jmethodID*) → Method*.
+// We detect JDK 26+ at load time by probing for the resolve function.
 
-// In HotSpot, jmethodID is Method** (an indirect pointer).
-// Dereference once to get the Method*.
+typedef void* (*resolve_jmethod_id_fn)(_jmethodID*);
+static resolve_jmethod_id_fn g_resolve_jmethod_id = nullptr;
+
 static inline void* jmethodid_to_method(jmethodID mid) {
-    return mid ? *reinterpret_cast<void**>(mid) : nullptr;
+    if (!mid) return nullptr;
+    if (g_resolve_jmethod_id) {
+        // JDK 26+: JmethodIDTable::resolve_jmethod_id
+        return g_resolve_jmethod_id(mid);
+    }
+    // JDK <= 25: direct Method** indirection
+    return *reinterpret_cast<void**>(mid);
 }
 
 // ── Suppression sets ──────────────────────────────────────────────────────────
@@ -348,6 +360,16 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* jni, jthread, jclass kla
 }
 
 static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
+    // JDK >= 26: jmethodID is an opaque JmethodIDTable handle, not Method**.
+    // Try to find Method::resolve_jmethod_id — present in JDK 26+ only.
+    g_resolve_jmethod_id = (resolve_jmethod_id_fn)hp::find_fn_by_demangled(
+        HP_FN_ARGS(Method, resolve_jmethod_id, _jmethodID*));
+    if (g_resolve_jmethod_id) {
+        HP_INFO("jit-suppressor: Method::resolve_jmethod_id found — JDK 26+ jmethodID mode");
+    } else {
+        HP_INFO("jit-suppressor: resolve_jmethod_id absent — using JDK <=25 Method** mode");
+    }
+
     // Resolve Method::set_not_compilable
     g_set_not_compilable = (set_not_compilable_fn)hp::find_fn_by_demangled(
         HP_FN_ARGS(Method, set_not_compilable, char const*, int, bool));

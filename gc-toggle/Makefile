@@ -1,6 +1,6 @@
 include ../common.mk
 
-TARGET = libgc_toggle.dylib
+TARGET = libgc_toggle.$(LIB_EXT)
 
 all: $(TARGET) GcToggle.class GcToggleOverflow.class
 
@@ -9,10 +9,10 @@ $(TARGET): gc_toggle.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 GcToggle.class: GcToggle.java
-	javac GcToggle.java
+	javac $(JAVAC_FLAGS) GcToggle.java
 
 GcToggleOverflow.class: GcToggleOverflow.java GcToggle.class
-	javac GcToggleOverflow.java
+	javac $(JAVAC_FLAGS) GcToggleOverflow.java
 
 test: $(TARGET) GcToggle.class GcToggleOverflow.class
 	@echo "=== gc-toggle smoke test ==="

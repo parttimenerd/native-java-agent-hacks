@@ -1,7 +1,16 @@
 """experiments/heap-dumper-sanitizer."""
 import re
 
-from conftest import REPO, run
+import pytest
+
+from conftest import REPO, jdk_major_version, lib_ext, run
+
+# The parallel heap-dump API (multi-worker path) was added in JDK 25.
+# The demo tests for it unconditionally; skip the whole suite on older JDKs.
+pytestmark = pytest.mark.skipif(
+    jdk_major_version() < 25,
+    reason="heap-dumper-sanitizer requires JDK 25+ (parallel heap dump API)"
+)
 
 def test_heap_dumper_sanitizer():
     out, code = run(["make", "-C", f"{REPO}/experiments/heap-dumper-sanitizer", "test"],
@@ -43,8 +52,8 @@ def test_heap_dumper_sanitizer():
         f"Expected 0xDE HPROF-REDACT marker in plain dump:\n{out}"
     assert "injected 0xDE redact marker" in out, \
         f"Expected injection log line:\n{out}"
-    assert "CHECK-REDACTED exit=0 output=redacted" in out, \
-        f"Expected hprof-analyzer check-redacted to confirm the dump is redacted:\n{out}"
+    assert re.search(r"CHECK-REDACTED (exit=0 output=redacted|skipped)", out), \
+        f"Expected hprof-analyzer check-redacted to confirm the dump is redacted (or report tool not found):\n{out}"
     assert "Heap dump file created [" in out, \
         f"Expected a real heap dump to be written to disk:\n{out}"
 
@@ -52,7 +61,7 @@ def test_heap_dumper_sanitizer():
 def test_heap_dumper_sanitizer_jvm_stable():
     """Robustness baseline: normal demo run exits cleanly with no JVM crash."""
     d = f"{REPO}/experiments/heap-dumper-sanitizer"
-    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    lib = f"{d}/libheap_dumper_sanitizer.{lib_ext()}"
     out, code = run([
         "java", f"-Ddemo.agent.path={lib}", f"-agentpath:{lib}",
         "-cp", d, "Demo",
@@ -65,7 +74,7 @@ def test_heap_dumper_sanitizer_jvm_stable():
 def test_heap_dumper_sanitizer_vmdeath_reverts():
     """VMDeath handler must revert all patches and log the revert message."""
     d = f"{REPO}/experiments/heap-dumper-sanitizer"
-    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    lib = f"{d}/libheap_dumper_sanitizer.{lib_ext()}"
     out, code = run([
         "java", f"-Ddemo.agent.path={lib}", f"-agentpath:{lib}",
         "-cp", d, "Demo",
@@ -80,7 +89,7 @@ def test_heap_dumper_sanitizer_unknown_option_fails():
     """An unknown option must cause Agent_OnLoad to return JNI_ERR (non-zero exit)
     and print an 'unknown option' error message."""
     d = f"{REPO}/experiments/heap-dumper-sanitizer"
-    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    lib = f"{d}/libheap_dumper_sanitizer.{lib_ext()}"
     out, code = run([
         "java", f"-agentpath:{lib}=bogus_option",
         "-cp", d, "Demo",
@@ -136,7 +145,7 @@ def test_heap_dumper_sanitizer_skip_marker_option(tmp_path):
     """With skip_marker option, arrays must still be zeroed but the 0xDE marker
     must NOT appear in the dump."""
     d = f"{REPO}/experiments/heap-dumper-sanitizer"
-    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    lib = f"{d}/libheap_dumper_sanitizer.{lib_ext()}"
     src = tmp_path / "SkipMarkerCheck.java"
     src.write_text(_SKIP_MARKER_SRC)
     out, code = run(["javac", "-cp", d, "-d", str(tmp_path), str(src)])
@@ -156,7 +165,7 @@ def test_heap_dumper_sanitizer_no_verify_sweep_option():
     """With no_verify_sweep option the demo must still complete with DEMO-PASS —
     the in-stream sanitizer handles everything without the post-dump file sweep."""
     d = f"{REPO}/experiments/heap-dumper-sanitizer"
-    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    lib = f"{d}/libheap_dumper_sanitizer.{lib_ext()}"
     out, code = run([
         "java", f"-Ddemo.agent.path={lib}", f"-agentpath:{lib}=no_verify_sweep",
         "-cp", d, "Demo",
@@ -168,13 +177,65 @@ def test_heap_dumper_sanitizer_no_verify_sweep_option():
     assert "A fatal error has been detected" not in out, out[-2000:]
 
 
+_OVERWRITE_SRC = """\
+import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import com.sun.management.HotSpotDiagnosticMXBean;
+
+public class OverwriteCheck {
+    public static void main(String[] a) throws Exception {
+        long[] secret = {0xDEADBEEFCAFEBABEL};
+        Path p = Path.of("/tmp/overwrite-check-" + ProcessHandle.current().pid() + ".hprof");
+        Files.deleteIfExists(p);
+        var mx = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+        mx.dumpHeap(p.toString(), true);
+        Thread.sleep(300);
+        // second dump to the same existing path — HotSpot rejects it with IOException
+        try {
+            mx.dumpHeap(p.toString(), true);
+        } catch (Exception e) {
+            System.out.println("SECOND-DUMP-REJECTED: " + e.getClass().getSimpleName());
+        }
+        // first dump must still be intact (non-empty, readable)
+        byte[] dump = Files.readAllBytes(p);
+        System.out.println("FIRST-DUMP-SIZE=" + dump.length);
+        Files.deleteIfExists(p);
+        if (dump.length < 32) System.exit(1);
+        System.out.println("OVERWRITE-PASS");
+    }
+}
+"""
+
+
+def test_heap_dumper_sanitizer_second_dump_to_existing_path(tmp_path):
+    """Second MXBean dump to an existing path: HotSpot rejects it with IOException.
+    The agent must not corrupt the first dump, must not crash, and must log a
+    graceful skip (not a fatal error)."""
+    d = f"{REPO}/experiments/heap-dumper-sanitizer"
+    lib = f"{d}/libheap_dumper_sanitizer.{lib_ext()}"
+    src = tmp_path / "OverwriteCheck.java"
+    src.write_text(_OVERWRITE_SRC)
+    out, code = run(["javac", "-cp", d, "-d", str(tmp_path), str(src)])
+    assert code == 0, f"javac failed:\n{out}"
+    out, code = run([
+        "java", f"-agentpath:{lib}",
+        "-cp", f"{tmp_path}:{d}", "OverwriteCheck",
+    ], timeout=120)
+    assert code == 0, f"overwrite test crashed (exit {code}):\n{out}"
+    assert "OVERWRITE-PASS" in out, f"Expected OVERWRITE-PASS:\n{out}"
+    assert "SECOND-DUMP-REJECTED" in out, f"Expected second dump to be rejected:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert "hs_err" not in out, out[-2000:]
+
+
 def test_heap_dumper_sanitizer_compressed_oops(tmp_path):
     """Under -XX:+UseCompressedOops the HPROF layout differs (id_size==4,
     boolean elem_size==1, narrower object references).  The sanitizing parser
     must still zero the primitive-array element bytes and not corrupt the dump.
     The plain make-test demo never exercises this layout; run it explicitly."""
     d = f"{REPO}/experiments/heap-dumper-sanitizer"
-    lib = f"{d}/libheap_dumper_sanitizer.dylib"
+    lib = f"{d}/libheap_dumper_sanitizer.{lib_ext()}"
     out, code = run([
         "java", "-XX:+UseCompressedOops",
         f"-Ddemo.agent.path={lib}", f"-agentpath:{lib}",

@@ -1,15 +1,15 @@
 include ../common.mk
 
-TARGET = libthread_hider.dylib
+TARGET = libthread_hider.$(LIB_EXT)
 
 all: $(TARGET) ThreadHider.class
 
-$(TARGET): thread_hider.cpp
+$(TARGET): thread_hider.cpp $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
 ThreadHider.class: ThreadHider.java
-	javac ThreadHider.java
+	javac $(JAVAC_FLAGS) ThreadHider.java
 
 test: $(TARGET) ThreadHider.class
 	@echo "=== Thread-hider test ==="

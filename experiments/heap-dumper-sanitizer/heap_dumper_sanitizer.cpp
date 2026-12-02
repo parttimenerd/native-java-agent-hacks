@@ -348,12 +348,35 @@ static size_t safe_read_cstr(const char* s, char* out, size_t cap) {
 }
 
 // Usable allocation size of a malloc-backed pointer.  Only ever called on a
-// pointer that ptr_plausible() accepted (the caller's object is a live
-// DumpWriter whose fields are well-formed).
+// pointer that ptr_plausible() accepted.  On Linux, glibc malloc_usable_size
+// reads the chunk header at p-8 without any guard — it crashes on non-heap
+// pointers (JVM mmapped pages, stack pointers).  We probe the header first;
+// if it's not readable the pointer is not a glibc heap allocation → return 0.
 static size_t usable_size(const void* p) {
 #ifdef __APPLE__
     return malloc_size(p);
 #else
+    // On Linux glibc, malloc_usable_size() reads the chunk header at p-8.
+    // Before calling it we validate the header byte-pattern to avoid crashing
+    // when a non-heap pointer happens to be in a mapped page (e.g. a JVM
+    // internal table that passes safe_probe but isn't a malloc allocation).
+    //
+    // glibc malloc chunk header layout (immediately before the user pointer):
+    //   bits [63:3] = chunk size (multiple of 16 on 64-bit)
+    //   bit  [2]    = NON_MAIN_ARENA
+    //   bit  [1]    = IS_MMAPPED
+    //   bit  [0]    = PREV_INUSE (prev chunk in use)
+    //
+    // A plausible header: size ≥ 32, size < 256 MiB (kMaxBufCap upper bound),
+    // and (size % 16 == 0).
+    static constexpr size_t kAlignMask = 0xF; // 16-byte chunks on 64-bit glibc
+    static constexpr size_t kMaxPlausible = 256u * 1024u * 1024u;
+    size_t hdr;
+    if (!safe_probe(static_cast<const char*>(p) - sizeof(size_t), &hdr, sizeof(hdr)))
+        return 0;
+    size_t chunk_sz = hdr & ~(size_t)0x7; // mask off the status bits
+    if (chunk_sz < 32 || chunk_sz > kMaxPlausible || (chunk_sz & kAlignMask) != 0)
+        return 0;
     return malloc_usable_size(const_cast<void*>(p));
 #endif
 }
@@ -916,8 +939,14 @@ static bool scan_layout(void* self, LayoutScan& out) {
     // longer sneak in.  Without a witness twin we cannot tell _pos apart from
     // any other small-valued scalar, so discovery fails closed.
     out.size = -1;
+    // On Linux glibc, malloc_usable_size() may return slightly more than the
+    // requested size (glibc rounds up chunk headers).  Accept any size_t field
+    // in [requested, usable] range, i.e. field_value <= cap && cap - field_value
+    // < 8192 (one large-page worth of glibc rounding overhead).
+    static constexpr size_t kSizeSlop = 8192;
     for (size_t o = kScanStart; o + sizeof(size_t) <= kScanEnd; o += sizeof(void*)) {
-        if (*(size_t*)((char*)self + o) == out.cap) {
+        size_t fv = *(size_t*)((char*)self + o);
+        if (fv <= out.cap && out.cap - fv < kSizeSlop) {
             // keep the FIRST capacity-valued field: when _pos == _size == cap
             // (full-flush) another twin follows right after.
             out.size = (int)o;

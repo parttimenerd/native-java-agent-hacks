@@ -1,6 +1,6 @@
 include ../common.mk
 
-TARGET = libsafepoint_logger.dylib
+TARGET = libsafepoint_logger.$(LIB_EXT)
 
 all: $(TARGET) SafepointLoggerDemo.class
 
@@ -9,7 +9,7 @@ $(TARGET): safepoint_logger.cpp $(HOTPATCH_H)
 	@echo "Built: $@"
 
 SafepointLoggerDemo.class: SafepointLoggerDemo.java
-	javac SafepointLoggerDemo.java
+	javac $(JAVAC_FLAGS) SafepointLoggerDemo.java
 
 test: $(TARGET) SafepointLoggerDemo.class
 	@echo "=== safepoint-logger test ==="

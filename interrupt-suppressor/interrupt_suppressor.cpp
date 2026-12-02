@@ -31,7 +31,7 @@
  */
 
 #include "../hotpatch/hotpatch.h"
-#include "hotpatch/aarch64_method_stubs.h"
+#include "hotpatch/method_stubs.h"
 #include "hotpatch/hotpatch_jni.h"
 #include "hotpatch/jit_memory.h"
 #include "hotpatch/method_entry_patch.h"

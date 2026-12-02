@@ -13,6 +13,11 @@ HOTPATCH_H := $(wildcard $(REPO_ROOT)/hotpatch/*.h)
 
 JAVA_HOME ?= $(shell java -XshowSettings:all -version 2>&1 | grep 'java.home' | awk '{print $$3}')
 
+# Cross-JDK compatibility: compile Java demo/test classes to a broadly
+# supported class-file version so the same .class files run on JDK 21+.
+# Override with JAVAC_FLAGS= (empty) or JAVAC_FLAGS=--release 25 as needed.
+JAVAC_FLAGS ?= --release 21
+
 UNAME_S := $(shell uname -s)
 
 ifeq ($(UNAME_S),Darwin)

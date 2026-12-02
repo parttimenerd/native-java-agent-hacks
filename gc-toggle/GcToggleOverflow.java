@@ -18,6 +18,9 @@ import java.util.List;
 public class GcToggleOverflow {
     public static void main(String[] args) {
         GcToggle.disable();
+        // Force at least one suppression before the heap fills: System.gc()
+        // while disabled goes through the collect() hook and always suppresses.
+        System.gc();
         long fwd0 = GcToggle.forwardedCount();
 
         List<byte[]> junk = new ArrayList<>();

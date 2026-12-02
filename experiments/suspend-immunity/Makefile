@@ -14,7 +14,7 @@ libsuspend_immunity.$(LIB_EXT): suspend_immunity.cpp $(HOTPATCH_H) slots.h
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: libsuspend_immunity.$(LIB_EXT) Demo.class
 	@echo "=== suspend-immunity: SuspendThreadHandshake::do_thread vtable patch ==="

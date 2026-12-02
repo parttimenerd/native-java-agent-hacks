@@ -54,7 +54,7 @@
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && defined(__aarch64__)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
 #endif
@@ -283,6 +283,7 @@ static bool patch_method(jmethodID mid, const char* display) {
     // Atomic entry-point swaps; concurrent dispatchers get old or new entry.
     // invoke* handlers dispatch through _from_interpreted_entry, c2i adapters
     // through _i2i_entry — patch both.
+#if defined(__aarch64__)
     hp::write_ptr_atomic(i2i_slot, stub);
     hp::write_ptr_atomic(interp_slot, stub);
 
@@ -311,6 +312,7 @@ static bool patch_method(jmethodID mid, const char* display) {
     HP_INFO("method-call-counter: patched %s (Method*=%p orig_i2i=%p stub=%p)", display, method_ptr,
             s.orig_i2i, stub);
     return true;
+#endif // defined(__aarch64__)
 }
 
 // Called with klass in a prepared state: either from the ClassPrepare event or

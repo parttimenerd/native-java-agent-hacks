@@ -423,3 +423,54 @@ def test_tty_jfr_unknown_option_errors_with_message(tmp_path):
     assert "bad_option_xyz" in out, f"expected bad token named in output:\n{out}"
     assert "A fatal error has been detected" not in out, out[-2000:]
     assert "hs_err" not in out, out[-2000:]
+
+
+def test_tty_jfr_skip_original_write_silences_tty(tmp_path):
+    """skip_original_write must suppress tty output (PrintCompilation lines
+    must not appear) while the JVM still exits cleanly."""
+    import re
+    out, code = run([
+        "java",
+        f"-agentpath:{_jfr()}=verbose,skip_original_write",
+        "-XX:+PrintCompilation",
+        *_TEST_CP, "Test",
+    ], cwd=tmp_path, timeout=90)
+    assert code == 0, f"skip_original_write exited {code}:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert "hs_err" not in out, out[-2000:]
+    # PrintCompilation lines go through tty — they must be silenced.
+    # A typical compilation line starts with an integer method id: "   123   ..."
+    compilation_lines = [l for l in out.splitlines()
+                         if re.match(r'\s+\d+\s+\d+\s+', l)]
+    assert not compilation_lines, \
+        f"PrintCompilation output not silenced (skip_original_write broken?):\n{out[:1000]}"
+    # The agent itself still logs via INFO to stderr (bypass tty), so verbose
+    # lifecycle lines should still appear.
+    assert "[tty-jfr] loaded" in out, f"Missing agent load log:\n{out}"
+
+
+def test_tty_jfr_capture_ul_emits_jfr_events(tmp_path):
+    """capture_ul + StartFlightRecording: GC log lines from -Xlog:gc must
+    actually appear as me.bechberger.TtyLog events in the JFR recording,
+    not just increment the stats counter."""
+    import subprocess
+    jfr_out = tmp_path / "capture_ul_events.jfr"
+    out, code = run([
+        "java",
+        f"-agentpath:{_jfr()}=verbose,capture_ul",
+        f"-XX:StartFlightRecording=filename={jfr_out},dumponexit=true",
+        "-Xlog:gc:stdout",
+        *_TEST_CP, "GcLogTest",
+    ], cwd=tmp_path, timeout=120)
+    assert code == 0, f"capture_ul+JFR exited {code}:\n{out}"
+    assert "A fatal error has been detected" not in out, out[-2000:]
+    assert jfr_out.exists(), f".jfr file not written:\n{out}"
+    # Use `jfr print` to verify TtyLog events with area="gc" were recorded.
+    jfr_print = subprocess.run(
+        ["jfr", "print", "--events", "TtyLog", str(jfr_out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    events = jfr_print.stdout
+    assert 'area = "gc"' in events, \
+        (f"No TtyLog events with area='gc' found in JFR recording "
+         f"(capture_ul hook may not be emitting events):\n{events[:800]}")

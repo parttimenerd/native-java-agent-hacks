@@ -16,7 +16,7 @@ $(TARGET): handshake_watch.cpp slots.h $(HOTPATCH_H)
 	@echo "Built: $@"
 
 HandshakeDemo.class: HandshakeDemo.java
-	javac HandshakeDemo.java
+	javac $(JAVAC_FLAGS) HandshakeDemo.java
 
 test: check
 

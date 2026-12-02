@@ -6,9 +6,11 @@
  *       — the fast-path TLAB refill: fires whenever a mutator thread's
  *         thread-local allocation buffer runs out. Counted per refill
  *         (chunk), not per object.
- *   G1CollectedHeap::mem_allocate(word_size, gc_overhead_limit_was_exceeded)
+ *   G1CollectedHeap::mem_allocate(word_size[, gc_overhead_limit_was_exceeded])
  *       — the slow path reached when an allocation must go straight to the
  *         heap, including humongous objects (>= 1/2 G1 region size).
+ *         JDK ≤25: mem_allocate(unsigned long, bool*)
+ *         JDK 26+: mem_allocate(unsigned long)  — bool* parameter removed
  *
  * Patching ONLY mem_allocate silently counts nothing for ordinary workloads:
  * small-object churn never leaves thread-local TLAB refills. The original
@@ -25,7 +27,7 @@
  *   -agentpath:liballocation_tracker.dylib         — track allocations
  *   -agentpath:liballocation_tracker.dylib=quiet   — suppress logging
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Verified on: SapMachine 25, 26 aarch64 macOS Sequoia.
  */
 
 #include "../hotpatch/hotpatch.h"
@@ -43,25 +45,32 @@ static std::atomic<uint64_t> g_slow_allocs(0);
 static std::atomic<uint64_t> g_tlab_bytes(0);
 static std::atomic<uint64_t> g_tlab_refills(0);
 
-// Original signatures (member functions: implicit `this` heap pointer)
-typedef void* (*mem_allocate_t)(void* heap, unsigned long word_size,
-                                bool* gc_overhead_limit_was_exceeded);
+// Original function pointer types for the two JDK variants of mem_allocate.
+// JDK ≤25: mem_allocate(unsigned long word_size, bool* gc_overhead_limit_was_exceeded)
+// JDK 26+: mem_allocate(unsigned long word_size)  — bool* parameter removed
+typedef void* (*mem_allocate_v1_t)(void* heap, unsigned long word_size,
+                                   bool* gc_overhead_limit_was_exceeded);
+typedef void* (*mem_allocate_v2_t)(void* heap, unsigned long word_size);
 typedef void* (*allocate_new_tlab_t)(void* heap, unsigned long min_size,
                                      unsigned long requested_size, unsigned long* actual_size);
 
-static mem_allocate_t g_original_mem_allocate = nullptr;
+static mem_allocate_v1_t g_original_mem_allocate_v1 = nullptr; // JDK ≤25
+static mem_allocate_v2_t g_original_mem_allocate_v2 = nullptr; // JDK 26+
 static allocate_new_tlab_t g_original_allocate_new_tlab = nullptr;
 
-// G1CollectedHeap::mem_allocate() — slow path / humongous allocations.
-static void* replacement_mem_allocate(void* heap, unsigned long word_size,
-                                      bool* gc_overhead_limit_was_exceeded) {
+// Replacement for JDK ≤25 mem_allocate(unsigned long, bool*).
+static void* replacement_mem_allocate_v1(void* heap, unsigned long word_size,
+                                         bool* gc_overhead_limit_was_exceeded) {
     g_slow_bytes.fetch_add(word_size * 8, std::memory_order_relaxed);
     g_slow_allocs.fetch_add(1, std::memory_order_relaxed);
+    return g_original_mem_allocate_v1(heap, word_size, gc_overhead_limit_was_exceeded);
+}
 
-    if (g_original_mem_allocate) {
-        return g_original_mem_allocate(heap, word_size, gc_overhead_limit_was_exceeded);
-    }
-    return nullptr;
+// Replacement for JDK 26+ mem_allocate(unsigned long).
+static void* replacement_mem_allocate_v2(void* heap, unsigned long word_size) {
+    g_slow_bytes.fetch_add(word_size * 8, std::memory_order_relaxed);
+    g_slow_allocs.fetch_add(1, std::memory_order_relaxed);
+    return g_original_mem_allocate_v2(heap, word_size);
 }
 
 // G1CollectedHeap::allocate_new_tlab() — fast path: a mutator thread ran out
@@ -80,6 +89,12 @@ static void* replacement_allocate_new_tlab(void* heap, unsigned long min_size,
 
 static hp::AgentContext g_ctx("allocation-tracker");
 static std::atomic<bool> g_cleaned_up{false};
+
+// Cross-JDK: mem_allocate signature changed in JDK 26 (bool* parameter removed)
+HP_MANGLE(k_mem_alloc_v2_sym,
+          "__ZN15G1CollectedHeap12mem_allocateEm"); // G1CollectedHeap::mem_allocate(unsigned long)
+HP_MANGLE(k_mem_alloc_v1_sym,
+          "__ZN15G1CollectedHeap12mem_allocateEmPb"); // mem_allocate(unsigned long, bool*)
 
 // ---------------------------------------------------------------------------
 // Shutdown: print statistics and revert both patches. Runs exactly once —
@@ -125,16 +140,31 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         (void)hp::setup_events(jvmti, "allocation-tracker", cbs, {JVMTI_EVENT_VM_DEATH});
     }
 
-    // G1CollectedHeap::mem_allocate(unsigned long, bool*) — slow path
-    auto& p_slow =
-        g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long, bool*),
-                           (mem_allocate_t)replacement_mem_allocate);
-    if (!g_ctx.ok()) {
-        HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate()");
-        return 1;
+    // G1CollectedHeap::mem_allocate — slow path.
+    // JDK ≤25 uses mem_allocate(unsigned long, bool*); JDK 26+ dropped the bool*.
+    // Probe which variant the loaded libjvm exports, then patch only that one.
+    const bool have_v2 = hp::find_symbol_quiet("libjvm", k_mem_alloc_v2_sym) != nullptr;
+    if (have_v2) {
+        auto& p =
+            g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long),
+                               (mem_allocate_v2_t)replacement_mem_allocate_v2);
+        if (!g_ctx.ok()) {
+            HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate() [JDK 26+]");
+            return 1;
+        }
+        g_original_mem_allocate_v2 = p.orig;
+        HP_INFO("allocation_tracker: patched G1CollectedHeap::mem_allocate(unsigned long) [JDK 26+]");
+    } else {
+        auto& p =
+            g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long, bool*),
+                               (mem_allocate_v1_t)replacement_mem_allocate_v1);
+        if (!g_ctx.ok()) {
+            HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate() [JDK ≤25]");
+            return 1;
+        }
+        g_original_mem_allocate_v1 = p.orig;
+        HP_INFO("allocation_tracker: patched G1CollectedHeap::mem_allocate(unsigned long, bool*) [JDK ≤25]");
     }
-    g_original_mem_allocate = p_slow.orig;
-    HP_INFO("allocation_tracker: successfully patched G1CollectedHeap::mem_allocate()");
 
     // G1CollectedHeap::allocate_new_tlab(unsigned long, unsigned long,
     // unsigned long*) — fast-path TLAB refill. Optional: signature matches

@@ -9,7 +9,7 @@ libjfr_throttle_override.$(LIB_EXT): jfr_throttle_override.cpp $(HOTPATCH_H) slo
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: libjfr_throttle_override.$(LIB_EXT) Demo.class
 	@echo "=== jfr-throttle-override: JfrEventThrottler::next_window_params vtable patch ==="

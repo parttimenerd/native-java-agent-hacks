@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from conftest import REPO, agent, run
+from conftest import REPO, agent, lib_ext, run, jdk_major_version
 
 _AGENT = agent("thread-hider")
 _CP = f"{REPO}/thread-hider"
@@ -254,6 +254,8 @@ def test_thread_hider_no_use_after_free_at_vmdeath(tmp_path):
     turning that use-after-free write into a deterministic SIGSEGV."""
     if platform.system() != "Darwin" or not os.path.exists("/usr/lib/libgmalloc.dylib"):
         pytest.skip("GuardMalloc regression test is macOS-only")
+    if jdk_major_version() >= 27:
+        pytest.skip("-XX:-UseCompressedClassPointers removed in JDK 27+")
     src = tmp_path / "THReg.java"
     src.write_text(_TH_REG_SRC)
     out, code = run(["javac", "-cp", _CP, "-d", str(tmp_path), str(src)])

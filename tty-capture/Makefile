@@ -44,8 +44,14 @@ $(TARGET): $(SRC_COMPRESSOR) $(COMMON_H) $(HOTPATCH_H)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
+ifeq ($(UNAME_S),Darwin)
+WS_LDFLAGS = -framework CoreFoundation
+else
+WS_LDFLAGS = -lssl -lcrypto
+endif
+
 $(TARGET_WS): $(SRC_WS) $(COMMON_H) $(HOTPATCH_H)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -framework CoreFoundation -o $@ $<
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(WS_LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
 $(TARGET_JFR): $(SRC_JFR) $(COMMON_H) $(HOTPATCH_H) $(JFR_EVENT_BYTES)
@@ -55,18 +61,19 @@ $(TARGET_JFR): $(SRC_JFR) $(COMMON_H) $(HOTPATCH_H) $(JFR_EVENT_BYTES)
 # ── Java: JFR event class and embedded header ────────────────────────────────
 
 agents/jfr/TtyLogEvent.class: $(SRC_JFR_EVENT)
-	javac -d agents/jfr $<
+	javac $(JAVAC_FLAGS) -d agents/jfr $<
 
 $(JFR_EVENT_BYTES): agents/jfr/TtyLogEvent.class
-	xxd -i $< | sed \
-	    's/^unsigned char [^[]*\[\]/static const uint8_t kTtyLogEventClass[]/; \
-	     s/^unsigned int [^=]*= /static const jsize kTtyLogEventClassLen = /' > $@
+	xxd -i $< \
+	  | sed -e 's/^unsigned char [^[]*\[\]/static const uint8_t kTtyLogEventClass[]/' \
+	        -e 's/^unsigned int [^=]*= /static const jsize kTtyLogEventClassLen = /' \
+	        > $@
 	@echo "Generated: $@"
 
 # ── Java: test programs ───────────────────────────────────────────────────────
 
 $(TEST_DIR)/%.class: $(TEST_DIR)/%.java
-	javac -d $(TEST_DIR) $<
+	javac $(JAVAC_FLAGS) -d $(TEST_DIR) $<
 
 TEST_CP = -cp $(CURDIR)/$(TEST_DIR)
 

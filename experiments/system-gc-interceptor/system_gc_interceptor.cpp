@@ -14,7 +14,7 @@
 
 #include "hotpatch/hotpatch.h"
 #include "hotpatch/hotpatch_jni.h"
-#include "hotpatch/aarch64_method_stubs.h"
+#include "hotpatch/method_stubs.h"
 #include "hotpatch/jit_memory.h"
 #include "hotpatch/method_entry_patch.h"
 
@@ -39,19 +39,17 @@ static void* g_runtime_stub = nullptr;
 static std::atomic<bool> g_install_attempted{false};
 static std::atomic<bool> g_install_succeeded{false};
 
-// Like hp::build_void_counter_stub but with an EXCLUSIVE (ldxr/stxr) RMW loop:
-// the shared helper's plain ldr/add/str not only races with C++ atomic readers
-// in principle, it measurably loses increments when several threads storm the
-// patched entry under -Xint (observed: ~80 k counted of 200 k calls, 16
-// threads, 3 runs). A retry loop keeps the stub a leaf (no LSE/ldadd
-// dependency).
+// Like hp::build_void_counter_stub but on aarch64 uses an EXCLUSIVE (ldxr/stxr)
+// RMW loop: the shared helper's plain ldr/add/str loses increments under
+// multi-thread -Xint storm (observed: ~80k/200k, 16 threads). On x86_64,
+// LOCK INC in the shared helper already provides the same guarantee.
 static void* build_void_counter_stub_atomic(uint8_t* page, size_t code_off,
                                             std::atomic<uint64_t>* counter) {
+#ifdef __aarch64__
     auto emit = [](uint32_t** p, uint32_t insn) { *(*p)++ = insn; };
     auto ldr_x10_lit = [](int offset_words) {
         return 0x58000000u | ((uint32_t)(offset_words & 0x7ffff) << 5) | 10u;
     };
-    // 0x04: retry loop
     constexpr uint32_t kLdxrX9FromX10 = 0xC85F7D49u; // LDXR X9, [X10]
     constexpr uint32_t kAddX9One = 0x91000529u;      // ADD X9, X9, #1
     constexpr uint32_t kStxrW11X9X10 = 0xC80B7D49u;  // STXR W11, X9, [X10]
@@ -76,6 +74,10 @@ static void* build_void_counter_stub_atomic(uint8_t* page, size_t code_off,
     while ((reinterpret_cast<uintptr_t>(p) & 0x7u) != 0)
         emit(&p, kNop);
     return page + code_off;
+#else
+    // On other arches, the shared hp::build_void_counter_stub is sufficient.
+    return hp::build_void_counter_stub(page, code_off, counter);
+#endif
 }
 
 static bool allocate_stubs() {

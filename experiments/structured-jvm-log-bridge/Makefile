@@ -14,7 +14,7 @@ libstructured_jvm_log_bridge.$(LIB_EXT): structured_jvm_log_bridge.cpp $(HOTPATC
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: libstructured_jvm_log_bridge.$(LIB_EXT) Demo.class
 	@echo "=== structured-jvm-log-bridge: defaultStream::write bridge ==="

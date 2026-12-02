@@ -9,7 +9,7 @@ $(TARGET): jit_cost.cpp slots.h $(HOTPATCH_H)
 	@echo "Built: $@"
 
 JitCostDemo.class: JitCostDemo.java
-	javac JitCostDemo.java
+	javac $(JAVAC_FLAGS) JitCostDemo.java
 
 test: $(TARGET) JitCostDemo.class
 	@echo "=== jit-cost smoke test ==="

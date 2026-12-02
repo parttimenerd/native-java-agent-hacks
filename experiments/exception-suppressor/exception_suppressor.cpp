@@ -33,6 +33,9 @@ static hp::AgentContext g_ctx("exception-suppressor");
 static do_thread_fn_t g_orig = nullptr;
 static std::atomic<int> g_suppressed{0};
 
+// JDK 26+ renamed AsyncExceptionHandshake → AsyncExceptionHandshakeClosure
+HP_MANGLE(k_async_v2_vtable, "__ZTV30AsyncExceptionHandshakeClosure"); // vtable, JDK 26+
+
 // Count of threads we've decided to suppress for (demo: suppress all)
 // In a real agent you'd check the thread name or exception type.
 
@@ -62,7 +65,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    auto& p = g_ctx.patch_vtable(ASYNC_EXCEPTION_DO_THREAD, (do_thread_fn_t)replacement_do_thread);
+    // JDK 25: AsyncExceptionHandshake::do_thread
+    // JDK 26: AsyncExceptionHandshakeClosure::do_thread (class renamed)
+    // Try JDK 26+ name first (probe via symbol query), fall back to ≤25 form.
+    const bool have_v2 = hp::find_symbol_quiet("libjvm", k_async_v2_vtable) != nullptr;
+    const hp::SlotSpec& slot = have_v2 ? ASYNC_EXCEPTION_DO_THREAD_V2 : ASYNC_EXCEPTION_DO_THREAD;
+    auto& p = g_ctx.patch_vtable(slot, (do_thread_fn_t)replacement_do_thread);
     if (!g_ctx.ok()) {
         HP_ERR("exception-suppressor: vtable patch failed");
         return JNI_ERR;

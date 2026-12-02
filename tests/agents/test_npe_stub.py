@@ -4,17 +4,26 @@ import os
 
 import pytest
 
-from conftest import REPO, lib_ext, run, _gc_supported
+from conftest import REPO, _gc_supported, jdk_major_version, lib_ext, run
+
+# Mode 1 uses JEP 450 compact object headers (klass in markWord bits [63:42]),
+# which were introduced in JDK 25.  On JDK < 25 the klass is in a separate
+# word and klass_bits will always read as 0, so the fail-closed guard keeps
+# the surgery disabled and the NPE is never translated.
+_needs_compact_headers = pytest.mark.skipif(
+    jdk_major_version() < 25,
+    reason="npe-stub mode 1 requires JDK 25+ compact object headers (JEP 450)"
+)
 
 def test_npe_mode0_builds():
     """npe-stub mode 0 builds; runtime behavior is JVM-version-specific."""
-    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode0.dylib"), \
+    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode0.{lib_ext()}"), \
         "libnpe_hijack_mode0.dylib not found — run make -C npe-stub all"
 
 
 def test_npe_mode1_builds():
     """npe-stub mode 1 builds; runtime behavior is JVM-version-specific."""
-    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode1.dylib"), \
+    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode1.{lib_ext()}"), \
         "libnpe_hijack_mode1.dylib not found — run make -C npe-stub all"
 
 
@@ -32,6 +41,7 @@ def test_npe_stub_mode0_loads_gracefully():
     assert "Caught" in out, f"App did not run to its catch block:\n{out}"
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_klass_surgery_translates_npe(tmp_path):
     """Mode 1 (markWord narrow-klass surgery): the NPE must surface as
     IllegalStateException, the app must catch it, and the JVM must exit
@@ -67,6 +77,7 @@ def _run_mode1_edge(case, tmp_path, extra_vm_args=()):
     ], timeout=120, cwd=tmp_path)
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_subclass_refused_by_guard(tmp_path):
     """An NPE subclass must NOT be mutated: its markWord klass bits differ
     from exact-NPE, so the fail-closed guard refuses and the subclass
@@ -80,6 +91,7 @@ def test_npe_stub_mode1_subclass_refused_by_guard(tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_jit_stress_all_translated(tmp_path):
     """README claim: translation works regardless of compilation tier. 50k
     implicit NPEs force C2 compilation of the throw site; every one must
@@ -91,6 +103,7 @@ def test_npe_stub_mode1_jit_stress_all_translated(tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_identity_hash_preserved(tmp_path):
     """The surgery may only replace the narrowKlass bits [63:42]. An identity
     hash installed before the throw (bits [38:8]) must survive."""
@@ -101,6 +114,7 @@ def test_npe_stub_mode1_identity_hash_preserved(tmp_path):
     assert "same_obj=true" in out, f"catch block saw a different object:\n{out}"
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_uncaught_npe_exits_cleanly(tmp_path):
     """An NPE that escapes main must surface as IllegalStateException with a
     normal 'Exception in thread main' report and exit code 1 — never a fatal
@@ -112,6 +126,7 @@ def test_npe_stub_mode1_uncaught_npe_exits_cleanly(tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_multithreaded(tmp_path):
     """8 threads x 2000 NPEs concurrently: every throw must translate, and
     the JVM must not be destabilised by concurrent header writes on distinct
@@ -123,6 +138,7 @@ def test_npe_stub_mode1_multithreaded(tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_sameframe_dispatch_quirk(tmp_path):
     """Characterized JVMTI posting-order limit (see README Notes): when the
     try/catch is in the SAME frame that throws, the handler is selected by the
@@ -136,6 +152,7 @@ def test_npe_stub_mode1_sameframe_dispatch_quirk(tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_monitor_unwind_persists(tmp_path):
     """Throwing out of a synchronized block on the exception object: on
     SapMachine 25 the surgery must survive the monitor exit on unwind. If a
@@ -148,6 +165,7 @@ def test_npe_stub_mode1_monitor_unwind_persists(tmp_path):
     assert "same_obj=true" in out, f"catch block saw a different object:\n{out}"
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_rethrow_stays_ise(tmp_path):
     """The translated object must be stable: catching the ISE and rethrowing
     it must not flip it back to NPE or produce a third type."""
@@ -158,6 +176,7 @@ def test_npe_stub_mode1_rethrow_stays_ise(tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_explicit_throw_sameframe_quirk(tmp_path):
     """The same-frame posting-order limit also applies to an explicit `throw`:
     the NPE catch block receives the (already-mutated) ISE-typed object.
@@ -171,6 +190,7 @@ def test_npe_stub_mode1_explicit_throw_sameframe_quirk(tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 def test_npe_stub_mode1_legacy_headers_disengage(tmp_path):
     """-XX:-UseCompactObjectHeaders leaves no klass bits in the markWord. The
     agent must detect this (ISE klass bits read as 0) and silently disengage:
@@ -198,6 +218,7 @@ _NPE_GC_MATRIX = [
 ]
 
 
+@_needs_compact_headers
 @pytest.mark.parametrize("gc_name,gc_flags", _NPE_GC_MATRIX,
                          ids=[name for name, _ in _NPE_GC_MATRIX])
 @pytest.mark.parametrize("case", ["stress", "hash"])
@@ -216,6 +237,7 @@ def test_npe_stub_mode1_gc_matrix(gc_name, gc_flags, case, tmp_path):
     assert "A fatal error has been detected" not in out, out
 
 
+@_needs_compact_headers
 @pytest.mark.parametrize("tier_flags", [["-Xint"], ["-XX:TieredStopAtLevel=1"]],
                          ids=["interpreted", "c1-only"])
 def test_npe_stub_mode1_jit_tiers(tier_flags, tmp_path):

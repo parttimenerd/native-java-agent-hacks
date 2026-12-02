@@ -14,7 +14,7 @@ libintrinsic_killer.$(LIB_EXT): intrinsic_killer.cpp $(HOTPATCH_H) slots.h
 	@echo "Built: $@"
 
 Demo.class: Demo.java
-	javac Demo.java
+	javac $(JAVAC_FLAGS) Demo.java
 
 test: libintrinsic_killer.$(LIB_EXT) Demo.class
 	@echo "=== intrinsic-killer: C2Compiler::is_intrinsic_supported vtable patch ==="
@@ -32,7 +32,7 @@ baseline: Baseline.class
 	java -XX:CompileThreshold=2000 -cp . Baseline
 
 Baseline.class: Baseline.java
-	javac Baseline.java
+	javac $(JAVAC_FLAGS) Baseline.java
 
 clean:
 	rm -f $(TARGETS) Demo*.class Baseline*.class /tmp/intrinsic_killer_out.txt /tmp/hp-intrinsic-killer.*
