@@ -93,12 +93,11 @@ inline resolve_jmethod_id_fn find_resolve_jmethod_id() {
     }
     // 2. Demangled-name fallback: handles JDK variants where the class holding
     //    this method was renamed or reorganised (e.g. JDK 26 JmethodIDTable).
-    if (void* addr = find_fn_by_demangled(
-            HP_FN_ARGS(Method, checked_resolve_jmethod_id, _jmethodID*))) {
+    if (void* addr =
+            find_fn_by_demangled(HP_FN_ARGS(Method, checked_resolve_jmethod_id, _jmethodID*))) {
         return reinterpret_cast<resolve_jmethod_id_fn>(addr);
     }
-    if (void* addr = find_fn_by_demangled(
-            HP_FN_ARGS(Method, resolve_jmethod_id, _jmethodID*))) {
+    if (void* addr = find_fn_by_demangled(HP_FN_ARGS(Method, resolve_jmethod_id, _jmethodID*))) {
         return reinterpret_cast<resolve_jmethod_id_fn>(addr);
     }
     return nullptr;

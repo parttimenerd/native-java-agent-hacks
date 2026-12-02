@@ -134,10 +134,10 @@ static void test_all_vtable_slots() {
         {"libjvm", "JfrStartFlightRecordingDCmd", "execute", nullptr},
         {"libjvm", "JfrDumpFlightRecordingDCmd", "execute", nullptr},
         {"libjvm", "JfrStopFlightRecordingDCmd", "execute", nullptr},
-        {"libjvm", "SuspendThreadHandshake", "do_thread", nullptr},          // JDK ≤25
-        {"libjvm", "SuspendThreadHandshakeClosure", "do_thread", nullptr},   // JDK 26+
-        {"libjvm", "AsyncExceptionHandshake", "do_thread", nullptr},         // JDK ≤25
-        {"libjvm", "AsyncExceptionHandshakeClosure", "do_thread", nullptr},  // JDK 26+
+        {"libjvm", "SuspendThreadHandshake", "do_thread", nullptr},         // JDK ≤25
+        {"libjvm", "SuspendThreadHandshakeClosure", "do_thread", nullptr},  // JDK 26+
+        {"libjvm", "AsyncExceptionHandshake", "do_thread", nullptr},        // JDK ≤25
+        {"libjvm", "AsyncExceptionHandshakeClosure", "do_thread", nullptr}, // JDK 26+
     };
 
     int checked = 0, failed = 0;

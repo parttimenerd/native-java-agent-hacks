@@ -28,7 +28,8 @@ inline void* build_void_counter_stub(uint8_t* page, size_t code_off,
     // movabs rax, <counter_addr>  (REX.W B8 /r + 8-byte immediate)
     *p++ = 0x48;
     *p++ = 0xB8;
-    for (int i = 0; i < 8; i++) *p++ = (uint8_t)(caddr >> (8 * i));
+    for (int i = 0; i < 8; i++)
+        *p++ = (uint8_t)(caddr >> (8 * i));
 
     // lock inc QWORD PTR [rax]  (F0 48 FF 00)
     *p++ = 0xF0;

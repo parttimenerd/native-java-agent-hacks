@@ -40,14 +40,14 @@
 #include <jni.h>
 #include <jvmti.h>
 
-static jvmtiEnv *g_jvmti            = nullptr;
+static jvmtiEnv* g_jvmti = nullptr;
 static hp::MethodEntryOffsets g_offsets;
 static hp::resolve_jmethod_id_fn g_resolver = nullptr;
 
 static std::atomic<uint64_t> g_suppressed{0};
 static hp::MethodEntryPatch g_patch;
-static void *g_stub_page  = nullptr;
-static void *g_noop_stub  = nullptr;
+static void* g_stub_page = nullptr;
+static void* g_noop_stub = nullptr;
 
 static std::atomic<bool> g_install_attempted{false};
 static std::atomic<bool> g_install_succeeded{false};
@@ -57,13 +57,13 @@ static bool allocate_stub() {
     g_stub_page = hp::alloc_jit_page(4096);
     if (!g_stub_page) return false;
     hp::jit_write_begin(g_stub_page, 4096);
-    g_noop_stub = hp::build_void_counter_stub(reinterpret_cast<uint8_t *>(g_stub_page), 0,
-                                              &g_suppressed);
+    g_noop_stub =
+        hp::build_void_counter_stub(reinterpret_cast<uint8_t*>(g_stub_page), 0, &g_suppressed);
     hp::jit_write_end(g_stub_page, 4096);
     return g_noop_stub != nullptr;
 }
 
-static void install_patch(JNIEnv *env) {
+static void install_patch(JNIEnv* env) {
     if (g_install_succeeded.load(std::memory_order_acquire)) return;
     bool expected = false;
     if (!g_install_attempted.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
@@ -108,25 +108,26 @@ static void revert() {
             (unsigned long long)g_suppressed.load());
 }
 
-static void JNICALL cb_vm_init(jvmtiEnv * /*jvmti*/, JNIEnv *env, jthread /*t*/) {
+static void JNICALL cb_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* env, jthread /*t*/) {
     install_patch(env);
 }
 
-static void JNICALL cb_vm_death(jvmtiEnv * /*jvmti*/, JNIEnv * /*env*/) {
+static void JNICALL cb_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*env*/) {
     if (g_cleaned.exchange(true)) return;
     revert();
 }
 
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void * /*reserved*/) {
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    if (vm->GetEnv(reinterpret_cast<void **>(&g_jvmti), JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
+    if (vm->GetEnv(reinterpret_cast<void**>(&g_jvmti), JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
         HP_ERR("interrupt-suppressor: GetEnv(JVMTI) failed");
         return JNI_ERR;
     }
 
     if (!hp::read_method_entry_offsets(g_offsets)) {
-        HP_ERR("interrupt-suppressor: failed to read Method entry-point offsets from gHotSpotVMStructs");
+        HP_ERR("interrupt-suppressor: failed to read Method entry-point offsets from "
+               "gHotSpotVMStructs");
         return JNI_ERR;
     }
 
@@ -142,7 +143,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void * /*reserved
     }
 
     jvmtiEventCallbacks cbs{};
-    cbs.VMInit  = cb_vm_init;
+    cbs.VMInit = cb_vm_init;
     cbs.VMDeath = cb_vm_death;
     if (!hp::setup_events(g_jvmti, "interrupt-suppressor", cbs,
                           {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
@@ -151,4 +152,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void * /*reserved
     return JNI_OK;
 }
 
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM * /*vm*/) { cb_vm_death(nullptr, nullptr); }
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
+    cb_vm_death(nullptr, nullptr);
+}

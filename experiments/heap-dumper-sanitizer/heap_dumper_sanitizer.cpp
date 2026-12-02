@@ -372,11 +372,9 @@ static size_t usable_size(const void* p) {
     static constexpr size_t kAlignMask = 0xF; // 16-byte chunks on 64-bit glibc
     static constexpr size_t kMaxPlausible = 256u * 1024u * 1024u;
     size_t hdr;
-    if (!safe_probe(static_cast<const char*>(p) - sizeof(size_t), &hdr, sizeof(hdr)))
-        return 0;
+    if (!safe_probe(static_cast<const char*>(p) - sizeof(size_t), &hdr, sizeof(hdr))) return 0;
     size_t chunk_sz = hdr & ~(size_t)0x7; // mask off the status bits
-    if (chunk_sz < 32 || chunk_sz > kMaxPlausible || (chunk_sz & kAlignMask) != 0)
-        return 0;
+    if (chunk_sz < 32 || chunk_sz > kMaxPlausible || (chunk_sz & kAlignMask) != 0) return 0;
     return malloc_usable_size(const_cast<void*>(p));
 #endif
 }

@@ -145,15 +145,15 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     // Probe which variant the loaded libjvm exports, then patch only that one.
     const bool have_v2 = hp::find_symbol_quiet("libjvm", k_mem_alloc_v2_sym) != nullptr;
     if (have_v2) {
-        auto& p =
-            g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long),
-                               (mem_allocate_v2_t)replacement_mem_allocate_v2);
+        auto& p = g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long),
+                                     (mem_allocate_v2_t)replacement_mem_allocate_v2);
         if (!g_ctx.ok()) {
             HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate() [JDK 26+]");
             return 1;
         }
         g_original_mem_allocate_v2 = p.orig;
-        HP_INFO("allocation_tracker: patched G1CollectedHeap::mem_allocate(unsigned long) [JDK 26+]");
+        HP_INFO(
+            "allocation_tracker: patched G1CollectedHeap::mem_allocate(unsigned long) [JDK 26+]");
     } else {
         auto& p =
             g_ctx.patch_vtable(HP_SLOT_ARGS(G1CollectedHeap, mem_allocate, unsigned long, bool*),
@@ -163,7 +163,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
             return 1;
         }
         g_original_mem_allocate_v1 = p.orig;
-        HP_INFO("allocation_tracker: patched G1CollectedHeap::mem_allocate(unsigned long, bool*) [JDK ≤25]");
+        HP_INFO("allocation_tracker: patched G1CollectedHeap::mem_allocate(unsigned long, bool*) "
+                "[JDK ≤25]");
     }
 
     // G1CollectedHeap::allocate_new_tlab(unsigned long, unsigned long,

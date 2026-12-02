@@ -110,7 +110,7 @@
 #else
 #include <dlfcn.h>
 #include <elf.h>
-#include <fcntl.h>   // open, O_RDONLY, O_CLOEXEC
+#include <fcntl.h>    // open, O_RDONLY, O_CLOEXEC
 #include <link.h>     // dl_iterate_phdr, ElfW
 #include <sys/mman.h> // mprotect, PROT_*
 #include <unistd.h>
@@ -816,34 +816,39 @@ inline int insn_boundary(const uint8_t* p, int min_bytes, int max_bytes = 32) {
 // rel32), and copies all other instructions verbatim.
 // Returns bytes written to dst (may be > len due to expansion).
 // Returns -1 if relocation fails (distance overflow or dst_cap exceeded).
-inline int relocate_insns(const uint8_t* src, uintptr_t src_addr,
-                          uint8_t* dst, uintptr_t dst_addr,
+inline int relocate_insns(const uint8_t* src, uintptr_t src_addr, uint8_t* dst, uintptr_t dst_addr,
                           int len, int dst_cap) {
     int si = 0, di = 0;
     while (si < len) {
         uint8_t opc = src[si];
         // skip legacy prefixes (groups 1-4)
-        if (opc == 0xF0 || opc == 0xF2 || opc == 0xF3 ||
-            opc == 0x2E || opc == 0x36 || opc == 0x3E || opc == 0x26 ||
-            opc == 0x64 || opc == 0x65 || opc == 0x66 || opc == 0x67) {
+        if (opc == 0xF0 || opc == 0xF2 || opc == 0xF3 || opc == 0x2E || opc == 0x36 ||
+            opc == 0x3E || opc == 0x26 || opc == 0x64 || opc == 0x65 || opc == 0x66 ||
+            opc == 0x67) {
             if (di >= dst_cap) return -1;
-            dst[di++] = src[si++]; continue;
+            dst[di++] = src[si++];
+            continue;
         }
         // skip REX prefix
         if ((opc & 0xF0) == 0x40) {
             if (di >= dst_cap) return -1;
-            dst[di++] = src[si++]; continue;
+            dst[di++] = src[si++];
+            continue;
         }
         // E8: near call rel32  E9: near jmp rel32
         if ((opc == 0xE8 || opc == 0xE9) && si + 5 <= len && di + 5 <= dst_cap) {
-            int32_t rel; memcpy(&rel, src + si + 1, 4);
+            int32_t rel;
+            memcpy(&rel, src + si + 1, 4);
             uintptr_t target = src_addr + si + 5 + (uint32_t)rel;
             uintptr_t new_rip = dst_addr + di + 5;
             int64_t new_rel = (int64_t)target - (int64_t)new_rip;
             if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
             dst[di++] = opc;
-            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
-            si += 5; continue;
+            int32_t nr = (int32_t)new_rel;
+            memcpy(dst + di, &nr, 4);
+            di += 4;
+            si += 5;
+            continue;
         }
         // EB: short jmp rel8 → E9 rel32
         if (opc == 0xEB && si + 2 <= len && di + 5 <= dst_cap) {
@@ -853,8 +858,11 @@ inline int relocate_insns(const uint8_t* src, uintptr_t src_addr,
             int64_t new_rel = (int64_t)target - (int64_t)new_rip;
             if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
             dst[di++] = 0xE9;
-            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
-            si += 2; continue;
+            int32_t nr = (int32_t)new_rel;
+            memcpy(dst + di, &nr, 4);
+            di += 4;
+            si += 2;
+            continue;
         }
         // 70-7F: short Jcc rel8 → 0F 8x rel32
         if (opc >= 0x70 && opc <= 0x7F && si + 2 <= len && di + 6 <= dst_cap) {
@@ -863,21 +871,30 @@ inline int relocate_insns(const uint8_t* src, uintptr_t src_addr,
             uintptr_t new_rip = dst_addr + di + 6;
             int64_t new_rel = (int64_t)target - (int64_t)new_rip;
             if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
-            dst[di++] = 0x0F; dst[di++] = 0x80 | (opc & 0x0F);
-            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
-            si += 2; continue;
+            dst[di++] = 0x0F;
+            dst[di++] = 0x80 | (opc & 0x0F);
+            int32_t nr = (int32_t)new_rel;
+            memcpy(dst + di, &nr, 4);
+            di += 4;
+            si += 2;
+            continue;
         }
         // 0F 80-8F: near Jcc rel32
         if (opc == 0x0F && si + 1 < len && src[si + 1] >= 0x80 && src[si + 1] <= 0x8F &&
             si + 6 <= len && di + 6 <= dst_cap) {
-            int32_t rel; memcpy(&rel, src + si + 2, 4);
+            int32_t rel;
+            memcpy(&rel, src + si + 2, 4);
             uintptr_t target = src_addr + si + 6 + (uint32_t)rel;
             uintptr_t new_rip = dst_addr + di + 6;
             int64_t new_rel = (int64_t)target - (int64_t)new_rip;
             if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
-            dst[di++] = 0x0F; dst[di++] = src[si + 1];
-            int32_t nr = (int32_t)new_rel; memcpy(dst + di, &nr, 4); di += 4;
-            si += 6; continue;
+            dst[di++] = 0x0F;
+            dst[di++] = src[si + 1];
+            int32_t nr = (int32_t)new_rel;
+            memcpy(dst + di, &nr, 4);
+            di += 4;
+            si += 6;
+            continue;
         }
         // All other instructions: copy verbatim (including RIP-relative memory
         // refs — in practice function prologues use push/mov-to-frame patterns
@@ -1154,8 +1171,8 @@ found:;
                     return 0;
                 }
                 std::vector<ElfW(Shdr)> shdrs(ehdr.e_shnum);
-                if (pread(fd, shdrs.data(), ehdr.e_shnum * sizeof(ElfW(Shdr)), (off_t)ehdr.e_shoff) !=
-                    (ssize_t)(ehdr.e_shnum * sizeof(ElfW(Shdr)))) {
+                if (pread(fd, shdrs.data(), ehdr.e_shnum * sizeof(ElfW(Shdr)),
+                          (off_t)ehdr.e_shoff) != (ssize_t)(ehdr.e_shnum * sizeof(ElfW(Shdr)))) {
                     close(fd);
                     return 0;
                 }
@@ -1292,8 +1309,7 @@ inline bool static_symname_at(const char* lib_substr, void* addr, std::string& o
             ElfW(Ehdr) ehdr;
             if (read(fd, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr) ||
                 ehdr.e_ident[EI_MAG0] != ELFMAG0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-                ehdr.e_shoff == 0 || ehdr.e_shnum == 0 ||
-                ehdr.e_shentsize != sizeof(ElfW(Shdr))) {
+                ehdr.e_shoff == 0 || ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(ElfW(Shdr))) {
                 close(fd);
                 return 0;
             }
@@ -1312,16 +1328,18 @@ inline bool static_symname_at(const char* lib_substr, void* addr, std::string& o
                 uint32_t s_nsyms = (uint32_t)(sym_sz / sizeof(ElfW(Sym)));
                 std::vector<ElfW(Sym)> s_syms(s_nsyms);
                 std::vector<char> s_strtab(str_sz);
-                if (pread(fd, s_syms.data(), sym_sz, (off_t)shdrs[si].sh_offset) != (ssize_t)sym_sz ||
+                if (pread(fd, s_syms.data(), sym_sz, (off_t)shdrs[si].sh_offset) !=
+                        (ssize_t)sym_sz ||
                     pread(fd, s_strtab.data(), str_sz, (off_t)shdrs[shdrs[si].sh_link].sh_offset) !=
                         (ssize_t)str_sz) {
                     break;
                 }
                 for (uint32_t k = 1; k < s_nsyms; k++) {
-                    const ElfW(Sym)& sym = s_syms[k];
+                    const ElfW(Sym) & sym = s_syms[k];
                     if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
                     if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC &&
-                        ELF64_ST_TYPE(sym.st_info) != STT_GNU_IFUNC) continue;
+                        ELF64_ST_TYPE(sym.st_info) != STT_GNU_IFUNC)
+                        continue;
                     if (sym.st_name >= (uint32_t)str_sz) continue;
                     uintptr_t sym_addr = info->dlpi_addr + sym.st_value;
                     // Pick the symbol whose address is the closest ≤ target.
@@ -1373,8 +1391,7 @@ inline bool find_fn_by_demangled_disk(const char* lib_substr, const std::string&
             ElfW(Ehdr) ehdr;
             if (read(fd, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr) ||
                 ehdr.e_ident[EI_MAG0] != ELFMAG0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-                ehdr.e_shoff == 0 || ehdr.e_shnum == 0 ||
-                ehdr.e_shentsize != sizeof(ElfW(Shdr))) {
+                ehdr.e_shoff == 0 || ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(ElfW(Shdr))) {
                 close(fd);
                 return 0;
             }
@@ -1393,16 +1410,18 @@ inline bool find_fn_by_demangled_disk(const char* lib_substr, const std::string&
                 uint32_t s_nsyms = (uint32_t)(sym_sz / sizeof(ElfW(Sym)));
                 std::vector<ElfW(Sym)> s_syms(s_nsyms);
                 std::vector<char> s_strtab(str_sz);
-                if (pread(fd, s_syms.data(), sym_sz, (off_t)shdrs[si].sh_offset) != (ssize_t)sym_sz ||
+                if (pread(fd, s_syms.data(), sym_sz, (off_t)shdrs[si].sh_offset) !=
+                        (ssize_t)sym_sz ||
                     pread(fd, s_strtab.data(), str_sz, (off_t)shdrs[shdrs[si].sh_link].sh_offset) !=
                         (ssize_t)str_sz) {
                     break;
                 }
                 for (uint32_t k = 1; k < s_nsyms; k++) {
-                    const ElfW(Sym)& sym = s_syms[k];
+                    const ElfW(Sym) & sym = s_syms[k];
                     if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
                     if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC &&
-                        ELF64_ST_TYPE(sym.st_info) != STT_GNU_IFUNC) continue;
+                        ELF64_ST_TYPE(sym.st_info) != STT_GNU_IFUNC)
+                        continue;
                     if (sym.st_name >= (uint32_t)str_sz) continue;
                     const char* sname = s_strtab.data() + sym.st_name;
                     std::string dm = demangle(sname);
@@ -2705,6 +2724,8 @@ struct InstanceVtablePatch : detail::PatchBase {
         fake_vtable[slot] = fn;
         dirty_ = false;
         for (int i = 0; i < nslots_; ++i) {
+            // orig_vtable is always set when fake_vtable is (same prepare() call)
+            // NOLINTNEXTLINE(clang-analyzer-core.NullDereference)
             if (fake_vtable[i] != orig_vtable[i]) {
                 dirty_ = true;
                 break;
@@ -3326,10 +3347,8 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
         // On x86_64, the saved bytes may contain PC-relative instructions
         // (call rel32, jmp rel32, short jmp, Jcc) that must be patched for
         // the new bounce page address.  relocate_insns handles these.
-        int relocated = detail::x86::relocate_insns(
-            saved_, (uintptr_t)fn_,
-            p,      (uintptr_t)p,
-            saved_len_, 4096 - 12);
+        int relocated = detail::x86::relocate_insns(saved_, (uintptr_t)fn_, p, (uintptr_t)p,
+                                                    saved_len_, 4096 - 12);
         if (relocated < 0) {
             HP_ERR("InlinePatch: relocate_insns failed for bounce @ %p", fn_);
             return false;

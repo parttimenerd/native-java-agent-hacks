@@ -178,7 +178,11 @@ static void replacement_collect_for_alloc_doit(void* op) {
     uint8_t st = g_layout_state.load(std::memory_order_acquire);
     if (st == 0) {
         // Try JDK 25 layout first (+0x20/+0x28), then JDK 21 (+0x28/+0x30)
-        struct Layout { size_t off_ws; size_t off_res; uint8_t tag; };
+        struct Layout {
+            size_t off_ws;
+            size_t off_res;
+            uint8_t tag;
+        };
         static constexpr Layout layouts[] = {{0x20, 0x28, 1}, {0x28, 0x30, 2}};
         uint8_t chosen = 3;
         size_t chosen_ws = 0, chosen_res = 0;
@@ -197,8 +201,8 @@ static void replacement_collect_for_alloc_doit(void* op) {
         if (chosen != 3) {
             g_off_word_size = chosen_ws;
             g_off_result = chosen_res;
-            HP_INFO("VM_CollectForAllocation layout: _word_size@+0x%zx _result@+0x%zx",
-                    chosen_ws, chosen_res);
+            HP_INFO("VM_CollectForAllocation layout: _word_size@+0x%zx _result@+0x%zx", chosen_ws,
+                    chosen_res);
         } else {
             size_t fallback_ws = 0;
             void* fallback_res = reinterpret_cast<void*>(0x1);

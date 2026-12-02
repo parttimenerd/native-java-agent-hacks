@@ -45,6 +45,7 @@ static void hook_speak(Animal* self) {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 static void** get_vptr(void* obj) {
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.UndefReturn) — obj is always a live object
     return *reinterpret_cast<void***>(obj);
 }
 static void set_vptr(void* obj, void** vt) {
