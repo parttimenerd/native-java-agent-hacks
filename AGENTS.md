@@ -41,6 +41,7 @@ Agents must use one of:
 | `hp::VtablePatch` | Patch a shared C++ vtable slot (all instances) |
 | `hp::InstanceVtablePatch` | Patch one object's vtable without touching others |
 | `Method*` surgery (`_from_interpreted_entry` / `_i2i_entry`) | Intercept any Java method (instance or static); works without a vtable |
+| `hp::InlinePatch` | In-place trampoline into a non-virtual static function (no vtable, no Method*) |
 | JNI field read/write | Read or update Java object fields |
 | Mach-O/ELF symbol scan (`hp::find_symbol`) | Locate private JVM symbols at runtime |
 
