@@ -104,18 +104,25 @@ static int g_hook_calls = 0;
 
 // ── x86_64: true inline trampoline ───────────────────────────────────────────
 
-static constexpr int TRAMPOLINE_SIZE = 12; // movabs rax (10) + jmp rax (2)
+// GCC with -fcf-protection=full prepends endbr64 (4 bytes) to every function.
+// The prologue that follows is: push rbp (1) + mov rbp,rsp (3) + two parameter
+// stores at [rbp-20] and [rbp-24] (3 bytes each) = 10 bytes.  Total with endbr64:
+// 14 bytes of complete instructions.  The movabs+jmp trampoline is only 12 bytes,
+// so we write it at fn+0 through fn+11 and displace all 14 leading bytes to the
+// bounce stub so the bounce can re-execute them and jump back to fn+14.
+static constexpr int TRAMPOLINE_SIZE = 12; // movabs rax (10) + jmp rax (2) written at fn+0
+static constexpr int DISPLACED_SIZE = 14;  // complete instructions covering fn+0..fn+13
 
 // Bounce stub layout (IBT-safe, W^X-safe):
-//   [0..3]:   endbr64 (f3 0f 1e fa)      — IBT landing pad for indirect call
-//   [4..15]:  12 displaced bytes from add() — original function prologue
-//   [16..20]: jmp <rel32>                  — direct jump back to add+12 (bypasses IBT)
-//   Total: 21 bytes.
+//   [0..3]:    endbr64 (f3 0f 1e fa)       — IBT landing pad for indirect call
+//   [4..17]:   14 displaced bytes from add() — original function prologue (complete)
+//   [18..22]:  jmp <rel32>                   — direct jump back to add+14 (bypasses IBT)
+//   Total: 23 bytes.
 static constexpr int ENDBR64_SIZE = 4;
 static constexpr int RELJMP_SIZE = 5;
-static constexpr int BOUNCE_SIZE = ENDBR64_SIZE + TRAMPOLINE_SIZE + RELJMP_SIZE;
+static constexpr int BOUNCE_SIZE = ENDBR64_SIZE + DISPLACED_SIZE + RELJMP_SIZE;
 
-static uint8_t g_displaced[TRAMPOLINE_SIZE];
+static uint8_t g_displaced[DISPLACED_SIZE];
 static uint8_t* g_bounce = nullptr;
 
 using add_fn = int (*)(int, int);
@@ -141,7 +148,7 @@ static void write_trampoline(uint8_t* dst, void* target) {
 }
 
 // Write an IBT-safe bounce stub at g_bounce[0..BOUNCE_SIZE-1].
-// Layout: endbr64 | displaced bytes | jmp rel32 back to add+TRAMPOLINE_SIZE.
+// Layout: endbr64 | DISPLACED_SIZE displaced bytes | jmp rel32 back to add+DISPLACED_SIZE.
 // Using a direct (relative) jmp bypasses IBT so we can land in the middle of add().
 // The bounce page must be allocated within ±2 GB of add() (see alloc_near).
 static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, uint8_t* fn_resume) {
@@ -149,9 +156,9 @@ static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, uint8_t
     static const uint8_t endbr64[] = {0xf3, 0x0f, 0x1e, 0xfa};
     std::memcpy(bounce, endbr64, ENDBR64_SIZE);
     // Displaced original bytes.
-    std::memcpy(bounce + ENDBR64_SIZE, displaced, TRAMPOLINE_SIZE);
-    // Direct relative jmp back to add+TRAMPOLINE_SIZE (bypasses IBT).
-    uint8_t* jmp_insn = bounce + ENDBR64_SIZE + TRAMPOLINE_SIZE;
+    std::memcpy(bounce + ENDBR64_SIZE, displaced, DISPLACED_SIZE);
+    // Direct relative jmp back to add+DISPLACED_SIZE (bypasses IBT).
+    uint8_t* jmp_insn = bounce + ENDBR64_SIZE + DISPLACED_SIZE;
     int64_t delta = fn_resume - (jmp_insn + RELJMP_SIZE);
     if (delta < INT32_MIN || delta > INT32_MAX) {
         fprintf(stderr,
@@ -193,14 +200,8 @@ static bool install_trampoline() {
     }
 
     // Build the IBT-safe bounce stub.
-    std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
-    fprintf(stderr, "DBG add=%p first12=", (void*)fn);
-    for (int i = 0; i < TRAMPOLINE_SIZE; ++i)
-        fprintf(stderr, "%02x ", g_displaced[i]);
-    fprintf(stderr, "\n");
-    write_bounce_stub(g_bounce, g_displaced, fn + TRAMPOLINE_SIZE);
-    fprintf(stderr, "DBG bounce=%p delta=%td\n", (void*)g_bounce,
-            (fn + TRAMPOLINE_SIZE) - (g_bounce + ENDBR64_SIZE + TRAMPOLINE_SIZE + RELJMP_SIZE));
+    std::memcpy(g_displaced, fn, DISPLACED_SIZE);
+    write_bounce_stub(g_bounce, g_displaced, fn + DISPLACED_SIZE);
 
     // Flip bounce to RX (write phase done; never W+X).
     if (mprotect(g_bounce, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
@@ -209,7 +210,7 @@ static bool install_trampoline() {
     }
     // g_original_via_bounce points to g_bounce[0] which starts with endbr64 (a NOP),
     // then the displaced bytes of add(). Calling it executes the original function body
-    // then jumps back to add()+TRAMPOLINE_SIZE to resume normally.
+    // then jumps back to add()+DISPLACED_SIZE to resume normally.
     g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
 
     // Make the function page writable (W only, not X — W^X safe).
@@ -237,7 +238,7 @@ static void revert_trampoline() {
     long page_size = sysconf(_SC_PAGESIZE);
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
     mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE);
-    std::memcpy(fn, g_displaced, TRAMPOLINE_SIZE);
+    std::memcpy(fn, g_displaced, DISPLACED_SIZE);
     mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     if (g_bounce) {
         munmap(g_bounce, (size_t)page_size);
