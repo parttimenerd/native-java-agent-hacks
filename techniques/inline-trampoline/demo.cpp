@@ -43,6 +43,12 @@
  *   PROT_WRITE and PROT_EXEC set simultaneously.  We use separate transitions:
  *     1. Bounce stub: map RW, write, then mprotect RX (never W+X).
  *     2. Function page: mprotect RW (not X), write, then mprotect RX (not W).
+ *
+ *   CET/IBT (Intel Control-flow Enforcement Technology): when the kernel
+ *   enforces indirect-branch tracking, every indirect-call target must start
+ *   with an endbr64 instruction.  Hand-written bounce stubs lack this prefix,
+ *   so the demo is built with -fcf-protection=none (see Makefile) to disable
+ *   IBT checking for the demo binary.
  */
 
 #include <cstdint>
