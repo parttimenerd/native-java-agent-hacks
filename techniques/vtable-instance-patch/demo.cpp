@@ -82,8 +82,11 @@ static void** clone_vtable(void** src) {
         perror("mmap");
         std::abort();
     }
-    // Copy prefix (src - ABI_PREFIX) + slots (src[0..VTABLE_SLOTS-1])
-    std::memcpy(alloc, src - ABI_PREFIX, (size_t)total * sizeof(void*));
+    // Copy prefix (src - ABI_PREFIX) + slots (src[0..VTABLE_SLOTS-1]).
+    // Use char* arithmetic to avoid GCC -Warray-bounds on the negative offset.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    std::memcpy(alloc, reinterpret_cast<const char*>(src) - ABI_PREFIX * (int)sizeof(void*),
+                (size_t)total * sizeof(void*));
     // Return pointer to slot 0 (past the prefix), matching the vptr convention
     return alloc + ABI_PREFIX;
 }

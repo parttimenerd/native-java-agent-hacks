@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <unistd.h>
+#include <cstdint>
 
 #ifdef __APPLE__
 #include <mach/mach.h>
