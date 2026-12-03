@@ -44,11 +44,19 @@
  *     1. Bounce stub: map RW, write, then mprotect RX (never W+X).
  *     2. Function page: mprotect RW (not X), write, then mprotect RX (not W).
  *
- *   CET/IBT (Intel Control-flow Enforcement Technology): when the kernel
- *   enforces indirect-branch tracking, every indirect-call target must start
- *   with an endbr64 instruction.  Hand-written bounce stubs lack this prefix,
- *   so the demo is built with -fcf-protection=none (see Makefile) to disable
- *   IBT checking for the demo binary.
+ *   CET/IBT (Intel Control-flow Enforcement Technology): Ubuntu 26+ enforces
+ *   IBT by default.  Every indirect-call/jump TARGET must carry endbr64.
+ *   This affects two locations:
+ *     a. hook_add — the trampoline in add() does "jmp rax" to hook_add, so
+ *        hook_add must have endbr64.  GCC adds it automatically when compiled
+ *        with the default -fcf-protection=full; we do NOT use -fcf-protection=none.
+ *     b. The jmp-back from the bounce stub lands at add+TRAMPOLINE_SIZE (middle
+ *        of a function, no endbr64).  An indirect "jmp rax" there would fault.
+ *        We use a DIRECT relative jmp (e9 <rel32>) instead — direct branches
+ *        bypass IBT entirely.  To keep the offset within int32_t range the bounce
+ *        page is mapped with MAP_32BIT so it stays in the low 2 GB.
+ *   The bounce stub also carries a leading endbr64 so that the indirect "call"
+ *   from hook_add via g_original_via_bounce is IBT-safe.
  */
 
 #include <cstdint>
@@ -96,9 +104,17 @@ static int g_hook_calls = 0;
 
 static constexpr int TRAMPOLINE_SIZE = 12; // movabs rax (10) + jmp rax (2)
 
-// Saved displaced bytes and their count.
+// Bounce stub layout (IBT-safe, W^X-safe):
+//   [0..3]:   endbr64 (f3 0f 1e fa)      — IBT landing pad for indirect call
+//   [4..15]:  12 displaced bytes from add() — original function prologue
+//   [16..20]: jmp <rel32>                  — direct jump back to add+12 (bypasses IBT)
+//   Total: 21 bytes.
+static constexpr int ENDBR64_SIZE = 4;
+static constexpr int RELJMP_SIZE = 5;
+static constexpr int BOUNCE_SIZE = ENDBR64_SIZE + TRAMPOLINE_SIZE + RELJMP_SIZE;
+
 static uint8_t g_displaced[TRAMPOLINE_SIZE];
-static uint8_t* g_bounce = nullptr; // mmap'd page holding: displaced + jmp back
+static uint8_t* g_bounce = nullptr;
 
 using add_fn = int (*)(int, int);
 static add_fn g_original_via_bounce = nullptr;
@@ -111,6 +127,8 @@ static int hook_add(int a, int b) {
 }
 
 // Write a movabs rax + jmp rax trampoline at dst pointing to target.
+// Used to overwrite the first bytes of add() with a jump to hook_add.
+// (Indirect jmp is fine here: hook_add has endbr64 from default -fcf-protection.)
 static void write_trampoline(uint8_t* dst, void* target) {
     uintptr_t addr = reinterpret_cast<uintptr_t>(target);
     dst[0] = 0x48;
@@ -120,36 +138,66 @@ static void write_trampoline(uint8_t* dst, void* target) {
     dst[11] = 0xE0; // jmp rax
 }
 
+// Write an IBT-safe bounce stub at g_bounce[0..BOUNCE_SIZE-1].
+// Layout: endbr64 | displaced bytes | jmp rel32 back to add+TRAMPOLINE_SIZE.
+// Using a direct (relative) jmp bypasses IBT so we can land in the middle of add().
+// MAP_32BIT keeps the stub within 2 GB of add() so the rel32 offset fits.
+static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, uint8_t* fn_resume) {
+    // endbr64 — required IBT landing pad for the indirect call from hook_add.
+    static const uint8_t endbr64[] = {0xf3, 0x0f, 0x1e, 0xfa};
+    std::memcpy(bounce, endbr64, ENDBR64_SIZE);
+    // Displaced original bytes.
+    std::memcpy(bounce + ENDBR64_SIZE, displaced, TRAMPOLINE_SIZE);
+    // Direct relative jmp back to add+TRAMPOLINE_SIZE (bypasses IBT).
+    uint8_t* jmp_insn = bounce + ENDBR64_SIZE + TRAMPOLINE_SIZE;
+    int64_t delta = fn_resume - (jmp_insn + RELJMP_SIZE);
+    if (delta < INT32_MIN || delta > INT32_MAX) {
+        fprintf(stderr,
+                "inline-trampoline: bounce stub too far from add() — increase MAP_32BIT range\n");
+        return;
+    }
+    int32_t rel = static_cast<int32_t>(delta);
+    jmp_insn[0] = 0xe9; // jmp rel32
+    std::memcpy(jmp_insn + 1, &rel, 4);
+}
+
 static bool install_trampoline() {
     uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
 
-    // Allocate a bounce stub page (RW first; flip to RX after writing).
-    // Never map W+X simultaneously — W^X-enforcing kernels (Ubuntu 26+) reject it.
-    g_bounce = reinterpret_cast<uint8_t*>(mmap(nullptr, (size_t)page_size,
-                                               PROT_READ | PROT_WRITE,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    // Allocate bounce stub page RW first (W^X safe), flip to RX after writing.
+    // MAP_32BIT keeps stub in low 2 GB so the direct rel32 jmp-back fits.
+    g_bounce = reinterpret_cast<uint8_t*>(mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+    if (g_bounce == MAP_FAILED) {
+        // Fall back to unrestricted mmap on systems without MAP_32BIT.
+        g_bounce =
+            reinterpret_cast<uint8_t*>(mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    }
     if (g_bounce == MAP_FAILED) {
         perror("mmap bounce");
         return false;
     }
 
-    // Copy displaced bytes to bounce stub and write jump-back trampoline.
+    // Build the IBT-safe bounce stub.
     std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
-    std::memcpy(g_bounce, g_displaced, TRAMPOLINE_SIZE);
-    write_trampoline(g_bounce + TRAMPOLINE_SIZE, fn + TRAMPOLINE_SIZE);
+    write_bounce_stub(g_bounce, g_displaced, fn + TRAMPOLINE_SIZE);
 
     // Flip bounce to RX (write phase done; never W+X).
     if (mprotect(g_bounce, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
         perror("mprotect bounce RX");
         return false;
     }
+    // g_original_via_bounce points to g_bounce+ENDBR64_SIZE so callers skip the
+    // endbr64 prefix when calling as a normal function (ABI: first real instruction).
+    // Actually for a direct C function call, endbr64 is a valid NOP — point to start.
     g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
 
     // Make the function page writable (W only, not X — W^X safe).
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
-                 PROT_READ | PROT_WRITE) != 0) {
+    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE) !=
+        0) {
         perror("mprotect fn RW");
         return false;
     }
@@ -201,19 +249,19 @@ static add_fn g_original_via_bounce = nullptr;
 // Write a 16-byte aarch64 trampoline at dst.
 static void write_trampoline(uint8_t* dst, void* target) {
     uint32_t ldr_x9 = 0x58000049; // ldr x9, [pc, +8]
-    uint32_t br_x9  = 0xD61F0120; // br x9
-    uint64_t addr   = reinterpret_cast<uint64_t>(target);
+    uint32_t br_x9 = 0xD61F0120;  // br x9
+    uint64_t addr = reinterpret_cast<uint64_t>(target);
     std::memcpy(dst + 0, &ldr_x9, 4);
-    std::memcpy(dst + 4, &br_x9,  4);
-    std::memcpy(dst + 8, &addr,   8);
+    std::memcpy(dst + 4, &br_x9, 4);
+    std::memcpy(dst + 8, &addr, 8);
 }
 
 // COW-remap patch: write `len` bytes at `fn` on macOS aarch64.
 // Mirrors hotpatch.h patch_text_bytes_macos().
 static bool cow_patch(void* fn, const uint8_t* bytes, size_t len) {
-    mach_port_t  task = mach_task_self();
+    mach_port_t task = mach_task_self();
     vm_address_t page = (vm_address_t)fn & ~((vm_address_t)vm_page_size - 1);
-    vm_size_t    off  = (vm_address_t)fn - page;
+    vm_size_t off = (vm_address_t)fn - page;
 
     // Try the fast path first (works after the first COW remap).
     if (vm_protect(task, page, vm_page_size, FALSE,
@@ -232,16 +280,16 @@ static bool cow_patch(void* fn, const uint8_t* bytes, size_t len) {
     }
     std::memcpy((void*)scratch, (void*)page, vm_page_size);
     std::memcpy((void*)(scratch + off), bytes, len);
-    if (vm_protect(task, scratch, vm_page_size, FALSE,
-                   VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+    if (vm_protect(task, scratch, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) !=
+        KERN_SUCCESS) {
         fprintf(stderr, "inline-trampoline: vm_protect(RX) on scratch failed\n");
         vm_deallocate(task, scratch, vm_page_size);
         return false;
     }
-    vm_prot_t    cur = 0, max = 0;
+    vm_prot_t cur = 0, max = 0;
     vm_address_t dest = page;
-    kern_return_t kr = vm_remap(task, &dest, vm_page_size, 0, VM_FLAGS_OVERWRITE,
-                                task, scratch, TRUE, &cur, &max, VM_INHERIT_NONE);
+    kern_return_t kr = vm_remap(task, &dest, vm_page_size, 0, VM_FLAGS_OVERWRITE, task, scratch,
+                                TRUE, &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "inline-trampoline: vm_remap failed (kr=%d)\n", (int)kr);
         vm_deallocate(task, scratch, vm_page_size);
@@ -307,11 +355,11 @@ static add_fn g_original_via_bounce = nullptr;
 
 static void write_trampoline(uint8_t* dst, void* target) {
     uint32_t ldr_x9 = 0x58000049;
-    uint32_t br_x9  = 0xD61F0120;
-    uint64_t addr   = reinterpret_cast<uint64_t>(target);
+    uint32_t br_x9 = 0xD61F0120;
+    uint64_t addr = reinterpret_cast<uint64_t>(target);
     std::memcpy(dst + 0, &ldr_x9, 4);
-    std::memcpy(dst + 4, &br_x9,  4);
-    std::memcpy(dst + 8, &addr,   8);
+    std::memcpy(dst + 4, &br_x9, 4);
+    std::memcpy(dst + 8, &addr, 8);
 }
 
 static int hook_add(int a, int b) {
@@ -322,14 +370,16 @@ static int hook_add(int a, int b) {
 }
 
 static bool install_trampoline() {
-    uint8_t* fn   = reinterpret_cast<uint8_t*>(&add);
+    uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
 
     // Allocate bounce stub as RW; flip to RX after writing (W^X safe).
-    g_bounce = reinterpret_cast<uint8_t*>(
-        mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (g_bounce == MAP_FAILED) { perror("mmap bounce"); return false; }
+    g_bounce = reinterpret_cast<uint8_t*>(mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (g_bounce == MAP_FAILED) {
+        perror("mmap bounce");
+        return false;
+    }
 
     std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
     std::memcpy(g_bounce, g_displaced, TRAMPOLINE_SIZE);
@@ -346,8 +396,8 @@ static bool install_trampoline() {
 
     // Make the function page W-only (not X — W^X safe), write, flip back to RX.
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
-                 PROT_READ | PROT_WRITE) != 0) {
+    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE) !=
+        0) {
         perror("mprotect fn RW");
         return false;
     }
@@ -362,7 +412,7 @@ static bool install_trampoline() {
 }
 
 static void revert_trampoline() {
-    uint8_t* fn   = reinterpret_cast<uint8_t*>(&add);
+    uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
     mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE);
@@ -370,7 +420,10 @@ static void revert_trampoline() {
     mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     __builtin___clear_cache(reinterpret_cast<char*>(fn),
                             reinterpret_cast<char*>(fn) + TRAMPOLINE_SIZE);
-    if (g_bounce) { munmap(g_bounce, (size_t)page_size); g_bounce = nullptr; }
+    if (g_bounce) {
+        munmap(g_bounce, (size_t)page_size);
+        g_bounce = nullptr;
+    }
 }
 
 #endif // __APPLE__ vs Linux aarch64

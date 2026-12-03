@@ -1,9 +1,5 @@
 CXX      ?= c++
-# -fcf-protection=none: disable CET/IBT on x86_64 — this demo patches text
-# and uses hand-written bounce stubs that do not carry endbr64 prefixes,
-# so IBT would fault on the first indirect call into the stub.
 CXXFLAGS  = -std=c++17 -O1 -Wall
-CXXFLAGS += $(shell $(CXX) -fcf-protection=none -x c++ /dev/null -c -o /dev/null 2>/dev/null && echo "-fcf-protection=none")
 
 all: demo
 

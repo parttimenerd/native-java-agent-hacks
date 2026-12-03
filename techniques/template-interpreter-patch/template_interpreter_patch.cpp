@@ -88,8 +88,14 @@ struct Emit {
     uint8_t* start;
     explicit Emit(void* out) : p((uint8_t*)out), start((uint8_t*)out) {}
     void b(uint8_t v) { *p++ = v; }
-    void u32(uint32_t v) { memcpy(p, &v, 4); p += 4; }
-    void u64(uint64_t v) { memcpy(p, &v, 8); p += 8; }
+    void u32(uint32_t v) {
+        memcpy(p, &v, 4);
+        p += 4;
+    }
+    void u64(uint64_t v) {
+        memcpy(p, &v, 8);
+        p += 8;
+    }
     int len() const { return (int)(p - start); }
 };
 
@@ -102,33 +108,46 @@ extern "C" void ti_hook() {
 static int build_nop_wrapper(void* out, void* orig) {
     Emit e(out);
     // push caller-saved registers so the hook call doesn't corrupt the interpreter
-    e.b(0x50);                                   // push rax
-    e.b(0x51);                                   // push rcx
-    e.b(0x52);                                   // push rdx
-    e.b(0x57);                                   // push rdi
-    e.b(0x56);                                   // push rsi
-    e.b(0x41); e.b(0x50);                        // push r8
-    e.b(0x41); e.b(0x51);                        // push r9
-    e.b(0x41); e.b(0x52);                        // push r10
-    e.b(0x41); e.b(0x53);                        // push r11
-    e.b(0x9C);                                   // pushfq
+    e.b(0x50); // push rax
+    e.b(0x51); // push rcx
+    e.b(0x52); // push rdx
+    e.b(0x57); // push rdi
+    e.b(0x56); // push rsi
+    e.b(0x41);
+    e.b(0x50); // push r8
+    e.b(0x41);
+    e.b(0x51); // push r9
+    e.b(0x41);
+    e.b(0x52); // push r10
+    e.b(0x41);
+    e.b(0x53); // push r11
+    e.b(0x9C); // pushfq
     // call ti_hook()
-    e.b(0x48); e.b(0xB8); e.u64((uint64_t)(void*)ti_hook); // movabs rax, &ti_hook
-    e.b(0xFF); e.b(0xD0);                        // call rax
+    e.b(0x48);
+    e.b(0xB8);
+    e.u64((uint64_t)(void*)ti_hook); // movabs rax, &ti_hook
+    e.b(0xFF);
+    e.b(0xD0); // call rax
     // restore
-    e.b(0x9D);                                   // popfq
-    e.b(0x41); e.b(0x5B);                        // pop r11
-    e.b(0x41); e.b(0x5A);                        // pop r10
-    e.b(0x41); e.b(0x59);                        // pop r9
-    e.b(0x41); e.b(0x58);                        // pop r8
-    e.b(0x5E);                                   // pop rsi
-    e.b(0x5F);                                   // pop rdi
-    e.b(0x5A);                                   // pop rdx
-    e.b(0x59);                                   // pop rcx
-    e.b(0x58);                                   // pop rax
+    e.b(0x9D); // popfq
+    e.b(0x41);
+    e.b(0x5B); // pop r11
+    e.b(0x41);
+    e.b(0x5A); // pop r10
+    e.b(0x41);
+    e.b(0x59); // pop r9
+    e.b(0x41);
+    e.b(0x58); // pop r8
+    e.b(0x5E); // pop rsi
+    e.b(0x5F); // pop rdi
+    e.b(0x5A); // pop rdx
+    e.b(0x59); // pop rcx
+    e.b(0x58); // pop rax
     // indirect jump to orig (absolute — no rel32 overflow risk)
-    e.b(0xFF); e.b(0x25); e.u32(0);             // jmp [rip+0]
-    e.u64((uint64_t)orig);                       // .quad orig
+    e.b(0xFF);
+    e.b(0x25);
+    e.u32(0);              // jmp [rip+0]
+    e.u64((uint64_t)orig); // .quad orig
     return e.len();
 }
 
@@ -149,28 +168,32 @@ static void seal_exec_page(void* /*page*/, size_t /*len*/) {
 static int build_nop_wrapper(void* out, void* orig) {
     Emit e(out);
     auto stp_pre = [](int xa, int xb, int imm) -> uint32_t {
-        return 0xA9800000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+        return 0xA9800000u | (uint32_t)(((imm / 8) & 0x7f) << 15) | (uint32_t)(xb << 10) |
+               (31u << 5) | (uint32_t)xa;
     };
     auto stp_off = [](int xa, int xb, int imm) -> uint32_t {
-        return 0xA9000000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+        return 0xA9000000u | (uint32_t)(((imm / 8) & 0x7f) << 15) | (uint32_t)(xb << 10) |
+               (31u << 5) | (uint32_t)xa;
     };
     auto ldp_off = [](int xa, int xb, int imm) -> uint32_t {
-        return 0xA9400000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+        return 0xA9400000u | (uint32_t)(((imm / 8) & 0x7f) << 15) | (uint32_t)(xb << 10) |
+               (31u << 5) | (uint32_t)xa;
     };
-    auto ldp_post= [](int xa, int xb, int imm) -> uint32_t {
-        return 0xA8C00000u | (uint32_t)(((imm/8)&0x7f)<<15) | (uint32_t)(xb<<10) | (31u<<5) | (uint32_t)xa;
+    auto ldp_post = [](int xa, int xb, int imm) -> uint32_t {
+        return 0xA8C00000u | (uint32_t)(((imm / 8) & 0x7f) << 15) | (uint32_t)(xb << 10) |
+               (31u << 5) | (uint32_t)xa;
     };
     auto ldr_lit = [](int xd, int off) -> uint32_t {
-        return 0x58000000u | (uint32_t)(((off/4)&0x7ffff)<<5) | (uint32_t)xd;
+        return 0x58000000u | (uint32_t)(((off / 4) & 0x7ffff) << 5) | (uint32_t)xd;
     };
 
     // Save x0-x17 (caller-saved integer regs) and x29/x30 (fp, lr)
-    e.u32(stp_pre(29, 30, -0xA0));    // stp x29,x30,[sp,#-0xA0]!
-    e.u32(stp_off(0,  1,  0x10));     // stp x0,x1,[sp,#0x10]
-    e.u32(stp_off(2,  3,  0x20));
-    e.u32(stp_off(4,  5,  0x30));
-    e.u32(stp_off(6,  7,  0x40));
-    e.u32(stp_off(8,  9,  0x50));
+    e.u32(stp_pre(29, 30, -0xA0)); // stp x29,x30,[sp,#-0xA0]!
+    e.u32(stp_off(0, 1, 0x10));    // stp x0,x1,[sp,#0x10]
+    e.u32(stp_off(2, 3, 0x20));
+    e.u32(stp_off(4, 5, 0x30));
+    e.u32(stp_off(6, 7, 0x40));
+    e.u32(stp_off(8, 9, 0x50));
     e.u32(stp_off(10, 11, 0x60));
     e.u32(stp_off(12, 13, 0x70));
     e.u32(stp_off(14, 15, 0x80));
@@ -182,20 +205,20 @@ static int build_nop_wrapper(void* out, void* orig) {
     // Instructions before br: save(10) + ldr(1) + blr(1) + restore(10) + ldr(1) + br(1) = 24 insns
     // ldr_lit is insn 10 (0-indexed), pool starts at insn 24.
     // Distance from ldr[10] to literal[24] = (24-10)*4 = 56 bytes
-    e.u32(ldr_lit(2, 56));             // ldr x2,[pc,#56]  → &ti_nop_hook
-    e.u32(0xD63F0040u);                // blr x2
+    e.u32(ldr_lit(2, 56)); // ldr x2,[pc,#56]  → &ti_nop_hook
+    e.u32(0xD63F0040u);    // blr x2
 
     // Restore
-    e.u32(ldp_off(0,  1,  0x10));
-    e.u32(ldp_off(2,  3,  0x20));
-    e.u32(ldp_off(4,  5,  0x30));
-    e.u32(ldp_off(6,  7,  0x40));
-    e.u32(ldp_off(8,  9,  0x50));
+    e.u32(ldp_off(0, 1, 0x10));
+    e.u32(ldp_off(2, 3, 0x20));
+    e.u32(ldp_off(4, 5, 0x30));
+    e.u32(ldp_off(6, 7, 0x40));
+    e.u32(ldp_off(8, 9, 0x50));
     e.u32(ldp_off(10, 11, 0x60));
     e.u32(ldp_off(12, 13, 0x70));
     e.u32(ldp_off(14, 15, 0x80));
     e.u32(ldp_off(16, 17, 0x90));
-    e.u32(ldp_post(29, 30, 0xA0));    // ldp x29,x30,[sp],#0xA0
+    e.u32(ldp_post(29, 30, 0xA0)); // ldp x29,x30,[sp],#0xA0
 
     // Load orig from literal pool and branch (no return).
     // Pool layout (each u64 = 8 bytes):
@@ -204,8 +227,8 @@ static int build_nop_wrapper(void* out, void* orig) {
     //   byte 96 = ti_nop_hook (pool entry 0, 8 bytes)
     //   byte 104 = orig (pool entry 1, 8 bytes)
     // Distance from insn22 (byte 88) to orig (byte 104) = 16 bytes.
-    e.u32(ldr_lit(16, 16));            // ldr x16,[pc,#16] → orig
-    e.u32(0xD61F0200u);                // br x16
+    e.u32(ldr_lit(16, 16)); // ldr x16,[pc,#16] → orig
+    e.u32(0xD61F0200u);     // br x16
 
     // Literal pool:
     //   byte 96  (offset +56 from ldr_x2 at insn10): ti_hook
@@ -235,7 +258,8 @@ static void seal_exec_page(void* page, size_t len) {
     sys_icache_invalidate(page, len);
 #else
     __builtin___clear_cache((char*)page, (char*)page + len);
-    (void)page; (void)len;
+    (void)page;
+    (void)len;
 #endif
 }
 
@@ -296,7 +320,9 @@ static bool do_patch() {
     }
     HP_FULL_BARRIER();
 
-    printf("[ti-patch] patched iconst_0 in %d TOS states (each state's dispatch entry redirected)\n", patched_states);
+    printf(
+        "[ti-patch] patched iconst_0 in %d TOS states (each state's dispatch entry redirected)\n",
+        patched_states);
     g_patched = true;
     return true;
 }
@@ -320,7 +346,8 @@ static void do_revert() {
 static void JNICALL on_vm_init(jvmtiEnv* jvmti, JNIEnv* /*env*/, jthread /*thread*/) {
     (void)jvmti;
     printf("[ti-patch] Goal: replace the iconst_0 dispatch entry in BOTH interpreter tables\n");
-    printf("[ti-patch]       with a counting wrapper codelet — all iconst_0 executions are hooked.\n\n");
+    printf("[ti-patch]       with a counting wrapper codelet — all iconst_0 executions are "
+           "hooked.\n\n");
 
     // Resolve the dispatch tables.
     g_normal_table = (void**)hp::find_local_symbol("libjvm", sym_normal_table, nullptr);
@@ -342,8 +369,8 @@ static void JNICALL on_vm_init(jvmtiEnv* jvmti, JNIEnv* /*env*/, jthread /*threa
 static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*env*/) {
     uint64_t count = g_hook_count.load(std::memory_order_relaxed);
     bool ok = count > 0;
-    printf("[ti-patch] iconst_0 hook fired %llu time(s): %s\n",
-           (unsigned long long)count, ok ? "PASS" : "FAIL");
+    printf("[ti-patch] iconst_0 hook fired %llu time(s): %s\n", (unsigned long long)count,
+           ok ? "PASS" : "FAIL");
     fflush(stdout);
     do_revert();
 }
@@ -359,14 +386,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* jvm, char* /*options*/, void* /*rese
     }
 
     jvmtiCapabilities caps{};
-    if (!hp::add_capabilities(jvmti, "ti-patch", &caps))
-        return JNI_ERR;
+    if (!hp::add_capabilities(jvmti, "ti-patch", &caps)) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = on_vm_init;
     cbs.VMDeath = on_vm_death;
-    if (!hp::setup_events(jvmti, "ti-patch", cbs,
-                          {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
+    if (!hp::setup_events(jvmti, "ti-patch", cbs, {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
         return JNI_ERR;
 
     return JNI_OK;

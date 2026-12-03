@@ -71,8 +71,8 @@ static bool make_writable(void* addr) {
     mach_port_t task = mach_task_self();
     vm_address_t page = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
     // Try RWX first (matches hp::make_writable); fall back to RW for data pages.
-    kern_return_t kr = vm_protect(task, page, vm_page_size, false,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+    kern_return_t kr =
+        vm_protect(task, page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
     if (kr == KERN_SUCCESS) return true;
     kr = vm_protect(task, page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE);
     if (kr == KERN_SUCCESS) return true;
@@ -80,8 +80,8 @@ static bool make_writable(void* addr) {
     return false;
 #else
     long pgsz = sysconf(_SC_PAGESIZE);
-    void* page = reinterpret_cast<void*>(
-        reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(pgsz - 1));
+    void* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(addr) &
+                                         ~static_cast<uintptr_t>(pgsz - 1));
     // PROT_EXEC not needed for data slots; PROT_WRITE alone works after COW.
     if (mprotect(page, pgsz, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) return true;
     if (mprotect(page, pgsz, PROT_READ | PROT_WRITE) == 0) return true;
@@ -98,8 +98,8 @@ static bool make_readonly(void* addr) {
     return kr == KERN_SUCCESS;
 #else
     long pgsz = sysconf(_SC_PAGESIZE);
-    void* page = reinterpret_cast<void*>(
-        reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(pgsz - 1));
+    void* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(addr) &
+                                         ~static_cast<uintptr_t>(pgsz - 1));
     // After COW the page is anonymous; keep RW so the slot remains patchable.
     return mprotect(page, pgsz, PROT_READ | PROT_WRITE) == 0;
 #endif
@@ -155,8 +155,7 @@ int main() {
     printf("\n");
 
     bool pass = (g_call_count == 2);
-    printf("Hook fired %d time(s) — expected 2: %s\n\n",
-           g_call_count, pass ? "PASS" : "FAIL");
+    printf("Hook fired %d time(s) — expected 2: %s\n\n", g_call_count, pass ? "PASS" : "FAIL");
     if (!pass) return 1;
     printf("PASS: vtable-shared-patch\n");
     return 0;

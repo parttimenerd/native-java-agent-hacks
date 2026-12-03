@@ -42,7 +42,8 @@ static JavaVM* g_jvm = nullptr;
 
 static void JNICALL on_vm_start(jvmtiEnv* jvmti, JNIEnv* env) {
     (void)jvmti;
-    printf("[jni-field-read] Goal: read Thread.eetop via JNI to get the native JavaThread* pointer.\n\n");
+    printf("[jni-field-read] Goal: read Thread.eetop via JNI to get the native JavaThread* "
+           "pointer.\n\n");
 
     // Locate the eetop field on java.lang.Thread.
     // eetop is a package-private long field holding the native thread pointer.
@@ -68,12 +69,12 @@ static void JNICALL on_vm_start(jvmtiEnv* jvmti, JNIEnv* env) {
     }
 
     jlong eetop = env->GetLongField(cur, eetop_id);
-    printf("[jni-field-read] JavaThread* (native) on main thread: %p\n", (void*)(uintptr_t)(unsigned long long)eetop);
+    printf("[jni-field-read] JavaThread* (native) on main thread: %p\n",
+           (void*)(uintptr_t)(unsigned long long)eetop);
 
     // A valid JavaThread* must be non-null and at least 8-byte aligned.
     bool ok = (eetop != 0) && ((eetop & 0x7) == 0);
-    printf("[jni-field-read] pointer is non-null and 8-byte aligned: %s\n",
-           ok ? "PASS" : "FAIL");
+    printf("[jni-field-read] pointer is non-null and 8-byte aligned: %s\n", ok ? "PASS" : "FAIL");
 
     if (!ok) {
         fprintf(stderr, "[jni-field-read] FAIL: eetop value is not a plausible pointer\n");
@@ -96,8 +97,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* jvm, char* /*options*/, void* /*rese
     }
 
     jvmtiCapabilities caps{};
-    if (!hp::add_capabilities(jvmti, "jni-field-read", &caps))
-        return JNI_ERR;
+    if (!hp::add_capabilities(jvmti, "jni-field-read", &caps)) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMStart = on_vm_start;

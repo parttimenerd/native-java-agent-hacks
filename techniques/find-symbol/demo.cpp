@@ -58,14 +58,12 @@ static void* find_symbol_macho(const char* lib_substr, const char* sym_name) {
     uint32_t image_count = _dyld_image_count();
     for (uint32_t i = 0; i < image_count; i++) {
         const char* image_name = _dyld_get_image_name(i);
-        if (!image_name || !strstr(image_name, lib_substr))
-            continue;
+        if (!image_name || !strstr(image_name, lib_substr)) continue;
 
         intptr_t slide = _dyld_get_image_vmaddr_slide(i);
         // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.UndefReturn)
         const mach_header_64* mh = (const mach_header_64*)_dyld_get_image_header(i);
-        if (!mh || mh->magic != MH_MAGIC_64)
-            continue;
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
 
         // Walk load commands to find LC_SYMTAB and the __LINKEDIT segment.
         const load_command* lc = (const load_command*)((const char*)mh + sizeof(mach_header_64));
@@ -73,20 +71,17 @@ static void* find_symbol_macho(const char* lib_substr, const char* sym_name) {
         const segment_command_64* linkedit = nullptr;
 
         for (uint32_t j = 0; j < mh->ncmds; j++) {
-            if (lc->cmdsize == 0)
-                break;
+            if (lc->cmdsize == 0) break;
             if (lc->cmd == LC_SYMTAB)
                 symtab = (const symtab_command*)lc;
             else if (lc->cmd == LC_SEGMENT_64) {
                 const auto* seg = (const segment_command_64*)lc;
-                if (strncmp(seg->segname, "__LINKEDIT", 10) == 0)
-                    linkedit = seg;
+                if (strncmp(seg->segname, "__LINKEDIT", 10) == 0) linkedit = seg;
             }
             lc = (const load_command*)((const char*)lc + lc->cmdsize);
         }
 
-        if (!symtab || !linkedit || symtab->nsyms == 0)
-            continue;
+        if (!symtab || !linkedit || symtab->nsyms == 0) continue;
 
         // __LINKEDIT maps file data at (vmaddr + slide), but file offsets within
         // it are measured from the file start.  Subtracting fileoff converts from
@@ -99,15 +94,11 @@ static void* find_symbol_macho(const char* lib_substr, const char* sym_name) {
 
         for (uint32_t k = 0; k < symtab->nsyms; k++) {
             const nlist_64& s = syms[k];
-            if ((s.n_type & 0xe0) != 0)
-                continue; // skip stab debug entries
-            if (s.n_sect == NO_SECT)
-                continue; // skip undefined / absolute
+            if ((s.n_type & 0xe0) != 0) continue; // skip stab debug entries
+            if (s.n_sect == NO_SECT) continue;    // skip undefined / absolute
             const char* sname = strtab + s.n_un.n_strx;
-            if (sname[0] == '_')
-                sname++;
-            if (strcmp(sname, want) == 0)
-                return (void*)((uintptr_t)s.n_value + (uintptr_t)slide);
+            if (sname[0] == '_') sname++;
+            if (strcmp(sname, want) == 0) return (void*)((uintptr_t)s.n_value + (uintptr_t)slide);
         }
     }
     return nullptr;
@@ -127,8 +118,7 @@ struct FindCtx {
  */
 static int find_in_phdr(struct dl_phdr_info* info, size_t /*size*/, void* data) {
     FindCtx* ctx = (FindCtx*)data;
-    if (!info->dlpi_name || !strstr(info->dlpi_name, ctx->lib_substr))
-        return 0;
+    if (!info->dlpi_name || !strstr(info->dlpi_name, ctx->lib_substr)) return 0;
 
     // Find PT_DYNAMIC.
     const ElfW(Dyn)* dyn = nullptr;
@@ -138,8 +128,7 @@ static int find_in_phdr(struct dl_phdr_info* info, size_t /*size*/, void* data) 
             break;
         }
     }
-    if (!dyn)
-        return 0;
+    if (!dyn) return 0;
 
     const ElfW(Sym)* symtab = nullptr;
     const char* strtab = nullptr;
@@ -160,8 +149,7 @@ static int find_in_phdr(struct dl_phdr_info* info, size_t /*size*/, void* data) 
             break;
         }
     }
-    if (!symtab || !strtab || !gnu_hash)
-        return 0;
+    if (!symtab || !strtab || !gnu_hash) return 0;
 
     // GNU hash layout: [nbuckets][symoffset][bloom_size][bloom_shift]
     //                   [bloom words...][buckets...][chains...]
@@ -176,21 +164,17 @@ static int find_in_phdr(struct dl_phdr_info* info, size_t /*size*/, void* data) 
     uint32_t max_idx = symoffset;
     for (uint32_t b = 0; b < nbuckets; b++) {
         uint32_t idx = buckets[b];
-        if (idx == 0 || idx < symoffset)
-            continue;
+        if (idx == 0 || idx < symoffset) continue;
         while (idx < kMaxSyms) {
-            if (idx > max_idx)
-                max_idx = idx;
-            if (chains[idx - symoffset] & 1)
-                break;
+            if (idx > max_idx) max_idx = idx;
+            if (chains[idx - symoffset] & 1) break;
             idx++;
         }
     }
 
     for (uint32_t idx = symoffset; idx <= max_idx; idx++) {
-        const ElfW(Sym)& sym = symtab[idx];
-        if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0)
-            continue;
+        const ElfW(Sym) & sym = symtab[idx];
+        if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) continue;
         const char* sname = strtab + sym.st_name;
         if (strcmp(sname, ctx->sym_name) == 0) {
             ctx->result = (void*)(info->dlpi_addr + sym.st_value);
@@ -286,7 +270,8 @@ int main() {
     int n2 = fn(buf2, "hello-%s", "world");
     const char* expect2 = "hello-world";
     bool ok2 = (n2 == (int)__builtin_strlen(expect2)) && strcmp(buf2, expect2) == 0;
-    printf("  fn(buf, \"hello-%%s\", \"world\")          →  \"%s\": %s\n\n", buf2, ok2 ? "PASS" : "FAIL");
+    printf("  fn(buf, \"hello-%%s\", \"world\")          →  \"%s\": %s\n\n", buf2,
+           ok2 ? "PASS" : "FAIL");
     if (!ok2) {
         fprintf(stderr, "FAIL: sprintf result wrong on second call\n");
         return 1;
@@ -295,4 +280,3 @@ int main() {
     printf("PASS: find-symbol\n");
     return 0;
 }
-

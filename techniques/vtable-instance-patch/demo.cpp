@@ -69,7 +69,7 @@ static void set_vptr(void* obj, void** vt) {
 // Copy a vtable, including the two-word Itanium ABI prefix at vptr[-2..−1].
 // (offset-to-top and RTTI pointer)  Returns a pointer to slot 0 of the copy
 // (i.e. the value that should be stored in the vptr field).
-static constexpr int ABI_PREFIX = 2;  // words before slot 0
+static constexpr int ABI_PREFIX = 2; // words before slot 0
 static constexpr int VTABLE_SLOTS = 8;
 
 static void** clone_vtable(void** src) {
@@ -95,7 +95,8 @@ static void** clone_vtable(void** src) {
 
 int main() {
     printf("=== vtable-instance-patch demo ===\n");
-    printf("Goal: redirect ONE Dog (fido) by giving it a private vtable copy, leaving rex alone.\n\n");
+    printf(
+        "Goal: redirect ONE Dog (fido) by giving it a private vtable copy, leaving rex alone.\n\n");
 
     Dog fido, rex;
     // Call through base pointers to prevent compiler devirtualization.
