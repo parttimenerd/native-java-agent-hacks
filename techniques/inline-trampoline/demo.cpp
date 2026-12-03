@@ -241,7 +241,9 @@ static bool install_trampoline() {
 
     // Write the hook trampoline.
     write_trampoline(fn, reinterpret_cast<void*>(hook_add));
-    fprintf(stderr, "DBG wrote trampoline fn=%p hook=%p\n", (void*)fn, (void*)hook_add);
+    uint8_t* hook = reinterpret_cast<uint8_t*>(hook_add);
+    fprintf(stderr, "DBG wrote trampoline fn=%p hook=%p hook_first4=%02x %02x %02x %02x\n",
+            (void*)fn, (void*)hook, hook[0], hook[1], hook[2], hook[3]);
 
     // Restore to RX.
     int r2 = mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_EXEC);
@@ -499,6 +501,7 @@ int main() {
     // call above with the one below: without volatility, -O1 computes add(3,4)
     // once before the patch and reuses the result here.
     volatile int va = 3, vb = 4;
+    fprintf(stderr, "DBG about to call patched add(va,vb)\n");
     int r1 = add(va, vb);
     printf("  add(3, 4) = %d  (expect 1007)\n\n", r1);
 
