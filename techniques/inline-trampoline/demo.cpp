@@ -61,6 +61,7 @@
  *   from hook_add via g_original_via_bounce is IBT-safe.
  */
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -225,8 +226,12 @@ static bool install_trampoline() {
 
     // Make the function page writable (W only, not X — W^X safe).
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE) !=
-        0) {
+    fprintf(stderr, "DBG fn_page=%p page_size=%ld\n", (void*)page, page_size);
+    // Only mprotect the single page containing fn — not 2 pages, to avoid
+    // accidentally covering an adjacent mapped region with wrong permissions.
+    int r = mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_WRITE);
+    fprintf(stderr, "DBG mprotect fn RW returned %d errno=%d\n", r, errno);
+    if (r != 0) {
         perror("mprotect fn RW");
         return false;
     }
@@ -237,8 +242,9 @@ static bool install_trampoline() {
     fprintf(stderr, "DBG wrote trampoline fn=%p hook=%p\n", (void*)fn, (void*)hook_add);
 
     // Restore to RX.
-    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC) !=
-        0) {
+    int r2 = mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_EXEC);
+    fprintf(stderr, "DBG mprotect fn RX returned %d errno=%d\n", r2, errno);
+    if (r2 != 0) {
         perror("mprotect fn RX");
         return false;
     }
@@ -250,9 +256,9 @@ static void revert_trampoline() {
     uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_WRITE);
     std::memcpy(fn, g_displaced, DISPLACED_SIZE);
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_EXEC);
     if (g_bounce) {
         munmap(g_bounce, (size_t)page_size);
         g_bounce = nullptr;
