@@ -32,10 +32,17 @@
  *   Crucially, the remapped page carries max-protection RWX, so a subsequent
  *   revert can write it with ordinary vm_protect(RWX) + memcpy.
  *
- *   AArch64 trampoline (12 bytes):
+ *   AArch64 trampoline (16 bytes):
  *     ldr x9, [pc, +8]   ; load target from literal pool (8 bytes below)
  *     br  x9             ; jump to hook
  *     .quad  <hook_addr> ; literal pool
+ *
+ * On Linux (x86_64 and aarch64):
+ *
+ *   W^X-enforcing kernels (Ubuntu 26+) reject mmap/mprotect with both
+ *   PROT_WRITE and PROT_EXEC set simultaneously.  We use separate transitions:
+ *     1. Bounce stub: map RW, write, then mprotect RX (never W+X).
+ *     2. Function page: mprotect RW (not X), write, then mprotect RX (not W).
  */
 
 #include <cstdint>
@@ -54,15 +61,20 @@
 
 // ── Target function ───────────────────────────────────────────────────────────
 
-// noinline ensures the trampoline is not bypassed by inlining.
-// optnone (Clang) / optimize("O0") (GCC) prevents the compiler from collapsing
-// the function body to fewer than TRAMPOLINE_SIZE bytes, which would cause
-// the trampoline write to overflow into adjacent code.
-#ifdef __clang__
+// noinline + optnone/optimize("O0") keeps the compiler from shrinking this
+// below TRAMPOLINE_SIZE bytes.  The asm nop sled gives a hard lower bound:
+// each x86_64 nop is 1 byte; 16 nops guarantee ≥ 16 bytes regardless of
+// compiler version.  On aarch64 each nop is 4 bytes; 4 nops = 16 bytes.
 // NOLINTNEXTLINE(clang-diagnostic-unknown-attributes)
+#ifdef __clang__
 static int __attribute__((noinline, optnone)) add(int a, int b) {
 #else
 static int __attribute__((noinline, optimize("O0"))) add(int a, int b) {
+#endif
+#if defined(__x86_64__)
+    asm volatile("nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("nop;nop;nop;nop" ::: "memory");
 #endif
     volatile int r = a + b;
     return r;
@@ -104,37 +116,42 @@ static void write_trampoline(uint8_t* dst, void* target) {
 
 static bool install_trampoline() {
     uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
-
-    // Allocate a bounce stub page.
     long page_size = sysconf(_SC_PAGESIZE);
+
+    // Allocate a bounce stub page (RW first; flip to RX after writing).
+    // Never map W+X simultaneously — W^X-enforcing kernels (Ubuntu 26+) reject it.
     g_bounce = reinterpret_cast<uint8_t*>(mmap(nullptr, (size_t)page_size,
-                                               PROT_READ | PROT_WRITE | PROT_EXEC,
+                                               PROT_READ | PROT_WRITE,
                                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     if (g_bounce == MAP_FAILED) {
         perror("mmap bounce");
         return false;
     }
 
-    // Copy displaced bytes to bounce stub.
+    // Copy displaced bytes to bounce stub and write jump-back trampoline.
     std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
     std::memcpy(g_bounce, g_displaced, TRAMPOLINE_SIZE);
-
-    // Append a jump-back trampoline in the bounce stub (after displaced bytes).
     write_trampoline(g_bounce + TRAMPOLINE_SIZE, fn + TRAMPOLINE_SIZE);
+
+    // Flip bounce to RX (write phase done; never W+X).
+    if (mprotect(g_bounce, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
+        perror("mprotect bounce RX");
+        return false;
+    }
     g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
 
-    // Make the original function's page writable.
+    // Make the function page writable (W only, not X — W^X safe).
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
     if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
-                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        perror("mprotect");
+                 PROT_READ | PROT_WRITE) != 0) {
+        perror("mprotect fn RW");
         return false;
     }
 
-    // Write the hook trampoline into the original function.
+    // Write the hook trampoline.
     write_trampoline(fn, reinterpret_cast<void*>(hook_add));
 
-    // Restore to rx.
+    // Restore to RX.
     mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     return true;
 }
@@ -143,8 +160,7 @@ static void revert_trampoline() {
     uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
-             PROT_READ | PROT_WRITE | PROT_EXEC);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE);
     std::memcpy(fn, g_displaced, TRAMPOLINE_SIZE);
     mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     if (g_bounce) {
@@ -303,32 +319,39 @@ static bool install_trampoline() {
     uint8_t* fn   = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
 
-    // Allocate RWX bounce page.
+    // Allocate bounce stub as RW; flip to RX after writing (W^X safe).
     g_bounce = reinterpret_cast<uint8_t*>(
-        mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+        mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     if (g_bounce == MAP_FAILED) { perror("mmap bounce"); return false; }
 
     std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
     std::memcpy(g_bounce, g_displaced, TRAMPOLINE_SIZE);
     write_trampoline(g_bounce + TRAMPOLINE_SIZE, fn + TRAMPOLINE_SIZE);
+
+    // Flip bounce to RX before it is called.
+    if (mprotect(g_bounce, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
+        perror("mprotect bounce RX");
+        return false;
+    }
     __builtin___clear_cache(reinterpret_cast<char*>(g_bounce),
                             reinterpret_cast<char*>(g_bounce) + TRAMPOLINE_SIZE * 2);
     g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
 
+    // Make the function page W-only (not X — W^X safe), write, flip back to RX.
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
     if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
-                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        perror("mprotect");
+                 PROT_READ | PROT_WRITE) != 0) {
+        perror("mprotect fn RW");
         return false;
     }
 
     uint8_t tramp[TRAMPOLINE_SIZE];
     write_trampoline(tramp, reinterpret_cast<void*>(hook_add));
     std::memcpy(fn, tramp, TRAMPOLINE_SIZE);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     __builtin___clear_cache(reinterpret_cast<char*>(fn),
                             reinterpret_cast<char*>(fn) + TRAMPOLINE_SIZE);
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     return true;
 }
 
@@ -336,12 +359,11 @@ static void revert_trampoline() {
     uint8_t* fn   = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
-             PROT_READ | PROT_WRITE | PROT_EXEC);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_WRITE);
     std::memcpy(fn, g_displaced, TRAMPOLINE_SIZE);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     __builtin___clear_cache(reinterpret_cast<char*>(fn),
                             reinterpret_cast<char*>(fn) + TRAMPOLINE_SIZE);
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     if (g_bounce) { munmap(g_bounce, (size_t)page_size); g_bounce = nullptr; }
 }
 
