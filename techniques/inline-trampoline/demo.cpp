@@ -54,7 +54,9 @@
  *        of a function, no endbr64).  An indirect "jmp rax" there would fault.
  *        We use a DIRECT relative jmp (e9 <rel32>) instead — direct branches
  *        bypass IBT entirely.  To keep the offset within int32_t range the bounce
- *        page is mapped with MAP_32BIT so it stays in the low 2 GB.
+ *        page is allocated within ±2 GB of add() via a nearest-page scan using
+ *        MAP_FIXED_NOREPLACE (PIE binaries load above 4 GB on Ubuntu 26+, so
+ *        MAP_32BIT does not help).
  *   The bounce stub also carries a leading endbr64 so that the indirect "call"
  *   from hook_add via g_original_via_bounce is IBT-safe.
  */
@@ -141,7 +143,7 @@ static void write_trampoline(uint8_t* dst, void* target) {
 // Write an IBT-safe bounce stub at g_bounce[0..BOUNCE_SIZE-1].
 // Layout: endbr64 | displaced bytes | jmp rel32 back to add+TRAMPOLINE_SIZE.
 // Using a direct (relative) jmp bypasses IBT so we can land in the middle of add().
-// MAP_32BIT keeps the stub within 2 GB of add() so the rel32 offset fits.
+// The bounce page must be allocated within ±2 GB of add() (see alloc_near).
 static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, uint8_t* fn_resume) {
     // endbr64 — required IBT landing pad for the indirect call from hook_add.
     static const uint8_t endbr64[] = {0xf3, 0x0f, 0x1e, 0xfa};
@@ -161,22 +163,32 @@ static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, uint8_t
     std::memcpy(jmp_insn + 1, &rel, 4);
 }
 
+// Find a free page within ±2 GB of `near` using MAP_FIXED_NOREPLACE.
+// Scans outward in page_size steps from `near` until one sticks.
+// Returns MAP_FAILED if none found within the 2 GB window.
+static uint8_t* alloc_near(uint8_t* near, long page_size) {
+    static constexpr int64_t MAX_DELTA = (int64_t)1 << 31; // 2 GB
+    for (int64_t delta = page_size; delta < MAX_DELTA; delta += page_size) {
+        for (int sign = -1; sign <= 1; sign += 2) {
+            uintptr_t hint = (uintptr_t)near + (uintptr_t)(delta * sign);
+            hint &= ~(uintptr_t)(page_size - 1); // page-align
+            void* p = mmap(reinterpret_cast<void*>(hint), (size_t)page_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (p != MAP_FAILED) return reinterpret_cast<uint8_t*>(p);
+        }
+    }
+    return reinterpret_cast<uint8_t*>(MAP_FAILED);
+}
+
 static bool install_trampoline() {
     uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
 
     // Allocate bounce stub page RW first (W^X safe), flip to RX after writing.
-    // MAP_32BIT keeps stub in low 2 GB so the direct rel32 jmp-back fits.
-    g_bounce = reinterpret_cast<uint8_t*>(mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE,
-                                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
-    if (g_bounce == MAP_FAILED) {
-        // Fall back to unrestricted mmap on systems without MAP_32BIT.
-        g_bounce =
-            reinterpret_cast<uint8_t*>(mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE,
-                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    }
-    if (g_bounce == MAP_FAILED) {
-        perror("mmap bounce");
+    // Must be within ±2 GB of add() so the direct rel32 jmp-back fits.
+    g_bounce = alloc_near(fn, page_size);
+    if (g_bounce == reinterpret_cast<uint8_t*>(MAP_FAILED)) {
+        fprintf(stderr, "inline-trampoline: could not find a free page near add()\n");
         return false;
     }
 
@@ -189,9 +201,9 @@ static bool install_trampoline() {
         perror("mprotect bounce RX");
         return false;
     }
-    // g_original_via_bounce points to g_bounce+ENDBR64_SIZE so callers skip the
-    // endbr64 prefix when calling as a normal function (ABI: first real instruction).
-    // Actually for a direct C function call, endbr64 is a valid NOP — point to start.
+    // g_original_via_bounce points to g_bounce[0] which starts with endbr64 (a NOP),
+    // then the displaced bytes of add(). Calling it executes the original function body
+    // then jumps back to add()+TRAMPOLINE_SIZE to resume normally.
     g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
 
     // Make the function page writable (W only, not X — W^X safe).
