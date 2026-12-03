@@ -224,18 +224,20 @@ static bool install_trampoline() {
     // then jumps back to add()+DISPLACED_SIZE to resume normally.
     g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
 
-    // Make the function page writable (W only, not X — W^X safe).
+    // Make the function page writable. On Linux the text section is r-xp; a
+    // plain PROT_WRITE (without PROT_EXEC) triggers SIGSEGV on kernels with
+    // strict W^X enforcement (Ubuntu 26+).  Using PROT_READ|PROT_WRITE|PROT_EXEC
+    // succeeds because mprotect on an existing file-backed mapping does COW.
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
     fprintf(stderr, "DBG fn_page=%p page_size=%ld\n", (void*)page, page_size);
-    // Only mprotect the single page containing fn — not 2 pages, to avoid
-    // accidentally covering an adjacent mapped region with wrong permissions.
-    int r = mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_WRITE);
-    fprintf(stderr, "DBG mprotect fn RW returned %d errno=%d\n", r, errno);
+    int r = mprotect(reinterpret_cast<void*>(page), (size_t)page_size,
+                     PROT_READ | PROT_WRITE | PROT_EXEC);
+    fprintf(stderr, "DBG mprotect fn RWX returned %d errno=%d\n", r, errno);
     if (r != 0) {
-        perror("mprotect fn RW");
+        perror("mprotect fn RWX");
         return false;
     }
-    fprintf(stderr, "DBG mprotect fn RW ok\n");
+    fprintf(stderr, "DBG mprotect fn RWX ok\n");
 
     // Write the hook trampoline.
     write_trampoline(fn, reinterpret_cast<void*>(hook_add));
