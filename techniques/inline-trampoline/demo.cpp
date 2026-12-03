@@ -194,7 +194,13 @@ static bool install_trampoline() {
 
     // Build the IBT-safe bounce stub.
     std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
+    fprintf(stderr, "DBG add=%p first12=", (void*)fn);
+    for (int i = 0; i < TRAMPOLINE_SIZE; ++i)
+        fprintf(stderr, "%02x ", g_displaced[i]);
+    fprintf(stderr, "\n");
     write_bounce_stub(g_bounce, g_displaced, fn + TRAMPOLINE_SIZE);
+    fprintf(stderr, "DBG bounce=%p delta=%td\n", (void*)g_bounce,
+            (fn + TRAMPOLINE_SIZE) - (g_bounce + ENDBR64_SIZE + TRAMPOLINE_SIZE + RELJMP_SIZE));
 
     // Flip bounce to RX (write phase done; never W+X).
     if (mprotect(g_bounce, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
@@ -218,7 +224,11 @@ static bool install_trampoline() {
     write_trampoline(fn, reinterpret_cast<void*>(hook_add));
 
     // Restore to RX.
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
+    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC) !=
+        0) {
+        perror("mprotect fn RX");
+        return false;
+    }
     return true;
 }
 
