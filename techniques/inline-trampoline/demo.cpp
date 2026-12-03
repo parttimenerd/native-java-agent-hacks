@@ -201,6 +201,10 @@ static bool install_trampoline() {
 
     // Build the IBT-safe bounce stub.
     std::memcpy(g_displaced, fn, DISPLACED_SIZE);
+    fprintf(stderr, "DBG add=%p first%d=", (void*)fn, DISPLACED_SIZE);
+    for (int i = 0; i < DISPLACED_SIZE; ++i)
+        fprintf(stderr, "%02x ", g_displaced[i]);
+    fprintf(stderr, "\n");
     write_bounce_stub(g_bounce, g_displaced, fn + DISPLACED_SIZE);
 
     // Flip bounce to RX (write phase done; never W+X).
@@ -458,11 +462,14 @@ static void revert_trampoline() {
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
+    fprintf(stderr, "DBG main start\n");
     printf("=== inline-trampoline demo ===\n");
     printf("Goal: overwrite the first bytes of add() with a jump — all callers hit the hook.\n\n");
 
     printf("Before patch:\n");
+    fprintf(stderr, "DBG before add(3,4)\n");
     printf("  add(3, 4) = %d  (expect 7)\n\n", add(3, 4));
+    fprintf(stderr, "DBG after add(3,4)\n");
 
     if (!install_trampoline()) {
         fprintf(stderr, "FAIL: could not install trampoline\n");
