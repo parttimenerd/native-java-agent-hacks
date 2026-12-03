@@ -39,10 +39,10 @@
  *
  * On Linux (x86_64 and aarch64):
  *
- *   W^X-enforcing kernels (Ubuntu 26+) reject mmap/mprotect with both
- *   PROT_WRITE and PROT_EXEC set simultaneously.  We use separate transitions:
- *     1. Bounce stub: map RW, write, then mprotect RX (never W+X).
- *     2. Function page: mprotect RW (not X), write, then mprotect RX (not W).
+ *   W^X enforcement: both install and revert use PROT_READ|PROT_WRITE|PROT_EXEC
+ *   (not PROT_READ|PROT_WRITE alone) because Ubuntu 26+ kernels reject removing
+ *   the executable bit from a currently-executable page via mprotect.  Using RWX
+ *   triggers COW page promotion instead.
  *
  *   CET/IBT (Intel Control-flow Enforcement Technology): Ubuntu 26+ enforces
  *   IBT by default.  Every indirect-call/jump TARGET must carry endbr64.
@@ -61,7 +61,6 @@
  *   from hook_add via g_original_via_bounce is IBT-safe.
  */
 
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -107,40 +106,39 @@ static int g_hook_calls = 0;
 
 // GCC with -fcf-protection=full prepends endbr64 (4 bytes) to every function.
 // The prologue that follows is: push rbp (1) + mov rbp,rsp (3) + two parameter
-// stores at [rbp-20] and [rbp-24] (3 bytes each) = 10 bytes.  Total with endbr64:
-// 14 bytes of complete instructions.  The movabs+jmp trampoline is only 12 bytes,
-// so we write it at fn+0 through fn+11 and displace all 14 leading bytes to the
-// bounce stub so the bounce can re-execute them and jump back to fn+14.
+// stores at [rbp-20] and [rbp-24] (3 bytes each) = 10 bytes.  With endbr64:
+// 14 bytes; without: 10 bytes.
+//
+// The movabs+jmp trampoline is 12 bytes.  We must displace at least 12 bytes of
+// COMPLETE instructions so the bounce stub can re-execute them and jump back
+// past the trampoline.  DISPLACED_SIZE is set at runtime: 14 when endbr64 is
+// present (complete), 12 otherwise (10 prologue + 2 nops from the sled).
 static constexpr int TRAMPOLINE_SIZE = 12; // movabs rax (10) + jmp rax (2) written at fn+0
-static constexpr int DISPLACED_SIZE = 14;  // complete instructions covering fn+0..fn+13
+static constexpr int MAX_DISPLACED_SIZE = 14;
 
 // Bounce stub layout (IBT-safe, W^X-safe):
-//   [0..3]:    endbr64 (f3 0f 1e fa)       — IBT landing pad for indirect call
-//   [4..17]:   14 displaced bytes from add() — original function prologue (complete)
-//   [18..22]:  jmp <rel32>                   — direct jump back to add+14 (bypasses IBT)
-//   Total: 23 bytes.
+//   [0..3]:       endbr64 (f3 0f 1e fa)         — IBT landing pad for indirect call
+//   [4..4+D-1]:   D displaced bytes from add()   — original function prologue (complete)
+//   [4+D..4+D+4]: jmp <rel32>                    — direct jump back to add+D (bypasses IBT)
+// D = g_displaced_size (14 or 12 depending on prologue).
 static constexpr int ENDBR64_SIZE = 4;
 static constexpr int RELJMP_SIZE = 5;
-static constexpr int BOUNCE_SIZE = ENDBR64_SIZE + DISPLACED_SIZE + RELJMP_SIZE;
 
-static uint8_t g_displaced[DISPLACED_SIZE];
+static int g_displaced_size = MAX_DISPLACED_SIZE;
+static uint8_t g_displaced[MAX_DISPLACED_SIZE];
 static uint8_t* g_bounce = nullptr;
 
 using add_fn = int (*)(int, int);
 static add_fn g_original_via_bounce = nullptr;
 
 static int hook_add(int a, int b) {
-    fprintf(stderr, "DBG hook_add entered a=%d b=%d\n", a, b);
     ++g_hook_calls;
     printf("  [HOOK x86_64] intercepted add(%d, %d)\n", a, b);
-    fprintf(stderr, "DBG hook_add calling bounce=%p\n", (void*)g_original_via_bounce);
     int real = g_original_via_bounce(a, b);
-    fprintf(stderr, "DBG hook_add bounce returned %d\n", real);
     return real + 1000;
 }
 
 // Write a movabs rax + jmp rax trampoline at dst pointing to target.
-// Used to overwrite the first bytes of add() with a jump to hook_add.
 // (Indirect jmp is fine here: hook_add has endbr64 from default -fcf-protection.)
 static void write_trampoline(uint8_t* dst, void* target) {
     uintptr_t addr = reinterpret_cast<uintptr_t>(target);
@@ -151,22 +149,19 @@ static void write_trampoline(uint8_t* dst, void* target) {
     dst[11] = 0xE0; // jmp rax
 }
 
-// Write an IBT-safe bounce stub at g_bounce[0..BOUNCE_SIZE-1].
-// Layout: endbr64 | DISPLACED_SIZE displaced bytes | jmp rel32 back to add+DISPLACED_SIZE.
-// Using a direct (relative) jmp bypasses IBT so we can land in the middle of add().
-// The bounce page must be allocated within ±2 GB of add() (see alloc_near).
-static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, uint8_t* fn_resume) {
-    // endbr64 — required IBT landing pad for the indirect call from hook_add.
+// Write an IBT-safe bounce stub.
+// Layout: endbr64 | dsz displaced bytes | jmp rel32 back to add+dsz.
+// Direct (relative) jmp bypasses IBT so we can land in the middle of add().
+// The bounce page must be within ±2 GB of add() so the rel32 fits.
+static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, int dsz,
+                              uint8_t* fn_resume) {
     static const uint8_t endbr64[] = {0xf3, 0x0f, 0x1e, 0xfa};
     std::memcpy(bounce, endbr64, ENDBR64_SIZE);
-    // Displaced original bytes.
-    std::memcpy(bounce + ENDBR64_SIZE, displaced, DISPLACED_SIZE);
-    // Direct relative jmp back to add+DISPLACED_SIZE (bypasses IBT).
-    uint8_t* jmp_insn = bounce + ENDBR64_SIZE + DISPLACED_SIZE;
+    std::memcpy(bounce + ENDBR64_SIZE, displaced, dsz);
+    uint8_t* jmp_insn = bounce + ENDBR64_SIZE + dsz;
     int64_t delta = fn_resume - (jmp_insn + RELJMP_SIZE);
     if (delta < INT32_MIN || delta > INT32_MAX) {
-        fprintf(stderr,
-                "inline-trampoline: bounce stub too far from add() — increase MAP_32BIT range\n");
+        fprintf(stderr, "inline-trampoline: bounce stub too far from add()\n");
         return;
     }
     int32_t rel = static_cast<int32_t>(delta);
@@ -175,8 +170,6 @@ static void write_bounce_stub(uint8_t* bounce, const uint8_t* displaced, uint8_t
 }
 
 // Find a free page within ±2 GB of `near` using MAP_FIXED_NOREPLACE.
-// Scans outward in page_size steps from `near` until one sticks.
-// Returns MAP_FAILED if none found within the 2 GB window.
 static uint8_t* alloc_near(uint8_t* near, long page_size) {
     static constexpr int64_t MAX_DELTA = (int64_t)1 << 31; // 2 GB
     for (int64_t delta = page_size; delta < MAX_DELTA; delta += page_size) {
@@ -195,6 +188,11 @@ static bool install_trampoline() {
     uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
 
+    // Determine displaced size at runtime: 14 bytes if endbr64 is present (covers
+    // the entire prologue cleanly), 12 bytes otherwise (10-byte prologue + 2 nops).
+    bool has_endbr = (fn[0] == 0xf3 && fn[1] == 0x0f && fn[2] == 0x1e && fn[3] == 0xfa);
+    g_displaced_size = has_endbr ? 14 : 12;
+
     // Allocate bounce stub page RW first (W^X safe), flip to RX after writing.
     // Must be within ±2 GB of add() so the direct rel32 jmp-back fits.
     g_bounce = alloc_near(fn, page_size);
@@ -203,28 +201,13 @@ static bool install_trampoline() {
         return false;
     }
 
-    // Build the IBT-safe bounce stub.
-    std::memcpy(g_displaced, fn, DISPLACED_SIZE);
-    fprintf(stderr, "DBG add=%p first%d=", (void*)fn, DISPLACED_SIZE);
-    for (int i = 0; i < DISPLACED_SIZE; ++i)
-        fprintf(stderr, "%02x ", g_displaced[i]);
-    fprintf(stderr, "\n");
-    write_bounce_stub(g_bounce, g_displaced, fn + DISPLACED_SIZE);
-    fprintf(stderr, "DBG bounce=%p delta=%td bounce_bytes=", (void*)g_bounce,
-            (fn + DISPLACED_SIZE) - (g_bounce + ENDBR64_SIZE + DISPLACED_SIZE + RELJMP_SIZE));
-    for (int i = 0; i < BOUNCE_SIZE; ++i)
-        fprintf(stderr, "%02x ", g_bounce[i]);
-    fprintf(stderr, "\n");
-
-    // Flip bounce to RX (write phase done; never W+X).
+    // Build the IBT-safe bounce stub (written to RW page, then flipped to RX).
+    std::memcpy(g_displaced, fn, g_displaced_size);
+    write_bounce_stub(g_bounce, g_displaced, g_displaced_size, fn + g_displaced_size);
     if (mprotect(g_bounce, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
         perror("mprotect bounce RX");
         return false;
     }
-    fprintf(stderr, "DBG mprotect bounce RX ok\n");
-    // g_original_via_bounce points to g_bounce[0] which starts with endbr64 (a NOP),
-    // then the displaced bytes of add(). Calling it executes the original function body
-    // then jumps back to add()+DISPLACED_SIZE to resume normally.
     g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
 
     // Make the function page writable. On Linux the text section is r-xp; a
@@ -232,30 +215,16 @@ static bool install_trampoline() {
     // strict W^X enforcement (Ubuntu 26+).  Using PROT_READ|PROT_WRITE|PROT_EXEC
     // succeeds because mprotect on an existing file-backed mapping does COW.
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    fprintf(stderr, "DBG fn_page=%p page_size=%ld\n", (void*)page, page_size);
-    int r = mprotect(reinterpret_cast<void*>(page), (size_t)page_size,
-                     PROT_READ | PROT_WRITE | PROT_EXEC);
-    fprintf(stderr, "DBG mprotect fn RWX returned %d errno=%d\n", r, errno);
-    if (r != 0) {
+    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         perror("mprotect fn RWX");
         return false;
     }
-    fprintf(stderr, "DBG mprotect fn RWX ok\n");
-
-    // Write the hook trampoline.
     write_trampoline(fn, reinterpret_cast<void*>(hook_add));
-    uint8_t* hook = reinterpret_cast<uint8_t*>(hook_add);
-    fprintf(stderr, "DBG wrote trampoline fn=%p hook=%p hook_first4=%02x %02x %02x %02x\n",
-            (void*)fn, (void*)hook, hook[0], hook[1], hook[2], hook[3]);
-
-    // Restore to RX.
-    int r2 = mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_EXEC);
-    fprintf(stderr, "DBG mprotect fn RX returned %d errno=%d\n", r2, errno);
-    if (r2 != 0) {
+    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
         perror("mprotect fn RX");
         return false;
     }
-    fprintf(stderr, "DBG mprotect fn RX ok — returning true\n");
     return true;
 }
 
@@ -263,8 +232,10 @@ static void revert_trampoline() {
     uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
     long page_size = sysconf(_SC_PAGESIZE);
     uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
-    mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_WRITE);
-    std::memcpy(fn, g_displaced, DISPLACED_SIZE);
+    // Use RWX (not RW) to satisfy W^X enforcement on Ubuntu 26+:
+    // removing the executable bit from a currently-executable page is rejected.
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
+    std::memcpy(fn, g_displaced, g_displaced_size);
     mprotect(reinterpret_cast<void*>(page), (size_t)page_size, PROT_READ | PROT_EXEC);
     if (g_bounce) {
         munmap(g_bounce, (size_t)page_size);
@@ -484,27 +455,22 @@ static void revert_trampoline() {
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
-    fprintf(stderr, "DBG main start\n");
     printf("=== inline-trampoline demo ===\n");
     printf("Goal: overwrite the first bytes of add() with a jump — all callers hit the hook.\n\n");
 
     printf("Before patch:\n");
-    fprintf(stderr, "DBG before add(3,4)\n");
     printf("  add(3, 4) = %d  (expect 7)\n\n", add(3, 4));
-    fprintf(stderr, "DBG after add(3,4)\n");
 
     if (!install_trampoline()) {
         fprintf(stderr, "FAIL: could not install trampoline\n");
         return 1;
     }
-    fprintf(stderr, "DBG install_trampoline returned true\n");
 
     printf("After patch:\n");
     // Use volatile inputs to prevent the compiler from CSE-ing the add(3,4)
     // call above with the one below: without volatility, -O1 computes add(3,4)
     // once before the patch and reuses the result here.
     volatile int va = 3, vb = 4;
-    fprintf(stderr, "DBG about to call patched add(va,vb)\n");
     int r1 = add(va, vb);
     printf("  add(3, 4) = %d  (expect 1007)\n\n", r1);
 
