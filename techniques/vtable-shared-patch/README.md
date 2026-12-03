@@ -6,34 +6,36 @@ Standalone C++ demo of shared vtable patching — the technique behind
 ## What it demonstrates
 
 Every C++ object whose class has virtual functions stores a hidden `vptr` pointing
-at the class's shared vtable (a table of function pointers). Overwriting a slot in
-that shared table redirects every live instance through the new function instantly,
-without touching any object.
+at the class's shared vtable (a table of function pointers). Writing one slot in
+that table redirects every live instance through the new function pointer, without
+touching any object.
 
 ```
 Before patch:
-  Dog vtable (shared by fido and rex)
+  Dog vtable (one copy, shared by fido and rex)
   slot 0: &Dog::speak ──► "Woof!"
 
-After patch:
+After write:
   slot 0: &hook_speak ──► "[HOOK] intercepted … → Woof!"
 
 After revert:
   slot 0: &Dog::speak ──► "Woof!"
 ```
 
-Both `fido` and `rex` are affected by the patch, then restored.
+Both `fido` and `rex` are affected. Their `vptr` fields are never touched.
 
 ## Platform notes
 
-**Linux:** vtables live in `.data.rel.ro` (a private, read-only file mapping).
-Making the page writable requires `mprotect(PROT_READ|PROT_WRITE|PROT_EXEC)` to
-trigger a copy-on-write page promotion.
+**Linux:** vtables live in `.data.rel.ro` (a read-only file mapping).
+`mprotect(PROT_WRITE)` triggers a copy-on-write page promotion so the write
+goes to a private anonymous page at the same virtual address. Object vptrs
+are never touched.
 
-**macOS:** the kernel's Page Protection Layer (PPL) rejects `mprotect(PROT_WRITE)`
-on compiled vtable pages. This demo clones the vtable into a heap-allocated
-`MAP_ANONYMOUS` page instead — the same approach used for private per-object
-copies in production agents.
+**macOS:** vtables land in `__DATA_CONST __const`. POSIX `mprotect(PROT_WRITE)`
+is rejected by the Page Protection Layer (PPL / `EACCES`), but the Mach
+`vm_protect()` call bypasses PPL for `__DATA_CONST` and succeeds — the same
+approach used by `hp::VtablePatch` in the JVM agents. Object vptrs are never
+touched.
 
 ## Build & run
 

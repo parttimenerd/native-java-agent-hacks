@@ -2,10 +2,9 @@
  * inline-trampoline — demonstrate patching a non-virtual function's machine
  * code in place so all callers are silently redirected.
  *
- * Technique: overwrite the first bytes of the target function with a 12-byte
- * "movabs rax, <addr> ; jmp rax" sequence that jumps to a hook.  The hook
- * saves a copy of the displaced bytes, calls the original logic via a bounce
- * stub if needed, then returns its own result.
+ * Technique: overwrite the first bytes of the target function with a trampoline
+ * that jumps to a hook.  The hook saves a copy of the displaced bytes, calls
+ * the original logic via a bounce stub, then returns its own result.
  *
  * Layout on x86_64:
  *
@@ -16,9 +15,27 @@
  *   │  ...rest of add...  │           └───────────────────────────────┘
  *   └─────────────────────┘
  *
- * On aarch64 (macOS): inline patching of system-mapped code is blocked by PPL
- * (Page Protection Layer).  We demonstrate the same logical concept using a
- * function-pointer swap instead — same observable behaviour, different mechanism.
+ * On aarch64 macOS (Apple Silicon):
+ *
+ *   The naive mprotect approach fails — __TEXT pages have maximum protection
+ *   R-X, so vm_protect(RWX) returns KERN_INVALID_ARGUMENT.  Instead we use a
+ *   COW-remap (copy-on-write) approach matching hotpatch.h's
+ *   patch_text_bytes_macos():
+ *
+ *     1. vm_allocate a fresh RW page as a scratch buffer
+ *     2. Copy the original code page into it
+ *     3. Apply the trampoline bytes to the scratch copy
+ *     4. vm_protect(RX) the scratch copy
+ *     5. vm_remap(OVERWRITE) it back over the original page address
+ *
+ *   After the remap the page at the original address contains our patch.
+ *   Crucially, the remapped page carries max-protection RWX, so a subsequent
+ *   revert can write it with ordinary vm_protect(RWX) + memcpy.
+ *
+ *   AArch64 trampoline (12 bytes):
+ *     ldr x9, [pc, +8]   ; load target from literal pool (8 bytes below)
+ *     br  x9             ; jump to hook
+ *     .quad  <hook_addr> ; literal pool
  */
 
 #include <cstdint>
@@ -30,11 +47,20 @@
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <libkern/OSCacheControl.h>
+#endif
+
 // ── Target function ───────────────────────────────────────────────────────────
 
-// Marked noinline so the compiler gives it a real function body to patch.
-static int __attribute__((noinline)) add(int a, int b) {
-    return a + b;
+// Marked noinline and optnone so the compiler generates a full frame with
+// enough instructions to fit the in-place trampoline (≥ 16 bytes on aarch64,
+// ≥ 12 bytes on x86_64).
+// NOLINTNEXTLINE(clang-diagnostic-unknown-attributes)
+static int __attribute__((noinline, optnone)) add(int a, int b) {
+    volatile int r = a + b;
+    return r;
 }
 
 // ── Hook ──────────────────────────────────────────────────────────────────────
@@ -122,44 +148,209 @@ static void revert_trampoline() {
     }
 }
 
-#else // aarch64 or other: function-pointer swap demo
+#elif defined(__aarch64__)
 
-// ── aarch64 / other: function-pointer swap (concept demo) ────────────────────
+// ── aarch64: true inline trampoline via COW remap (macOS) or mprotect (Linux) ─
 //
-// PPL on Apple Silicon blocks in-place patching of code pages not owned by the
-// process.  Instead we show the same observable result using an indirection
-// pointer — the same idea, just the "patch" is a pointer in data rather than
-// bytes in code.
+// AArch64 trampoline: 16 bytes
+//   ldr x9, [pc, +8]   ; 0x58000049 — load 8-byte literal 8 bytes ahead
+//   br  x9             ; 0xD61F0120 — branch to x9
+//   .quad <hook_addr>  ; literal pool (8 bytes)
+//
+// 16 bytes: 4 (ldr) + 4 (br) + 8 (literal pool).  With optnone the target
+// function generates a full frame (sub sp / stp ...) which is ≥ 16 bytes.
 
+static constexpr int TRAMPOLINE_SIZE = 16;
+
+static uint8_t g_displaced[TRAMPOLINE_SIZE];
+
+#ifdef __APPLE__
+
+// Bounce page allocated with vm_allocate (Mach), sealed to RX.
+static vm_address_t g_bounce_vm = 0;
 using add_fn = int (*)(int, int);
-static add_fn g_add_ptr = &add;
+static add_fn g_original_via_bounce = nullptr;
 
-static int hook_add_impl(int a, int b) {
+// Write a 16-byte aarch64 trampoline at dst.
+static void write_trampoline(uint8_t* dst, void* target) {
+    uint32_t ldr_x9 = 0x58000049; // ldr x9, [pc, +8]
+    uint32_t br_x9  = 0xD61F0120; // br x9
+    uint64_t addr   = reinterpret_cast<uint64_t>(target);
+    std::memcpy(dst + 0, &ldr_x9, 4);
+    std::memcpy(dst + 4, &br_x9,  4);
+    std::memcpy(dst + 8, &addr,   8);
+}
+
+// COW-remap patch: write `len` bytes at `fn` on macOS aarch64.
+// Mirrors hotpatch.h patch_text_bytes_macos().
+static bool cow_patch(void* fn, const uint8_t* bytes, size_t len) {
+    mach_port_t  task = mach_task_self();
+    vm_address_t page = (vm_address_t)fn & ~((vm_address_t)vm_page_size - 1);
+    vm_size_t    off  = (vm_address_t)fn - page;
+
+    // Try the fast path first (works after the first COW remap).
+    if (vm_protect(task, page, vm_page_size, FALSE,
+                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE) == KERN_SUCCESS) {
+        std::memcpy(fn, bytes, len);
+        sys_icache_invalidate(fn, len);
+        vm_protect(task, page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+        return true;
+    }
+
+    // COW remap: allocate scratch, copy+edit, flip RX, remap over original.
+    vm_address_t scratch = 0;
+    if (vm_allocate(task, &scratch, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        fprintf(stderr, "inline-trampoline: vm_allocate scratch failed\n");
+        return false;
+    }
+    std::memcpy((void*)scratch, (void*)page, vm_page_size);
+    std::memcpy((void*)(scratch + off), bytes, len);
+    if (vm_protect(task, scratch, vm_page_size, FALSE,
+                   VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        fprintf(stderr, "inline-trampoline: vm_protect(RX) on scratch failed\n");
+        vm_deallocate(task, scratch, vm_page_size);
+        return false;
+    }
+    vm_prot_t    cur = 0, max = 0;
+    vm_address_t dest = page;
+    kern_return_t kr = vm_remap(task, &dest, vm_page_size, 0, VM_FLAGS_OVERWRITE,
+                                task, scratch, TRUE, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "inline-trampoline: vm_remap failed (kr=%d)\n", (int)kr);
+        vm_deallocate(task, scratch, vm_page_size);
+        return false;
+    }
+    sys_icache_invalidate(fn, len);
+    return true;
+}
+
+static int hook_add(int a, int b) {
     ++g_hook_calls;
-    printf("  [HOOK ptr-swap] intercepted add(%d, %d)\n", a, b);
-    return a + b + 1000;
+    printf("  [HOOK aarch64] intercepted add(%d, %d)\n", a, b);
+    int real = g_original_via_bounce(a, b);
+    return real + 1000;
 }
 
 static bool install_trampoline() {
-    g_add_ptr = hook_add_impl;
-    printf("  (aarch64: using function-pointer swap instead of in-place patch)\n");
+    uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
+
+    // Allocate a bounce stub (Mach vm_allocate gives a RW page; write then flip RX).
+    if (vm_allocate(mach_task_self(), &g_bounce_vm, vm_page_size, VM_FLAGS_ANYWHERE) !=
+        KERN_SUCCESS) {
+        fprintf(stderr, "inline-trampoline: vm_allocate bounce failed\n");
+        return false;
+    }
+
+    // Write: displaced instructions + jump-back trampoline (past the patch).
+    std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
+    std::memcpy(reinterpret_cast<void*>(g_bounce_vm), g_displaced, TRAMPOLINE_SIZE);
+    write_trampoline(reinterpret_cast<uint8_t*>(g_bounce_vm) + TRAMPOLINE_SIZE,
+                     fn + TRAMPOLINE_SIZE);
+
+    // Flip bounce to RX.
+    if (vm_protect(mach_task_self(), g_bounce_vm, vm_page_size, FALSE,
+                   VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        fprintf(stderr, "inline-trampoline: vm_protect(RX) bounce failed\n");
+        return false;
+    }
+    sys_icache_invalidate(reinterpret_cast<void*>(g_bounce_vm), (size_t)TRAMPOLINE_SIZE * 2);
+    g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce_vm);
+
+    // Write the hook trampoline into the original function via COW remap.
+    uint8_t tramp[TRAMPOLINE_SIZE];
+    write_trampoline(tramp, reinterpret_cast<void*>(hook_add));
+    return cow_patch(fn, tramp, TRAMPOLINE_SIZE);
+}
+
+static void revert_trampoline() {
+    uint8_t* fn = reinterpret_cast<uint8_t*>(&add);
+    // After the first COW remap the page has max-prot RWX; use the fast path.
+    cow_patch(fn, g_displaced, TRAMPOLINE_SIZE);
+    if (g_bounce_vm) {
+        vm_deallocate(mach_task_self(), g_bounce_vm, vm_page_size);
+        g_bounce_vm = 0;
+    }
+}
+
+#else // aarch64 Linux
+
+static uint8_t* g_bounce = nullptr;
+using add_fn = int (*)(int, int);
+static add_fn g_original_via_bounce = nullptr;
+
+static void write_trampoline(uint8_t* dst, void* target) {
+    uint32_t ldr_x9 = 0x58000049;
+    uint32_t br_x9  = 0xD61F0120;
+    uint64_t addr   = reinterpret_cast<uint64_t>(target);
+    std::memcpy(dst + 0, &ldr_x9, 4);
+    std::memcpy(dst + 4, &br_x9,  4);
+    std::memcpy(dst + 8, &addr,   8);
+}
+
+static int hook_add(int a, int b) {
+    ++g_hook_calls;
+    printf("  [HOOK aarch64] intercepted add(%d, %d)\n", a, b);
+    int real = g_original_via_bounce(a, b);
+    return real + 1000;
+}
+
+static bool install_trampoline() {
+    uint8_t* fn   = reinterpret_cast<uint8_t*>(&add);
+    long page_size = sysconf(_SC_PAGESIZE);
+
+    // Allocate RWX bounce page.
+    g_bounce = reinterpret_cast<uint8_t*>(
+        mmap(nullptr, (size_t)page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (g_bounce == MAP_FAILED) { perror("mmap bounce"); return false; }
+
+    std::memcpy(g_displaced, fn, TRAMPOLINE_SIZE);
+    std::memcpy(g_bounce, g_displaced, TRAMPOLINE_SIZE);
+    write_trampoline(g_bounce + TRAMPOLINE_SIZE, fn + TRAMPOLINE_SIZE);
+    __builtin___clear_cache(reinterpret_cast<char*>(g_bounce),
+                            reinterpret_cast<char*>(g_bounce) + TRAMPOLINE_SIZE * 2);
+    g_original_via_bounce = reinterpret_cast<add_fn>(g_bounce);
+
+    uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
+    if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        perror("mprotect");
+        return false;
+    }
+
+    uint8_t tramp[TRAMPOLINE_SIZE];
+    write_trampoline(tramp, reinterpret_cast<void*>(hook_add));
+    std::memcpy(fn, tramp, TRAMPOLINE_SIZE);
+    __builtin___clear_cache(reinterpret_cast<char*>(fn),
+                            reinterpret_cast<char*>(fn) + TRAMPOLINE_SIZE);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
     return true;
 }
 
 static void revert_trampoline() {
-    g_add_ptr = &add;
+    uint8_t* fn   = reinterpret_cast<uint8_t*>(&add);
+    long page_size = sysconf(_SC_PAGESIZE);
+    uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~(uintptr_t)(page_size - 1);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2,
+             PROT_READ | PROT_WRITE | PROT_EXEC);
+    std::memcpy(fn, g_displaced, TRAMPOLINE_SIZE);
+    __builtin___clear_cache(reinterpret_cast<char*>(fn),
+                            reinterpret_cast<char*>(fn) + TRAMPOLINE_SIZE);
+    mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC);
+    if (g_bounce) { munmap(g_bounce, (size_t)page_size); g_bounce = nullptr; }
 }
 
-// On aarch64 the caller uses g_add_ptr instead of calling add() directly to
-// simulate what a patched caller would see.
-#define add(a, b) g_add_ptr((a), (b))
+#endif // __APPLE__ vs Linux aarch64
 
+#else
+#error "unsupported architecture"
 #endif // arch
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
-    printf("=== inline-trampoline demo ===\n\n");
+    printf("=== inline-trampoline demo ===\n");
+    printf("Goal: overwrite the first bytes of add() with a jump — all callers hit the hook.\n\n");
 
     printf("Before patch:\n");
     printf("  add(3, 4) = %d  (expect 7)\n\n", add(3, 4));

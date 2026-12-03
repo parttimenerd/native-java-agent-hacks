@@ -1,40 +1,44 @@
 /*
- * vtable-shared-patch — demonstrate patching a shared vtable slot so ALL
- * instances of a class see the new behaviour, without touching any object.
+ * vtable-shared-patch — patch a vtable slot in-place so ALL instances of a
+ * class see the new behaviour without touching any object.
  *
- * Technique: every C++ object whose class has virtual functions starts with
- * a hidden vptr that points at the class's vtable (a table of function
- * pointers).  Overwriting a slot in that shared table affects every live
- * instance instantly.
+ * Technique: every C++ object whose class has virtual functions starts with a
+ * hidden vptr pointing at the class's shared vtable.  Writing one slot in that
+ * table redirects every live instance through the new function pointer.
  *
- *   Animal vtable (shared)
+ *   Dog vtable (one copy, shared by fido and rex)
  *   ┌──────────────────────────────┐
- *   │  slot 0: &Animal::speak ───────► original speak()
+ *   │  slot 0: &Dog::speak ──────────► original
  *   └──────────────────────────────┘
- *         ↑ vptr in every Animal
+ *         ↑ vptr in fido          ↑ vptr in rex   (never touched)
  *
- * After patch:
+ * After write:
  *   ┌──────────────────────────────┐
- *   │  slot 0: &hook_speak ──────────► hook (counts + calls original)
+ *   │  slot 0: &hook_speak ─────────► hook → original
  *   └──────────────────────────────┘
  *
- * Platform notes:
- *   Linux: vtables live in .data.rel.ro (r--p file mapping). Making the page
- *   writable requires mprotect(PROT_READ|PROT_WRITE|PROT_EXEC) which triggers a
- *   COW page promotion; then restore to PROT_READ|PROT_WRITE (not PROT_READ only,
- *   because the now-anonymous page must remain writable for linker finalizers).
+ * Platform differences:
+ *   Linux  — vtables live in .data.rel.ro (r--p file mapping).  mprotect()
+ *             with PROT_WRITE triggers a copy-on-write page promotion so the
+ *             write goes to a private anonymous page at the same virtual
+ *             address.  Object vptrs are never touched.
  *
- *   macOS: the kernel's Page Protection Layer (PPL) rejects mprotect(PROT_WRITE)
- *   on compiled vtable pages (EACCES). This demo works around it by keeping the
- *   vtable in a heap-allocated buffer (MAP_ANONYMOUS) which is always writable.
- *   In production use (the JVM agents) the JVM itself marks its vtable pages
- *   writable, so no special handling is needed there.
+ *   macOS  — vtables land in __DATA_CONST __const.  mprotect(PROT_WRITE)
+ *             is rejected by the Page Protection Layer (PPL / EACCES), but
+ *             the Mach vm_protect() call bypasses PPL for __DATA_CONST and
+ *             succeeds.  This is exactly what hp::VtablePatch does.  Object
+ *             vptrs are never touched.
  */
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#else
 #include <sys/mman.h>
+#endif
 
 // ── Target class ─────────────────────────────────────────────────────────────
 
@@ -47,7 +51,7 @@ struct Dog : Animal {
     void speak() override { printf("  (original) Woof!\n"); }
 };
 
-// ── Hook state ────────────────────────────────────────────────────────────────
+// ── Hook ─────────────────────────────────────────────────────────────────────
 
 static int g_call_count = 0;
 using speak_fn = void (*)(Animal*);
@@ -56,46 +60,64 @@ static speak_fn g_original = nullptr;
 static void hook_speak(Animal* self) {
     ++g_call_count;
     printf("  [HOOK] intercepted speak() call #%d\n", g_call_count);
-    g_original(self); // call original
+    g_original(self);
 }
 
-// ── Vtable patching helpers ───────────────────────────────────────────────────
+// ── Page protection helpers ───────────────────────────────────────────────────
 
-// Extract the vtable pointer from an object (the hidden first field).
+static bool make_writable(void* addr) {
+#ifdef __APPLE__
+    mach_port_t task = mach_task_self();
+    vm_address_t page = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
+    // Try RWX first (matches hp::make_writable); fall back to RW for data pages.
+    kern_return_t kr = vm_protect(task, page, vm_page_size, false,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+    if (kr == KERN_SUCCESS) return true;
+    kr = vm_protect(task, page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE);
+    if (kr == KERN_SUCCESS) return true;
+    fprintf(stderr, "vm_protect failed: kr=%d\n", kr);
+    return false;
+#else
+    long pgsz = sysconf(_SC_PAGESIZE);
+    void* page = reinterpret_cast<void*>(
+        reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(pgsz - 1));
+    // PROT_EXEC not needed for data slots; PROT_WRITE alone works after COW.
+    if (mprotect(page, pgsz, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) return true;
+    if (mprotect(page, pgsz, PROT_READ | PROT_WRITE) == 0) return true;
+    perror("mprotect");
+    return false;
+#endif
+}
+
+static bool make_readonly(void* addr) {
+#ifdef __APPLE__
+    mach_port_t task = mach_task_self();
+    vm_address_t page = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
+    kern_return_t kr = vm_protect(task, page, vm_page_size, false, VM_PROT_READ);
+    return kr == KERN_SUCCESS;
+#else
+    long pgsz = sysconf(_SC_PAGESIZE);
+    void* page = reinterpret_cast<void*>(
+        reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(pgsz - 1));
+    // After COW the page is anonymous; keep RW so the slot remains patchable.
+    return mprotect(page, pgsz, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+// ── Vtable helper ─────────────────────────────────────────────────────────────
+
 static void** get_vptr(void* obj) {
-    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.UndefReturn) — obj is always a live object
+    // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.UndefReturn)
     return *reinterpret_cast<void***>(obj);
-}
-static void set_vptr(void* obj, void** vt) {
-    *reinterpret_cast<void***>(obj) = vt;
-}
-
-// Count of function pointer slots we clone (enough for speak + destructor pair).
-static constexpr int VTABLE_CLONE_SLOTS = 8;
-
-// Allocate a writable, executable copy of the shared vtable on the heap.
-// On Linux the shared vtable is in .data.rel.ro (read-only); we clone it into
-// an anonymous mmap so we can patch it freely.
-// On macOS the same approach avoids PPL restrictions on compiled segments.
-static void** clone_vtable_writable(void** src) {
-    void** copy = reinterpret_cast<void**>(
-        mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (copy == MAP_FAILED) {
-        perror("mmap");
-        std::abort();
-    }
-    std::memcpy(copy, src, VTABLE_CLONE_SLOTS * sizeof(void*));
-    return copy;
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
-    printf("=== vtable-shared-patch demo ===\n\n");
+    printf("=== vtable-shared-patch demo ===\n");
+    printf("Goal: redirect ALL instances of Dog by patching one slot in the shared vtable.\n\n");
 
     Dog fido, rex;
-    // Call through base pointers to prevent compiler devirtualization.
-    // The JVM always dispatches through vtable pointers; this mirrors that.
     Animal* pa = &fido;
     Animal* pb = &rex;
 
@@ -104,29 +126,27 @@ int main() {
     pb->speak();
     printf("\n");
 
-    // Clone the shared Dog vtable into a writable heap page and redirect both
-    // objects' vptr to the clone.  In a real JVM agent the JVM's vtable pages
-    // are already writable; for this standalone demo we clone instead.
-    void** shared_vtable = get_vptr(&fido);
-    void** patched_vtable = clone_vtable_writable(shared_vtable);
+    void** vtable = get_vptr(&fido); // shared by both fido and rex
+    g_original = reinterpret_cast<speak_fn>(vtable[0]);
 
-    // Save original speak and install hook in the clone.
-    g_original = reinterpret_cast<speak_fn>(shared_vtable[0]);
-    patched_vtable[0] = reinterpret_cast<void*>(hook_speak);
+    if (!make_writable(&vtable[0])) {
+        fprintf(stderr, "FAIL: could not make vtable page writable\n");
+        return 1;
+    }
+    vtable[0] = reinterpret_cast<void*>(hook_speak);
+    make_readonly(&vtable[0]);
 
-    // Both objects share the same class, so redirect both vptrs to the clone.
-    set_vptr(&fido, patched_vtable);
-    set_vptr(&rex, patched_vtable);
-
-    printf("After patch — same two dogs speak (both via hook):\n");
+    printf("After patch — same two dogs speak (both via hook, vptrs untouched):\n");
     pa->speak();
     pb->speak();
     printf("\n");
 
-    // Revert: restore both vptrs to the original shared vtable.
-    set_vptr(&fido, shared_vtable);
-    set_vptr(&rex, shared_vtable);
-    munmap(patched_vtable, 4096);
+    if (!make_writable(&vtable[0])) {
+        fprintf(stderr, "FAIL: could not make vtable page writable for revert\n");
+        return 1;
+    }
+    vtable[0] = reinterpret_cast<void*>(g_original);
+    make_readonly(&vtable[0]);
 
     printf("After revert — dogs speak normally again:\n");
     pa->speak();
@@ -134,7 +154,8 @@ int main() {
     printf("\n");
 
     bool pass = (g_call_count == 2);
-    printf("Hook fired %d time(s) — expected 2: %s\n\n", g_call_count, pass ? "PASS" : "FAIL");
+    printf("Hook fired %d time(s) — expected 2: %s\n\n",
+           g_call_count, pass ? "PASS" : "FAIL");
     if (!pass) return 1;
     printf("PASS: vtable-shared-patch\n");
     return 0;

@@ -69,7 +69,9 @@ static void revert_hook(Method& m) {
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
-    printf("=== method-ptr-surgery demo ===\n\n");
+    printf("=== method-ptr-surgery demo ===\n");
+    printf("Goal: swap the entry pointer inside a Method struct — the C++ analogue of\n");
+    printf("      patching HotSpot's _from_interpreted_entry / _i2i_entry.\n\n");
 
     Method m(original_impl);
 
