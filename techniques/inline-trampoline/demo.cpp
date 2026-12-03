@@ -54,11 +54,16 @@
 
 // ── Target function ───────────────────────────────────────────────────────────
 
-// Marked noinline and optnone so the compiler generates a full frame with
-// enough instructions to fit the in-place trampoline (≥ 16 bytes on aarch64,
-// ≥ 12 bytes on x86_64).
+// noinline ensures the trampoline is not bypassed by inlining.
+// optnone (Clang) / optimize("O0") (GCC) prevents the compiler from collapsing
+// the function body to fewer than TRAMPOLINE_SIZE bytes, which would cause
+// the trampoline write to overflow into adjacent code.
+#ifdef __clang__
 // NOLINTNEXTLINE(clang-diagnostic-unknown-attributes)
 static int __attribute__((noinline, optnone)) add(int a, int b) {
+#else
+static int __attribute__((noinline, optimize("O0"))) add(int a, int b) {
+#endif
     volatile int r = a + b;
     return r;
 }

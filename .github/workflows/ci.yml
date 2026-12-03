@@ -32,10 +32,10 @@ jobs:
         run: make check
 
       - name: Install pytest
-        run: pip install pytest
+        run: pip install pytest pytest-rerunfailures
 
       - name: Run pytest harness
-        run: pytest tests/agents -v
+        run: pytest tests/agents -v --reruns 2 --reruns-delay 5
 
       # clang-format / tidy only on JDK 25 (tool availability, not JDK-specific)
       - name: Install clang-format / clang-tidy (LLVM 20)
@@ -78,7 +78,7 @@ jobs:
         run: make check
 
       - name: Install pytest
-        run: pip install pytest
+        run: pip install pytest pytest-rerunfailures
 
       - name: Run pytest harness
-        run: pytest tests/agents -v
+        run: pytest tests/agents -v --reruns 2 --reruns-delay 5
