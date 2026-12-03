@@ -206,12 +206,18 @@ static bool install_trampoline() {
         fprintf(stderr, "%02x ", g_displaced[i]);
     fprintf(stderr, "\n");
     write_bounce_stub(g_bounce, g_displaced, fn + DISPLACED_SIZE);
+    fprintf(stderr, "DBG bounce=%p delta=%td bounce_bytes=", (void*)g_bounce,
+            (fn + DISPLACED_SIZE) - (g_bounce + ENDBR64_SIZE + DISPLACED_SIZE + RELJMP_SIZE));
+    for (int i = 0; i < BOUNCE_SIZE; ++i)
+        fprintf(stderr, "%02x ", g_bounce[i]);
+    fprintf(stderr, "\n");
 
     // Flip bounce to RX (write phase done; never W+X).
     if (mprotect(g_bounce, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
         perror("mprotect bounce RX");
         return false;
     }
+    fprintf(stderr, "DBG mprotect bounce RX ok\n");
     // g_original_via_bounce points to g_bounce[0] which starts with endbr64 (a NOP),
     // then the displaced bytes of add(). Calling it executes the original function body
     // then jumps back to add()+DISPLACED_SIZE to resume normally.
@@ -224,9 +230,11 @@ static bool install_trampoline() {
         perror("mprotect fn RW");
         return false;
     }
+    fprintf(stderr, "DBG mprotect fn RW ok\n");
 
     // Write the hook trampoline.
     write_trampoline(fn, reinterpret_cast<void*>(hook_add));
+    fprintf(stderr, "DBG wrote trampoline fn=%p hook=%p\n", (void*)fn, (void*)hook_add);
 
     // Restore to RX.
     if (mprotect(reinterpret_cast<void*>(page), (size_t)page_size * 2, PROT_READ | PROT_EXEC) !=
@@ -234,6 +242,7 @@ static bool install_trampoline() {
         perror("mprotect fn RX");
         return false;
     }
+    fprintf(stderr, "DBG mprotect fn RX ok — returning true\n");
     return true;
 }
 
@@ -475,6 +484,7 @@ int main() {
         fprintf(stderr, "FAIL: could not install trampoline\n");
         return 1;
     }
+    fprintf(stderr, "DBG install_trampoline returned true\n");
 
     printf("After patch:\n");
     // Use volatile inputs to prevent the compiler from CSE-ing the add(3,4)
