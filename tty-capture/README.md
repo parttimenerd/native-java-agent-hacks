@@ -14,6 +14,34 @@ internal `tty` stream (`defaultStream`) — the same stream used by
 > **Don't need an agent?** Read [`docs/alternatives.md`](docs/alternatives.md) —
 > `-XX:+UnlockDiagnosticVMOptions -XX:+LogVMOutput -XX:LogFile=jit.log` may be enough.
 
+## Quick start
+
+```sh
+# Build all three agents
+make -C tty-capture all
+
+# Capture JIT compilation log to a gz file (tty_compressor)
+java -agentpath:/path/to/libtty_compressor.dylib=verbose \
+     -XX:+PrintCompilation -cp . MyApp
+# → writes log_file_YYYYMMDD_HHMMSS_<pid>.gz
+
+# Stream live to browser on :7655 (tty_ws)
+java -agentpath:/path/to/libtty_ws.dylib=port=7655 \
+     -XX:+PrintCompilation -cp . MyApp
+# → open http://localhost:7655
+
+# Emit as JFR events (tty_jfr)
+java -agentpath:/path/to/libtty_jfr.dylib \
+     -XX:StartFlightRecording=filename=out.jfr,dumponexit=true \
+     -XX:+PrintCompilation -cp . MyApp
+jfr print --events me.bechberger.TtyLog out.jfr
+
+# Also capture -Xlog:gc (UL output) with any agent:
+java -agentpath:/path/to/libtty_jfr.dylib=capture_ul \
+     -Xlog:gc -XX:StartFlightRecording=filename=out.jfr,dumponexit=true \
+     -cp . MyApp
+```
+
 ---
 
 ## Layout

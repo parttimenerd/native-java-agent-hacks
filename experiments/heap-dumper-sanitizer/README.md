@@ -16,6 +16,25 @@ all preserved; only primitive array element bytes are zeroed.
 This is intentionally a research/educational probe into HotSpot internals and
 is not a production redaction tool.
 
+## Quick start
+
+```sh
+# Build
+make -C experiments/heap-dumper-sanitizer all
+
+# Attach at JVM startup
+java -agentpath:/path/to/libheap_dumper_sanitizer.dylib -cp . MyApp
+
+# Then take a sanitized heap dump
+jcmd <pid> GC.heap_dump /tmp/sanitized.hprof
+
+# Or attach to a running JVM (without restarting)
+jcmd <pid> JVMTI.agent_load /path/to/libheap_dumper_sanitizer.dylib ""
+
+# Verify: primitive arrays are zeroed
+hprof-analyzer /tmp/sanitized.hprof   # reports redacted status
+```
+
 ## What it does
 
 - Intercepts `HeapDumpDCmd::execute()` first so operator-triggered dumps are

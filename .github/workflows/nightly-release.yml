@@ -1,0 +1,172 @@
+name: Nightly Release
+
+on:
+  schedule:
+    # 02:30 UTC every day
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  # ── Build matrix ─────────────────────────────────────────────────────────────
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: aarch64-apple-darwin
+            jdk: '25'
+          - os: ubuntu-latest
+            platform: x86_64-linux
+            jdk: '25'
+
+    name: Build / ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.jdk }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ matrix.jdk }}
+          distribution: 'sapmachine'
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y g++ binutils
+
+      - name: Build hotpatch library
+        run: make -C hotpatch all
+
+      - name: Build heap-dumper-sanitizer
+        run: make -C experiments/heap-dumper-sanitizer all
+
+      - name: Build gc-toggle
+        run: make -C gc-toggle all
+
+      - name: Build tty-capture
+        run: make -C tty-capture all
+
+      - name: Collect and rename artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          PLAT="${{ matrix.platform }}"
+
+          # heap-dumper-sanitizer — native library only
+          for ext in dylib so; do
+            f="experiments/heap-dumper-sanitizer/libheap_dumper_sanitizer.${ext}"
+            [ -f "$f" ] && cp "$f" "dist/libheap_dumper_sanitizer-${PLAT}.${ext}"
+          done
+
+          # gc-toggle — native library only (GcToggle.java/class uploaded once below)
+          for ext in dylib so; do
+            f="gc-toggle/libgc_toggle.${ext}"
+            [ -f "$f" ] && cp "$f" "dist/libgc_toggle-${PLAT}.${ext}"
+          done
+
+          # tty-capture — three native libraries
+          for agent in libtty_compressor libtty_jfr libtty_ws; do
+            for ext in dylib so; do
+              f="tty-capture/${agent}.${ext}"
+              [ -f "$f" ] && cp "$f" "dist/${agent}-${PLAT}.${ext}"
+            done
+          done
+
+          ls -lh dist/
+
+      - name: Collect platform-independent files (once, on macOS)
+        if: matrix.platform == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          mkdir -p dist-java
+
+          # gc-toggle Java API — users need GcToggle.class on the classpath
+          cp gc-toggle/GcToggle.java dist-java/
+          cp gc-toggle/GcToggle.class dist-java/
+          cp gc-toggle/README.md dist-java/gc-toggle-README.md
+
+          # heap-dumper-sanitizer README
+          cp experiments/heap-dumper-sanitizer/README.md dist-java/heap-dumper-sanitizer-README.md
+
+          # tty-capture README
+          cp tty-capture/README.md dist-java/tty-capture-README.md
+
+          ls -lh dist-java/
+
+      - name: Upload Java artifacts (once, on macOS)
+        if: matrix.platform == 'aarch64-apple-darwin'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agents-java
+          path: dist-java/
+          retention-days: 1
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agents-${{ matrix.platform }}
+          path: dist/
+          retention-days: 1
+
+  # ── Create / update nightly release ──────────────────────────────────────────
+  release:
+    name: Publish nightly release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+          merge-multiple: true
+
+      - name: Show collected files
+        run: ls -lh dist/
+
+      - name: Delete old nightly release (if any)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete nightly --yes --repo ${{ github.repository }} 2>/dev/null || true
+          git push origin :refs/tags/nightly 2>/dev/null || true
+
+      - name: Create nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DATE=$(date -u '+%Y-%m-%d')
+          SHA_SHORT="${{ github.sha }}"
+          SHA_SHORT="${SHA_SHORT:0:7}"
+
+          gh release create nightly \
+            --repo "${{ github.repository }}" \
+            --title "Nightly ${DATE} (${SHA_SHORT})" \
+            --notes "Automated nightly build from \`main\` at commit \`${{ github.sha }}\`.
+
+          Built with SapMachine JDK 25 on macOS aarch64 and Linux x86_64.
+
+          ## Agents
+
+          | Agent | Description |
+          |---|---|
+          | \`libheap_dumper_sanitizer\` | JVMTI agent that zeros primitive array elements in HPROF heap dumps |
+          | \`libgc_toggle\` | JVMTI agent to suppress and re-enable G1GC pauses at runtime |
+          | \`libtty_compressor\` | JVMTI agent that captures JVM tty output to a gzip file |
+          | \`libtty_jfr\` | JVMTI agent that emits JVM tty writes as JFR events |
+          | \`libtty_ws\` | JVMTI agent that streams JVM tty output to a browser over WebSocket |
+
+          ## Platform suffixes
+
+          | Suffix | Platform |
+          |---|---|
+          | \`-aarch64-apple-darwin\` | macOS Apple Silicon |
+          | \`-x86_64-linux\` | Linux x86_64 |" \
+            --prerelease \
+            dist/*

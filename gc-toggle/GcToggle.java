@@ -2,30 +2,59 @@
  * Java API for the gc-toggle JVMTI agent.
  *
  * Load the agent first:
- *   -agentpath:/path/to/libgc_toggle.dylib
+ *   -agentpath:/path/to/libgc_toggle.{dylib,so}
  *
  * Then call GcToggle.disable() / GcToggle.enable() from any thread.
- * While disabled, GC cycles are intercepted and satisfied by a direct
- * fallback region allocation instead of a collection. Once the heap is
- * genuinely exhausted (no fallback region left), the collection is forwarded
- * to the real G1 implementation — suppression never strands the JVM short of
- * its true OOM line: collections eventually run, then OOM surfaces normally.
+ * While disabled, STW G1 GC cycles are intercepted and satisfied by a direct
+ * fallback region allocation instead of a collection. Concurrent phases
+ * (VM_G1TryInitiateConcMark, VM_G1PauseConcurrent) are always forwarded — G1
+ * needs them to manage the heap regardless of pause suppression.
+ *
+ * Once the heap is genuinely exhausted (no fallback region left), the
+ * collection is forwarded to the real G1 implementation — suppression never
+ * starves the JVM of its true OOM line.
  */
 public class GcToggle {
-    /** Suppress all G1 GC pauses. Returns true if already disabled. */
+    /**
+     * Suppress all G1 STW GC pauses.
+     * @return {@code true} if GC was already disabled before this call
+     */
     public static native boolean disable();
 
-    /** Re-enable G1 GC pauses. Returns true if already enabled. */
+    /**
+     * Re-enable G1 GC pauses.
+     * @return {@code true} if GC was already enabled before this call
+     */
     public static native boolean enable();
 
-    /** Returns true when GC is currently suppressed. */
+    /** @return {@code true} when GC is currently suppressed */
     public static native boolean isDisabled();
 
-    /** GC attempts swallowed by the agent so far. */
+    /** @return GC attempts swallowed by the agent since JVM start */
     public static native long suppressedCount();
 
-    /** GC attempts forwarded to the real JVM implementation so far. */
+    /** @return GC attempts forwarded to the real JVM since JVM start */
     public static native long forwardedCount();
+
+    /**
+     * Run {@code action} with GC pauses suppressed, then re-enable GC.
+     * If GC was already disabled before the call, the state is preserved
+     * (GC remains disabled after the call returns).
+     *
+     * <pre>{@code
+     * GcToggle.withGcDisabled(() -> {
+     *     // latency-sensitive section — no STW GC pauses will fire
+     * });
+     * }</pre>
+     */
+    public static void withGcDisabled(Runnable action) {
+        boolean wasDisabled = disable();
+        try {
+            action.run();
+        } finally {
+            if (!wasDisabled) enable();
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         System.out.println("GC disabled: " + isDisabled());
