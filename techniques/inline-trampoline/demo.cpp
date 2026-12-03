@@ -130,9 +130,12 @@ using add_fn = int (*)(int, int);
 static add_fn g_original_via_bounce = nullptr;
 
 static int hook_add(int a, int b) {
+    fprintf(stderr, "DBG hook_add entered a=%d b=%d\n", a, b);
     ++g_hook_calls;
     printf("  [HOOK x86_64] intercepted add(%d, %d)\n", a, b);
+    fprintf(stderr, "DBG hook_add calling bounce=%p\n", (void*)g_original_via_bounce);
     int real = g_original_via_bounce(a, b);
+    fprintf(stderr, "DBG hook_add bounce returned %d\n", real);
     return real + 1000;
 }
 
