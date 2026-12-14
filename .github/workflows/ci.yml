@@ -58,7 +58,7 @@ jobs:
         run: make check
 
       - name: Install pytest
-        run: pip install pytest pytest-rerunfailures
+        run: python3 -m pip install --break-system-packages pytest pytest-rerunfailures
 
       - name: pytest (all agents)
         run: python3 -m pytest tests/ -v --reruns 2 --reruns-delay 5

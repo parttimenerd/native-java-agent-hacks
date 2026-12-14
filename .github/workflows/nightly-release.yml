@@ -66,7 +66,7 @@ jobs:
 
       - name: pytest (all agents)
         run: |
-          pip install pytest pytest-rerunfailures
+          python3 -m pip install --break-system-packages pytest pytest-rerunfailures
           python3 -m pytest tests/ -q --reruns 2 --reruns-delay 5
 
       - name: Package release agents
