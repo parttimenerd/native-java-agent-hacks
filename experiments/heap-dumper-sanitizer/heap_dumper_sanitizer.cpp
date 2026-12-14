@@ -187,6 +187,19 @@ static Writer g_writers[kMaxWriters];  // g_mutex; pre-allocated (no malloc on t
 static size_t g_writer_count = 0;      // g_mutex
 static bool g_overflow_logged = false; // g_mutex
 static bool g_blind_logged = false;    // g_mutex
+// Layout of the first writer whose buffer parsed as HPROF this session.  All
+// DumpWriters share one class layout, so it lets a writer whose own discovery
+// failed still be zeroed wholesale.  Reset per session.
+static WriterLayout g_known_layout; // g_mutex
+// A writer's buffer could not be located at all, so its bytes cannot be
+// zeroed: the dump's files are truncated when their FileWriters close.
+static bool g_session_poisoned = false; // g_mutex
+static bool g_poison_logged = false;    // g_mutex
+
+// Test-only (HEAP_DUMPER_SANITIZER_TEST_FORCE_UNKNOWN_LAYOUT, read once at
+// load): 1 = layout discovery fails for every writer, 2 = for every writer
+// after the first one whose layout was found.
+static int g_force_unknown_layout = 0;
 
 static Writer* find_writer(void* dw) {
     for (size_t i = 0; i < g_writer_count; i++)
@@ -238,6 +251,11 @@ enum class Discovery { OK, EMPTY_FLUSH, INCONCLUSIVE };
 // the scan window may run past the end of the object into a neighbouring
 // DumpWriter (parallel dump workers are allocated back to back).
 static Discovery discover_layout(void* self, WriterLayout* out) {
+    if (g_force_unknown_layout == 1 ||
+        (g_force_unknown_layout == 2 && g_known_layout.off_buffer >= 0)) {
+        HP_ERR("%s: DumpWriter %p: layout discovery forced to fail (test hook)", kAgent, self);
+        return Discovery::INCONCLUSIVE;
+    }
     BufCand c;
     if (collect_buf_cands(self, &c, 1) == 0) {
         HP_ERR("%s: DumpWriter %p: no output buffer found", kAgent, self);
@@ -263,16 +281,38 @@ static Discovery discover_layout(void* self, WriterLayout* out) {
 
 // Fail closed for a writer whose stream cannot be tracked: zero its whole
 // buffer.  Caller holds g_mutex.
-static void blind_flush(void* self, const WriterLayout& layout) {
+static void blind_flush(void* self, const WriterLayout& own_layout) {
+    // A writer whose own buffer was never located borrows the class layout
+    // learned from another writer; with no layout at all nothing can be
+    // zeroed, so the session is poisoned and its files get truncated.
+    const WriterLayout& layout = own_layout.off_buffer >= 0 ? own_layout : g_known_layout;
+    bool zeroed = false;
     uint8_t* buf = nullptr;
     if (layout.off_buffer >= 0 && probe::read_field(self, (size_t)layout.off_buffer, &buf) &&
-        buf != nullptr)
-        memset(buf, 0, layout.cap);
+        buf != nullptr) {
+        size_t cap = layout.cap;
+        size_t live = 0; // _size sits right after _buffer; trust it only when plausible
+        if (probe::read_field(self, (size_t)layout.off_buffer + sizeof(void*), &live) &&
+            live >= kMinBufCap && live <= kMaxBufCap)
+            cap = live;
+        uint8_t last;
+        if (cap != 0 && probe::safe_read(buf + cap - 1, &last, 1)) {
+            memset(buf, 0, cap);
+            zeroed = true;
+        }
+    }
+    if (!zeroed) g_session_poisoned = true;
     g_degraded_flushes.fetch_add(1, std::memory_order_relaxed);
     if (!g_blind_logged) {
         g_blind_logged = true;
         HP_ERR("%s: cannot track a DumpWriter stream — zeroing its whole buffer (this dump "
                "will be unusable, but no array data leaks)",
+               kAgent);
+    }
+    if (!zeroed && !g_poison_logged) {
+        g_poison_logged = true;
+        HP_ERR("%s: a DumpWriter's buffer could not be located, so it cannot be zeroed — the "
+               "dump's files will be truncated to keep array data out of them",
                kAgent);
     }
 }
@@ -354,6 +394,9 @@ static bool begin_session(bool deferred) {
     g_writer_count = 0;
     g_overflow_logged = false;
     g_blind_logged = false;
+    g_known_layout = WriterLayout{};
+    g_session_poisoned = false;
+    g_poison_logged = false;
     g_session_deferred = deferred;
     g_session_finished = false;
     g_output_file_writer = nullptr;
@@ -461,6 +504,7 @@ static FlushResult sanitize_flush_locked(void* self) {
         }
         w->layout = layout;
         w->blinded = d == Discovery::INCONCLUSIVE;
+        if (d == Discovery::OK && g_known_layout.off_buffer < 0) g_known_layout = layout;
         HP_DBG("%s: DumpWriter %p: _buffer=+0x%x _pos=+0x%x cap=%zu%s", kAgent, self,
                layout.off_buffer, layout.off_pos, layout.cap, w->blinded ? " (blinded)" : "");
     }
@@ -616,8 +660,29 @@ using fw_dtor_fn_t = void (*)(void*);
 static fw_dtor_fn_t g_orig_fw_dtor_deleting = nullptr;
 static fw_dtor_fn_t g_orig_fw_dtor_complete = nullptr;
 
+// Path of a FileWriter (char* _path among its first fields), if it names an
+// existing file.
+static bool file_writer_path(const void* fw, char* path, size_t cap) {
+    static constexpr size_t kFileWriterSpan = 5 * sizeof(void*);
+    for (size_t f = kScanStart; f + sizeof(void*) <= kFileWriterSpan; f += sizeof(void*)) {
+        const char* str = nullptr;
+        if (probe::read_field(fw, f, &str) && probe::read_path(str, path, cap, false) &&
+            access(path, F_OK) == 0)
+            return true;
+    }
+    return false;
+}
+
 static void finish_session_on_fw_dtor(void* fw) {
     if (!g_session_claimed.load(std::memory_order_acquire)) return;
+    pthread_mutex_lock(&g_mutex);
+    const bool poisoned = g_session_poisoned;
+    pthread_mutex_unlock(&g_mutex);
+    if (poisoned) { // unzeroable bytes were written: leave no usable dump behind
+        char path[1024];
+        if (file_writer_path(fw, path, sizeof(path)) && truncate(path, 0) == 0)
+            HP_ERR("%s: truncated %s (a DumpWriter could not be sanitized)", kAgent, path);
+    }
     pthread_mutex_lock(&g_mutex);
     const bool ours = fw == g_output_file_writer && !g_session_finished;
     const bool deferred = g_session_deferred;
@@ -740,6 +805,8 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 static jint start_agent(JavaVM* vm, char* options, bool attached) {
     hp::g_log_level = hp::parse_log_level(options);
     if (!parse_options(options)) return JNI_ERR;
+    const char* force = getenv("HEAP_DUMPER_SANITIZER_TEST_FORCE_UNKNOWN_LAYOUT");
+    g_force_unknown_layout = force && (force[0] == '1' || force[0] == '2') ? force[0] - '0' : 0;
     g_cleanup_done.store(false, std::memory_order_relaxed);
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
 

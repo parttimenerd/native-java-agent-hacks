@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <malloc/malloc.h>
 #else
 #include <malloc.h>
+#include <sys/uio.h>
 #endif
 
 namespace probe {
@@ -34,6 +36,16 @@ inline bool safe_read(const void* addr, void* out, size_t n) {
                              &got) == KERN_SUCCESS &&
            got == n;
 #else
+    // process_vm_readv on our own pid: EFAULT for unmapped / PROT_NONE ranges,
+    // but it faults in mapped-yet-untouched anonymous pages.  A /proc/self/
+    // pagemap "present" check wrongly rejects those (e.g. the never-written
+    // tail of a fresh malloc'd buffer, or the whole buffer before its first
+    // write), so it is only the fallback when the syscall is unavailable.
+    struct iovec local = {out, n};
+    struct iovec remote = {const_cast<void*>(addr), n};
+    ssize_t r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    if (r == (ssize_t)n) return true;
+    if (r >= 0 || (errno != ENOSYS && errno != EPERM)) return false;
     static int pm_fd = -2; // racy first init is benign: both racers open the same file
     if (pm_fd == -2) pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (pm_fd < 0) return false;

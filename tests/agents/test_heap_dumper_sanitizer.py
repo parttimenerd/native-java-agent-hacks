@@ -119,8 +119,9 @@ def test_unknown_option_fails_with_actionable_message(opts):
 class SecretApp:
     """`java [-agentpath] SecretApp <mode>` with the README's workflow helpers."""
 
-    def __init__(self, tmp_path, agent_opts=None, mode=("wait",), jvm=(), env=None):
-        cmd = ["java", "-Xmx256m", *jvm]
+    def __init__(self, tmp_path, agent_opts=None, mode=("wait",), jvm=(), env=None,
+                 prefix=()):
+        cmd = [*prefix, "java", "-Xmx256m", *jvm]
         if agent_opts is not None:
             cmd.append(f"-agentpath:{lib()}" + (f"={agent_opts}" if agent_opts else ""))
         cmd += ["-cp", agent_cp(HDS), "SecretApp", *mode]
@@ -236,6 +237,73 @@ def test_parallel_dumps_repeatedly_stay_valid(tmp_path):
         log, _ = app.stop()
     assert log.count("degradedFlushes=0") == 4, log
     assert re.search(r"writers=[2-9]", log), f"expected a multi-writer dump:\n{log}"
+
+
+@pytest.mark.skipif(shutil.which("taskset") is None, reason="needs Linux taskset")
+def test_parallel_dumps_on_two_cpus_track_every_worker(tmp_path):
+    """Regression: a worker DumpWriter's freshly malloc'd buffer can be mapped
+    but not yet touched (first flush empty, tail never written).  The layout
+    scan's readability probe used /proc/self/pagemap 'present' bits and so
+    reported "no output buffer found", zeroing the whole stream (intermittent
+    on 4-vCPU CI runners).  MALLOC_MMAP_THRESHOLD_ makes glibc hand out fresh,
+    untouched mmap'd buffers every time, so the old bug reproduces
+    deterministically (3/3) instead of depending on heap layout."""
+    env = dict(os.environ, MALLOC_MMAP_THRESHOLD_="65536")
+    app = SecretApp(tmp_path, agent_opts="", mode=("fill", "64", "wait"),
+                    prefix=("taskset", "-c", "0-1"), env=env)
+    try:
+        for i in range(6):
+            dump = tmp_path / f"cpu2-{i}.hprof"
+            out, code = app.jcmd("GC.heap_dump", "-parallel=4", str(dump))
+            assert code == 0 and "Heap dump file created" in out, out
+            assert_sanitized(str(dump), app.secrets)
+    finally:
+        log, _ = app.stop()
+    assert "no output buffer found" not in log, log
+    assert log.count("degradedFlushes=0") == 6, log
+
+
+def _assert_nothing_leaks(path, secrets):
+    """A dump whose writers could not be tracked: it may be unusable, but no
+    primitive-array byte or secret may be in it."""
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return  # refused / truncated
+    try:
+        report = verify_hprof.parse_hprof(path)
+        assert report.dirty_prim_arrays == 0, report.dirty_by_type
+    except verify_hprof.HprofError:
+        pass  # structurally broken is fine; leaking is not
+    try:
+        data, _ = verify_hprof.read_dump(path)
+    except Exception:  # corrupt gzip: fall back to the raw bytes
+        with open(path, "rb") as f:
+            data = f.read()
+    for name in ("password", "owner", "pin"):
+        s = secrets[name]
+        assert not any(e in data for e in (s.encode("latin-1"), s.encode("utf-16-be"),
+                                           s.encode("utf-16-le"))), f"{name} leaked"
+    assert secrets["key"] not in data and secrets["account"] not in data
+    os.remove(path)
+
+
+@pytest.mark.parametrize("force", ["1", "2"])
+@pytest.mark.parametrize("jcmd_args", [[], ["-gz=1"], ["-parallel=4"], ["-gz=1", "-parallel=4"]],
+                         ids=["plain", "gz", "parallel", "gz-parallel"])
+def test_unknown_writer_layout_never_leaks(tmp_path, jcmd_args, force):
+    """Fail-closed fallback.  HEAP_DUMPER_SANITIZER_TEST_FORCE_UNKNOWN_LAYOUT
+    makes buffer discovery fail for every DumpWriter (1) or for every writer
+    after the first one found (2).  Regression: a writer whose buffer was never
+    located was 'zeroed' through an unset offset, i.e. not at all, so its
+    primitive arrays reached the file."""
+    env = dict(os.environ, HEAP_DUMPER_SANITIZER_TEST_FORCE_UNKNOWN_LAYOUT=force)
+    app = SecretApp(tmp_path, agent_opts="", mode=("fill", "64", "wait"), env=env)
+    dump = tmp_path / "unknown.hprof"
+    try:
+        app.jcmd("GC.heap_dump", *jcmd_args, str(dump))
+    finally:
+        log, _ = app.stop()
+    assert "forced to fail" in log or force == "2", log
+    _assert_nothing_leaks(str(dump), app.secrets)
 
 
 def test_mxbean_dump_is_sanitized(tmp_path):

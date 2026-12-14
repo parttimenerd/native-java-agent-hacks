@@ -243,7 +243,14 @@ python3 -m pytest tests/agents/test_heap_dumper_sanitizer.py -v
 `make test` runs `Demo.java`, which exercises plain, gz, MXBean, parallel and
 overlapping (concurrent jcmd / MXBean) dumps in one JVM and twice more with
 the flush hook forced to fail (`HEAP_DUMPER_SANITIZER_TEST_FAIL_FLUSH_PATCH=1`,
-a test-only switch) to check the fail-closed refusals. Demo writes its dumps
+a test-only switch) to check the fail-closed refusals.
+`HEAP_DUMPER_SANITIZER_TEST_FORCE_UNKNOWN_LAYOUT=1|2` (test-only, read once at
+load) makes DumpWriter buffer discovery fail for every writer (1) or every
+writer after the first (2). A writer with an unknown layout is zeroed using
+the layout of another writer; if none is known, the dump's files are truncated
+when closed, so no usable primitive-array bytes are left behind. (In that last
+case the unsanitized bytes do sit in the file until it is closed and truncated;
+it only happens when no writer of the dump could be analysed at all.) Demo writes its dumps
 (one is ~300 MB) to a temporary directory that is removed on exit.
 
 The pytest suite follows the workflows above with `SecretApp` and parses
@@ -264,6 +271,10 @@ OpenJDK 26 · aarch64 · macOS (local test runs)
 * Only primitive-array elements are redacted (see the table above).
 * Dumps taken before a dynamic attach are not sanitized.
 * Only one dump at a time; concurrent requests are refused, not queued.
+* If no DumpWriter of a dump can be analysed, the dump is truncated to an empty
+  file on close (the bytes exist on disk until then). After such a dump that
+  was not started via `jcmd` or the MXBean (jmap, OOM), further dumps are
+  refused until the JVM restarts.
 * The `jcmd` refusal is only visible in the target JVM's log: `jcmd` itself
   prints nothing for a refused `GC.heap_dump`.
 * Relies on HotSpot internals (`DumpWriter`'s field order, vtable slots, the
