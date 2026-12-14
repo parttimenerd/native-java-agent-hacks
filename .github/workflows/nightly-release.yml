@@ -5,6 +5,11 @@ on:
     # 02:30 UTC every day
     - cron: '30 2 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Publish even if main has not changed since the last nightly'
+        type: boolean
+        default: false
 
 # Never run two nightlies at once (they would race on the `nightly` tag).
 concurrency:
@@ -17,12 +22,26 @@ env:
   JDK: '25'
 
 jobs:
+  # Resolve the JDK matrix and skip the whole (macOS-heavy, so expensive)
+  # nightly when `main` has not moved since the published nightly.
   jdks:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
       latest: ${{ steps.resolve.outputs.latest }}
+      changed: ${{ steps.changed.outputs.changed }}
     steps:
+      - id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=$(gh release view nightly --repo "${{ github.repository }}" --json targetCommitish -q .targetCommitish 2>/dev/null || true)
+          echo "published nightly: ${published:-none}, main: ${{ github.sha }}"
+          if [ "$published" = "${{ github.sha }}" ] && [ "${{ inputs.force }}" != "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - id: resolve
         run: |
           latest=$(curl -fsSL https://api.adoptium.net/v3/info/available_releases | jq .most_recent_feature_release)
@@ -32,6 +51,7 @@ jobs:
   # ── Build, test and package on every platform ────────────────────────────────
   build:
     needs: jdks
+    if: needs.jdks.outputs.changed == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -66,8 +86,8 @@ jobs:
 
       - name: pytest (all agents)
         run: |
-          python3 -m pip install --break-system-packages pytest pytest-rerunfailures
-          python3 -m pytest tests/ -q --reruns 2 --reruns-delay 5
+          python3 -m pip install --break-system-packages pytest pytest-rerunfailures pytest-xdist
+          python3 -m pytest tests/ -q -n auto --reruns 2 --reruns-delay 5
 
       - name: Package release agents
         if: matrix.jdk == env.JDK

@@ -22,7 +22,7 @@ test: $(TARGET) $(DEMO_CLASS)
 	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/$(BUILD_DIR)/libjit_logger.$(LIB_EXT) \
 	     -XX:+TieredCompilation -XX:CompileThreshold=100 \
 	     -cp $(BUILD_DIR) Demo 2>&1); \
-	printf '%s\n' "$$output" | head -60; \
+	printf '%s\n' "$$output"; \
 	printf '%s\n' "$$output" | grep -Eq 'compile_method patched at slot [0-9]+'; \
 	printf '%s\n' "$$output" | grep -Eq '#[0-9]+ +bci=[0-9]+'; \
 	printf '%s\n' "$$output" | grep -Eq '[0-9]*[1-9][0-9]* compilations observed; patch reverted'

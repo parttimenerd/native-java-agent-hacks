@@ -18,7 +18,7 @@ $(DEMO_CLASS): Demo.java | $(BUILD_DIR)
 
 test: $(TARGET) $(DEMO_CLASS)
 	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/$(BUILD_DIR)/liballocation_tracker.$(LIB_EXT) -cp $(BUILD_DIR) Demo 2>&1); \
-	printf '%s\n' "$$output" | head -50; \
+	printf '%s\n' "$$output"; \
 	printf '%s\n' "$$output" | grep -qE 'patched G1CollectedHeap::mem_allocate'; \
 	printf '%s\n' "$$output" | grep -q 'successfully patched G1CollectedHeap::allocate_new_tlab()'; \
 	printf '%s\n' "$$output" | grep -qE 'slow-path \(mem_allocate\) allocations: [1-9][0-9]*'; \

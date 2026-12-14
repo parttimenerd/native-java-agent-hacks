@@ -22,7 +22,7 @@ test: $(TARGET) $(DEMO_CLASS)
 	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/$(BUILD_DIR)/libmemory_pool_faker.$(LIB_EXT) \
 	     -XX:+UseG1GC \
 	     -cp $(BUILD_DIR) Demo 2>&1); \
-	printf '%s\n' "$$output" | head -60; \
+	printf '%s\n' "$$output"; \
 	printf '%s\n' "$$output" | grep -Eq 'get_memory_usage patched at slot [0-9]+'; \
 	printf '%s\n' "$$output" | grep -Eq '[0-9]*[1-9][0-9]* get_memory_usage calls intercepted'; \
 	printf '%s\n' "$$output" | grep -q 'Demo done.'

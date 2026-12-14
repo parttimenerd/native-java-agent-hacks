@@ -1,36 +1,49 @@
 name: CI
 
+# Cost notes (this repo is private, so Actions minutes are billed and macOS
+# minutes count 10x):
+#   - a newer push to the same branch cancels the running CI;
+#   - docs-only changes don't run CI;
+#   - on push/PR, macOS runs only the latest JDK; the nightly workflow runs the
+#     full matrix (both platforms x JDK 25 + latest) every day there is a new
+#     commit, so macOS + JDK 25 is still covered daily;
+#   - lint runs on Linux; pytest runs in parallel (pytest-xdist).
 on:
   push:
     branches: [ main, master ]
+    paths-ignore: [ '**.md', 'docs/**', 'LICENSE', '.github/nightly-release-notes.md' ]
   pull_request:
     branches: [ main, master ]
+    paths-ignore: [ '**.md', 'docs/**', 'LICENSE', '.github/nightly-release-notes.md' ]
   workflow_dispatch:
 
-# Every agent is built, `make check`-ed and pytest-ed on both supported
-# platforms and both supported JDKs (25 + latest). The release agents are additionally
-# packaged exactly as the nightly release ships them (and load-tested).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # Supported JDKs = 25 (LTS) + the most recent GA feature release, resolved at
   # run time so CI moves to a new JDK the day it ships.
   jdks:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.resolve.outputs.matrix }}
+      include: ${{ steps.resolve.outputs.include }}
     steps:
       - id: resolve
         run: |
           latest=$(curl -fsSL https://api.adoptium.net/v3/info/available_releases | jq .most_recent_feature_release)
           echo "latest GA JDK: $latest"
-          echo "matrix=$(jq -cn --arg l "$latest" '["25", $l] | unique')" >> "$GITHUB_OUTPUT"
+          include=$(jq -cn --arg l "$latest" '
+            [{os: "ubuntu-latest", jdk: "25"}, {os: "ubuntu-latest", jdk: $l}, {os: "macos-latest", jdk: $l}]
+            | unique')
+          echo "include=$include" >> "$GITHUB_OUTPUT"
 
   test:
     needs: jdks
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
-        jdk: ${{ fromJSON(needs.jdks.outputs.matrix) }}
+        include: ${{ fromJSON(needs.jdks.outputs.include) }}
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.os == 'macos-latest' && 'macOS aarch64' || 'Linux x86_64' }} / JDK ${{ matrix.jdk }}
 
@@ -58,10 +71,10 @@ jobs:
         run: make check
 
       - name: Install pytest
-        run: python3 -m pip install --break-system-packages pytest pytest-rerunfailures
+        run: python3 -m pip install --break-system-packages pytest pytest-rerunfailures pytest-xdist
 
       - name: pytest (all agents)
-        run: python3 -m pytest tests/ -v --reruns 2 --reruns-delay 5
+        run: python3 -m pytest tests/ -n auto --reruns 2 --reruns-delay 5
 
       - name: Package release agents (same as the nightly)
         run: scripts/package-release.sh dist
@@ -74,7 +87,7 @@ jobs:
           retention-days: 7
 
   lint:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     name: clang-format / clang-tidy
     steps:
       - uses: actions/checkout@v4
@@ -84,10 +97,10 @@ jobs:
           java-version: '25'
           distribution: 'sapmachine'
 
-      - name: Install LLVM 20 tools and zstd
+      - name: Install LLVM 20 tools and build dependencies
         run: |
-          pip install "clang-format==20.1.*" "clang-tidy==20.1.*"
-          brew install zstd
+          sudo apt-get update -q && sudo apt-get install -y cmake zlib1g-dev libzstd-dev
+          python3 -m pip install --break-system-packages "clang-format==20.1.*" "clang-tidy==20.1.*"
 
       - name: clang-format check
         run: make format-check

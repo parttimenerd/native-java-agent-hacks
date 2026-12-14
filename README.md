@@ -313,8 +313,8 @@ the library test TUs include doctest headers.
 
 ```sh
 # Python test suite (runs all agents, checks output)
-pip install pytest
-python3 -m pytest tests/ -v
+python3 -m pip install pytest pytest-xdist
+python3 -m pytest tests/ -n auto   # parallel: ~80 s instead of ~4 min
 
 # Individual agent smoke tests via make
 cd hotpatch           && make test

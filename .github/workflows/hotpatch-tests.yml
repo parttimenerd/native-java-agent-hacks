@@ -9,9 +9,17 @@ on:
     paths:
       - 'hotpatch/**'
       - '.github/workflows/hotpatch-tests.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: hotpatch-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  # macOS minutes cost 10x and CI's `make check` already runs the hotpatch
+  # suite on macOS for every push, so the macOS (incl. ASan) job is manual-only.
   macos-arm64:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

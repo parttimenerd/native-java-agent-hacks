@@ -21,7 +21,7 @@ test: $(TARGET) $(DEMO_CLASS)
 	@echo "=== thread-dump-spy: concrete-op doit vtable patches ==="
 	@set -o pipefail; output=$$(java -agentpath:$(CURDIR)/$(BUILD_DIR)/libthread_dump_spy.$(LIB_EXT) -cp $(BUILD_DIR) Demo 2>&1); \
 	rca() { printf '%s\n' "$$output" | grep -Eq "$$1" || { echo "MISS: $$1"; exit 1; }; }; \
-	printf '%s\n' "$$output" | head -60; \
+	printf '%s\n' "$$output"; \
 	rca 'patched doit\(\) on 3 concrete op classes'; \
 	rca 'VM_ThreadDump::doit\(\) #[0-9]+'; \
 	rca 'VM_PrintThreads::doit\(\) #[0-9]+'; \
