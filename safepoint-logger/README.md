@@ -21,7 +21,8 @@ wall-clock from `doit_prologue` to `doit_epilogue` on the *requesting* thread
 OS-level name and shows as `(unnamed)`), so it includes the time to reach the
 safepoint. Unnamed `GC` lines come from the JVMTI GC events (see Fallback).
 Thread names are the OS-level names (read without calling into the JVM); Linux
-truncates them to 15 characters, e.g. `Signal Dispatch`.
+truncates them to 15 characters, e.g. `Signal Dispatch` (JDK 27 shortens
+them in the middle instead: `Signal ..atcher`).
 
 Aggregated dashboard at `VMDeath` (one row per distinct op name):
 
@@ -93,6 +94,18 @@ make -C safepoint-logger check               # → PASS: safepoint-logger
 Options: `quiet` / `verbose` (the agent's own `[hotpatch]` messages only).
 Behavioural tests: `tests/agents/test_safepoint_logger.py` (line format,
 summary consistency, G1/Serial/Parallel/ZGC op names, SIGQUIT, revert).
+
+## Limitations
+
+- Only VM operations whose class (or an anchor base class: `VM_GC_Operation`,
+  `VM_ZOperation`, `VM_Operation`) can be matched by symbol name are hooked.
+  On JDK 27 identical code folding merges some empty overrides, so a few
+  classes are skipped (e.g. `VM_G1PauseRemark`, `VM_G1PauseCleanup`,
+  `VM_FindDeadlocks`); run with `verbose` to see which.
+- Thread names are OS-level names, read without calling into the JVM (Linux
+  truncates them to 15 characters).
+- The duration is measured on the requesting thread from `doit_prologue` to
+  `doit_epilogue`, so it includes time-to-safepoint.
 
 ## Verified on
 

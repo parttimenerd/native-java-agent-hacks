@@ -25,7 +25,7 @@
  *   static native void showCurrentThread()
  *   static native boolean isHidden()
  *
- * Verified on: SapMachine 25 aarch64 macOS.
+ * Verified on: SapMachine 25 and 27 Linux x86_64; JDK 26 and 27 aarch64 macOS.
  */
 
 #include "../hotpatch/hotpatch.h"
@@ -41,6 +41,19 @@
 #include <mutex>
 #include <atomic>
 #include <unordered_map>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Symbols (AGENTS.md #9: named constants, never raw literals at call sites)
+// ---------------------------------------------------------------------------
+
+// Thread::is_hidden_from_external_view() const
+// Mach-O form (double leading underscore); find_symbol() strips exactly one
+// leading underscore, so this probes "_ZNK..." on Linux ELF too.
+HP_MANGLE(thread_is_hidden_from_external_view, "__ZNK6Thread28is_hidden_from_external_viewEv");
+
+// vtable for JavaThread
+HP_MANGLE(javathread_vtable, "__ZTV10JavaThread");
 
 // ---------------------------------------------------------------------------
 // Per-thread vtable patches
@@ -61,13 +74,66 @@ static bool replacement_is_hidden(void* /*self*/) {
     return true;
 }
 
+// JavaThread::is_Java_thread() const — declared 4 virtuals before
+// is_hidden_from_external_view in thread.hpp; used as an ordering anchor.
+HP_MANGLE(javathread_is_java_thread, "__ZNK10JavaThread14is_Java_threadEv");
+
 // is_hidden_from_external_view is defined on Thread (base class), not
-// overridden by JavaThread — scan the JavaThread vtable, match the Thread
-// implementation via demangled name.
-// Thread::is_hidden_from_external_view() const — single zero-arg overload, virtual;
-// const anchor pins it against the libjvm symbols.
-static const hp::SlotSpec k_is_hidden_slot =
-    HP_SLOT_INHERITED_ARGS(JavaThread, Thread, is_hidden_from_external_view, const);
+// overridden by JavaThread, so the JavaThread vtable slot holds the address of
+// Thread::is_hidden_from_external_view().
+//
+// A demangled-name scan (hp::SlotSpec) is unreliable here: the linker folds
+// (ICF) the trivial `return false` Thread predicates (is_VM_thread,
+// is_Compiler_thread, is_service_thread, is_hidden_from_external_view, ...)
+// into ONE code address, so reverse-resolving a slot pointer to a name returns
+// an arbitrary alias, and a plain address scan matches several slots.
+// Resolution therefore: collect every slot holding the target address, then
+// disambiguate by declaration order relative to JavaThread::is_Java_thread()
+// (the only non-folded neighbour), falling back to a unique match or to the
+// verified slot number from SapMachine 25.
+static constexpr int kExpectedHiddenSlot = 10;     // verified SapMachine 25 / 27
+static constexpr int kHiddenAfterIsJavaThread = 4; // is_Java_thread, Compiler, service, hidden
+
+static int resolve_is_hidden_slot() {
+    void* vt = hp::find_symbol("libjvm", javathread_vtable);
+    void* target = hp::find_symbol("libjvm", thread_is_hidden_from_external_view);
+    if (!vt || !target) return -1;
+    void** base = (void**)vt + 2;
+    int n = hp::vtable_nslots("libjvm", javathread_vtable);
+    if (n <= 0) return -1;
+    std::vector<int> cands;
+    for (int i = 0; i < n; i++)
+        if (base[i] == target) cands.push_back(i);
+    if (cands.empty()) {
+        HP_ERR("is_hidden_from_external_view address not present in JavaThread vtable");
+        return -1;
+    }
+    auto has = [&](int s) {
+        for (int c : cands)
+            if (c == s) return true;
+        return false;
+    };
+    if (cands.size() == 1) return cands[0];
+    HP_INFO("is_hidden_from_external_view address is shared by %zu vtable slots (ICF)",
+            cands.size());
+    void* anchor = hp::find_symbol("libjvm", javathread_is_java_thread, true);
+    if (anchor) {
+        for (int i = 0; i < n; i++) {
+            if (base[i] == anchor && has(i + kHiddenAfterIsJavaThread)) {
+                HP_INFO("is_hidden slot %d chosen via is_Java_thread anchor (slot %d)",
+                        i + kHiddenAfterIsJavaThread, i);
+                return i + kHiddenAfterIsJavaThread;
+            }
+        }
+    }
+    if (has(kExpectedHiddenSlot)) {
+        HP_INFO("is_hidden slot %d chosen from expected value", kExpectedHiddenSlot);
+        return kExpectedHiddenSlot;
+    }
+    HP_ERR("cannot disambiguate is_hidden_from_external_view among %zu aliased slots",
+           cands.size());
+    return -1;
+}
 
 // ---------------------------------------------------------------------------
 // JVMTI helper: resolve jthread → native JavaThread*
@@ -98,8 +164,10 @@ static bool hide_thread(JNIEnv* jni, void* native_thread, jthread thread) {
     uintptr_t key = (uintptr_t)native_thread;
     if (g_hidden_threads.count(key)) return true;
 
+    static const int slot = resolve_is_hidden_slot();
+    if (slot < 0) return false;
     auto* patch = new hp::InstanceVtablePatch();
-    if (!patch->apply(native_thread, k_is_hidden_slot, (void*)replacement_is_hidden)) {
+    if (!patch->apply(native_thread, slot, (void*)replacement_is_hidden, 96)) {
         delete patch;
         return false;
     }

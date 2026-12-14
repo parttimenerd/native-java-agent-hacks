@@ -230,6 +230,49 @@ Platform support per agent: see [Platform support](#platform-support). Columns b
 
 ---
 
+## Known limitations
+
+This is research code that patches HotSpot internals. Every agent discovers
+symbols, vtable slots and struct offsets at load time and refuses (or
+disengages) rather than patching blindly, but the following limits apply.
+
+**Across all agents**
+
+- **HotSpot only, JDK 25 and the latest release.** Other JDK versions and
+  non-HotSpot VMs (OpenJ9, GraalVM native images) are unsupported. A new JDK
+  can rename, inline or devirtualize the functions an agent hooks; the agent
+  then logs what it could not patch and stays inactive for that part.
+- **Tested on macOS aarch64 and Linux x86_64 only.** Linux aarch64 is only
+  covered by the `hotpatch` library tests, not by the agent suites.
+- **Identical code folding (JDK 27+).** The linker merges functions with
+  identical machine code (e.g. many empty `doit()` / `doit_prologue()`
+  bodies), so a vtable slot can resolve to *another* class's symbol name.
+  `hp::find_vtable_slot` matches slots by name and then cannot find them;
+  affected classes are skipped (see *How Vtable Slots Are Found*).
+- **JIT-compiled callers bypass `Method*` surgery.** Agents that swap
+  interpreter entry points (math-live, interrupt-suppressor,
+  system-gc-interceptor, npe-stub mode 0, …) only see interpreted call
+  sites; their READMEs say when `-Xint` is required.
+- **Load at startup.** Most agents must be loaded with `-agentpath`; only
+  some support `jcmd <pid> JVMTI.agent_load` (each README says which).
+- **Not for production.** Nothing here is supported; a JVM change can make an
+  agent refuse to load.
+
+**Per agent**
+
+| Agent | Limitation |
+|---|---|
+| `heap-dumper-sanitizer` | Redacts primitive-array contents only (incl. `String` data) — scalar fields, references and names stay; one dump at a time; a refused `jcmd GC.heap_dump` prints nothing in `jcmd`, only in the target JVM's log; dumps taken before a dynamic attach are not sanitized |
+| `tty-capture` | Only output that goes through HotSpot's `tty` (plus `-Xlog` with `capture_ul`); not `System.out`/`System.err`. `tty_ws` has no authentication or TLS (loopback-only by default). Captured `-Xlog` lines are not column-padded like the console |
+| `safepoint-logger` | Thread names are OS-level names (Linux: max 15 chars). On JDK 27 some VM-op classes are skipped because of identical code folding (e.g. `VM_G1PauseRemark`, `VM_FindDeadlocks`) |
+| `npe-stub` | Mode 0 needs `-Xint` and only translates faulting NPEs (not `throw new NullPointerException()`); mode 1 needs compact object headers (`-XX:+UseCompactObjectHeaders` on JDK 25); mode 2 is a crash demo |
+| `math-live` | Interpreted call sites only (`-Xint` for full coverage); stub pages stay mapped after revert because a thread may still be executing them |
+| `method-call-counter` | Overloads: first matching name wins; max 16 targets; native/abstract methods rejected; targets are made non-compilable to keep counts exact |
+| `jfr-gz-writer` | Needs libzstd at build and run time, so it is not part of the nightly binaries |
+| `gc-toggle`, `allocation-tracker`, `memory-pool-faker` | G1 only (refuse or stay inert under other collectors) |
+| `suspend-immunity` | The JDK 28+ fallback slot was never run on a real JDK 28 |
+| Timing-based demos (`jfr-throttle-override`, `intrinsic-killer`, `handshake-watch`) | Thresholds tuned on fast machines; very slow CI hosts may need reruns |
+
 ## Building
 
 **Requirements:** macOS (aarch64) or Linux (x86_64) · OpenJDK / SapMachine 25 or latest (27) · Clang++ C++17 · Maven 3 (math-live only) · Node.js (math-live tests only)
@@ -295,6 +338,8 @@ Slot numbers are discovered at agent load time — nothing is hardcoded. The `HP
 3. Returns the first slot whose demangled name matches `ClassName::methodName(`.
 
 This means patches survive vtable reorderings between JDK minor versions as long as the class and method names stay the same. If a class is renamed or the method is removed, the patch simply fails at load time with a clear error rather than writing to the wrong slot.
+
+The catch is identical code folding: when the linker merges two functions with identical bodies (common for empty overrides on JDK 27), `dladdr` reports the surviving symbol, which may belong to a different class. Name matching then fails and the patch is skipped with a log line — safe, but the class goes unobserved. Agents that must find such a slot use a documented fallback (e.g. npe-stub borrows the `doit()` slot index from another `VM_Operation` subclass, since all subclasses share one vtable layout).
 
 To inspect what slots are present in your `libjvm`:
 

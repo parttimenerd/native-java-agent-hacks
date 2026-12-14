@@ -260,6 +260,21 @@ flag combinations). Measured on SapMachine 25, Apple M3 Pro: about 500 ns per
 captured write, < 0.2% wall-clock overhead on Renaissance, ~4× gzip ratio on
 PrintCompilation output.
 
+## Limitations
+
+- Captures only what HotSpot writes through its `tty` stream (and, with
+  `capture_ul`, Unified Logging stdout/stderr outputs). `System.out` /
+  `System.err` and `-Xlog:...:file=` outputs are not captured.
+- `tty_ws` has no authentication or TLS. It binds 127.0.0.1 by default;
+  `bind=0.0.0.0` exposes the stream to anyone who can reach the port.
+- Captured `-Xlog` lines carry `[uptime][level][tags]` decorations but not
+  the console's column padding.
+- On a real unload (`Agent_OnUnload` without JVM exit) `tty_ws` server and
+  client threads may still be running when the library is unmapped; normal
+  JVM exit is fine.
+- Load at startup (`-agentpath`); `jcmd JVMTI.agent_load` works but needs the
+  extra quoting described under Troubleshooting.
+
 ## Verified on
 
 - SapMachine / OpenJDK 25 · aarch64 · macOS Sequoia (also SapMachine 26)

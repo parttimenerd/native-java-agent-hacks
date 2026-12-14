@@ -137,6 +137,8 @@ def test_safepoint_logger_collector_matrix_names_ops(gc_flags, want_ops, tmp_pat
     assert "A fatal error has been detected" not in out, out[-2000:]
 
 
+# Linux caps OS thread names at 15 chars: older JDKs cut "Signal Dispatcher" to
+# "Signal Dispatch", JDK 27 elides the middle ("Signal ..atcher").
 def test_safepoint_logger_names_signal_triggered_op(tmp_path):
     """SIGQUIT (thread dump + deadlock check) runs VM operations requested by
     the Signal Dispatcher thread: a named line with that thread must appear."""
@@ -153,7 +155,7 @@ def test_safepoint_logger_names_signal_triggered_op(tmp_path):
     finally:
         stop(proc)
     out = log.read_text(errors="replace")
-    assert re.search(r"^\[safepoint\] (?!GC\b)\S+ \d+\.\d+ms thread=.*Signal Dispatch(?:er)?$",
+    assert re.search(r"^\[safepoint\] (?!GC\b)\S+ \d+\.\d+ms thread=.*Signal (?:Dispatch(?:er)?|\.\.atcher)$",
                      out, re.M), out[-3000:]
     assert "patches reverted" in out, "SIGTERM shutdown must still revert"
 
@@ -189,10 +191,10 @@ def test_safepoint_logger_names_print_threads_on_sigquit(tmp_path):
         _wait_for(log, r"safepoint-logger: loading", 10)
         time.sleep(1.5)
         proc.send_signal(signal.SIGQUIT)
-        out = _wait_for(log, r"^\[safepoint\] PrintThreads \d+\.\d+ms thread=.*Signal Dispatch(?:er)?$")
+        out = _wait_for(log, r"^\[safepoint\] PrintThreads \d+\.\d+ms thread=.*Signal (?:Dispatch(?:er)?|\.\.atcher)$")
     finally:
         stop(proc)
-    assert re.search(r"^\[safepoint\] PrintThreads \d+\.\d+ms thread=.*Signal Dispatch(?:er)?$",
+    assert re.search(r"^\[safepoint\] PrintThreads \d+\.\d+ms thread=.*Signal (?:Dispatch(?:er)?|\.\.atcher)$",
                      out, re.M), out[-3000:]
 
 

@@ -118,4 +118,10 @@ while hidden and reappears after `showCurrentThread()`.
 ## Verified on
 
 SapMachine 25 · aarch64 · macOS Sequoia  
-SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
+SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)  
+OpenJDK 26 and 27 · aarch64 · macOS  
+SapMachine 27.0.1.1 · x86_64 · Linux
+
+Note: on Linux x86_64 JDK 27 the linker folds (ICF) the trivial `Thread::is_*` predicates onto one
+code address, so several JavaThread vtable slots share the same pointer. The agent disambiguates by
+declaration order relative to `JavaThread::is_Java_thread()` (logged at info level).

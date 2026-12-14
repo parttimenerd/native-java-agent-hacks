@@ -297,7 +297,12 @@ static const char* k_op_classes[] = {
 };
 
 // Anchors to try, most-derived first.
-static const char* k_anchor_classes[] = {"VM_GC_Operation", "VM_Operation"};
+// Classes whose entry the linker folded into another function's symbol (e.g.
+// JDK 27 VM_G1PauseRemark::doit_prologue == VM_Operation::doit_prologue under
+// a different alias) cannot be resolved by name and are skipped with a debug
+// line; the patch API (hotpatch) matches slots by symbol name only.
+// VM_ZOperation: JDK 27+ gives the ZGC phases their own doit_prologue/epilogue.
+static const char* k_anchor_classes[] = {"VM_GC_Operation", "VM_ZOperation", "VM_Operation"};
 
 // Patch one concrete op class. Returns 1 if both hooks are live (vtable +
 // originals recorded in g_op_hooks), 0 if the class is absent/uses a
@@ -319,7 +324,7 @@ static int try_patch_class(const char* cls) {
     int epi_slot = -1;
     const char* impl_pro = nullptr;
     const char* impl_epi = nullptr;
-    const char* anchors[] = {k_anchor_classes[0], k_anchor_classes[1], cls};
+    const char* anchors[] = {k_anchor_classes[0], k_anchor_classes[1], k_anchor_classes[2], cls};
     int saved_level = hp::g_log_level;
     hp::g_log_level = -1;
     for (const char* impl : anchors) {

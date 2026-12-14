@@ -175,6 +175,18 @@ static bool build_vm_op() {
     if (doit_slot < 0)
         doit_slot = hp::find_vtable_slot(
             HP_SLOT_INHERITED_ARGS(VM_ForceSafepoint, VM_Operation, doit, ), 20);
+    // Newer JDKs (SapMachine 27 x86_64) fold VM_ForceSafepoint's empty doit()
+    // into an identical-code alias whose symbol name is another function's, so
+    // no name above matches. Every VM_Operation subclass shares one vtable
+    // layout, so borrow the slot index from any sibling op with a distinctly
+    // named doit() of its own.
+    if (doit_slot < 0) {
+        doit_slot = hp::find_vtable_slot(HP_SLOT_ARGS(VM_PrintThreads, doit, ), 20);
+        if (doit_slot >= 0)
+            fprintf(stderr, "safepoint_hijack: doit() slot %d borrowed from VM_PrintThreads\n",
+                    doit_slot);
+    }
+    if (doit_slot < 0) doit_slot = hp::find_vtable_slot(HP_SLOT_ARGS(VM_ThreadDump, doit, ), 20);
     if (doit_slot < 0) {
         fprintf(stderr, "safepoint_hijack: could not locate doit() slot — not triggering\n");
         return false;
