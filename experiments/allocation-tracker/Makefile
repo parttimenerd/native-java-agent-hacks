@@ -1,16 +1,23 @@
 include ../../common.mk
 
-TARGETS = liballocation_tracker.$(LIB_EXT)
-all: $(TARGETS) Demo.class
+BUILD_DIR = build
 
-liballocation_tracker.$(LIB_EXT): allocation_tracker.cpp $(HOTPATCH_H)
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+TARGET = $(BUILD_DIR)/liballocation_tracker.$(LIB_EXT)
+DEMO_CLASS = $(BUILD_DIR)/Demo.class
+
+all: $(TARGET) $(DEMO_CLASS)
+
+$(TARGET): allocation_tracker.cpp $(HOTPATCH_H) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 
-Demo.class: Demo.java
-	javac $(JAVAC_FLAGS) Demo.java
+$(DEMO_CLASS): Demo.java | $(BUILD_DIR)
+	javac $(JAVAC_FLAGS) -d $(BUILD_DIR) Demo.java
 
-test: liballocation_tracker.$(LIB_EXT) Demo.class
-	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/liballocation_tracker.$(LIB_EXT) -cp . Demo 2>&1); \
+test: $(TARGET) $(DEMO_CLASS)
+	@set -o pipefail; set -e; output=$$(java -agentpath:$(CURDIR)/$(BUILD_DIR)/liballocation_tracker.$(LIB_EXT) -cp $(BUILD_DIR) Demo 2>&1); \
 	printf '%s\n' "$$output" | head -50; \
 	printf '%s\n' "$$output" | grep -qE 'patched G1CollectedHeap::mem_allocate'; \
 	printf '%s\n' "$$output" | grep -q 'successfully patched G1CollectedHeap::allocate_new_tlab()'; \
@@ -24,4 +31,5 @@ check: test
 	@echo "PASS: allocation-tracker"
 
 clean:
-	rm -f $(TARGETS) Demo.class
+	rm -rf $(BUILD_DIR)
+	rm -f Demo.class liballocation_tracker.dylib liballocation_tracker.so

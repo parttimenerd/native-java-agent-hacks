@@ -1,32 +1,46 @@
-"""thread-namer."""
+"""thread-namer — per-thread JavaThread::name() vtable patch + Thread.name field."""
 import re
 
-from conftest import REPO, agent, lib_ext, run
+from conftest import agent, agent_cp, run
+
+_AGENT = agent("thread-namer")
+_CP = agent_cp("thread-namer")
+
 
 def test_thread_namer_produces_names():
     out, code = run([
-        "java", f"-agentpath:{REPO}/thread-namer/libthread_namer.{lib_ext()}",
-        "-cp", f"{REPO}/thread-namer", "ThreadNamer",
+        "java", f"-agentpath:{_AGENT}", "-cp", _CP, "ThreadNamer",
     ])
     assert code == 0, f"thread-namer exited {code}:\n{out}"
     # Agent patches C++ vtable (Layer 1) and Java Thread.name field (Layer 2)
     assert "patched" in out, \
         f"Expected '[hotpatch] patched' lines in output:\n{out}"
     # Thread.getName() must return random adjective-noun names (Layer 2 visible in demo output)
-    import re
     assert re.search(r'\w+-\w+', out), \
         f"Expected adjective-noun names in Thread.getName() output:\n{out}"
 
 
 def test_thread_namer_produces_distinct_adjective_noun_names():
     out, code = run([
-        "java", f"-agentpath:{agent('thread-namer')}",
-        "-cp", f"{REPO}/thread-namer", "ThreadNamer",
+        "java", f"-agentpath:{_AGENT}", "-cp", _CP, "ThreadNamer",
     ], timeout=90)
     assert code == 0, f"thread-namer exited {code}:\n{out}"
     names = set(re.findall(r"→ ([a-z]+-[a-z]+)\s*$", out, re.M))
     assert len(names) >= 4, \
         f"Expected >= 4 distinct adjective-noun thread names, got {names}:\n{out}"
+
+
+def test_thread_namer_reverts_on_vmdeath():
+    """Every per-instance vtable copy must be reverted or freed on VMDeath, and
+    the JVM must exit cleanly."""
+    out, code = run([
+        "java", f"-agentpath:{_AGENT}", "-cp", _CP, "ThreadNamer",
+    ], timeout=90)
+    assert code == 0, f"thread-namer exited {code}:\n{out}"
+    assert re.search(r"instance vtable\(s\) restored,.*dead-thread", out), \
+        f"missing VMDeath revert summary:\n{out}"
+    assert "A fatal error has been detected" not in out, out
+    assert "hs_err" not in out, out
 
 
 # ── targeted-name selection: an optional thread-name argument scopes renaming ─
@@ -35,8 +49,8 @@ def test_thread_namer_produces_distinct_adjective_noun_names():
 
 def test_target_main_renames_only_main():
     out, code = run([
-        "java", f"-agentpath:{agent('thread-namer')}=main",
-        "-cp", f"{REPO}/thread-namer", "ThreadNamer",
+        "java", f"-agentpath:{_AGENT}=main",
+        "-cp", _CP, "ThreadNamer",
     ], timeout=90)
     assert code == 0, f"rc={code}:\n{out}"
     assert "loaded (target=main)" in out, f"missing target scope:\n{out}"
@@ -45,8 +59,8 @@ def test_target_main_renames_only_main():
 
 def test_non_matching_target_renames_nothing_without_crash():
     out, code = run([
-        "java", f"-agentpath:{agent('thread-namer')}=NoSuchThread",
-        "-cp", f"{REPO}/thread-namer", "ThreadNamer",
+        "java", f"-agentpath:{_AGENT}=NoSuchThread",
+        "-cp", _CP, "ThreadNamer",
     ], timeout=90)
     assert code == 0, f"rc={code}:\n{out}"
     assert "loaded (target=NoSuchThread)" in out, f"missing target scope:\n{out}"
@@ -59,8 +73,8 @@ def test_target_name_containing_log_keyword_is_not_dropped():
     parser must match log keywords as whole words, not substrings. Previously
     '=quiet-worker' was silently dropped and ALL threads got renamed."""
     out, code = run([
-        "java", f"-agentpath:{agent('thread-namer')}=quiet-worker",
-        "-cp", f"{REPO}/thread-namer", "ThreadNamer",
+        "java", f"-agentpath:{_AGENT}=quiet-worker",
+        "-cp", _CP, "ThreadNamer",
     ], timeout=90)
     assert code == 0, f"rc={code}:\n{out}"
     # Behavioural assertion (the 'loaded (target=...)' INFO line is itself

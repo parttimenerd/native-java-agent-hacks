@@ -5,7 +5,8 @@ and install status — without interfering with compilation.
 
 ## Technique
 
-Patches vtable slot 4 of `C2Compiler::compile_method()`. The replacement
+Patches the `C2Compiler::compile_method()` vtable slot (slot 4 on SapMachine
+25, resolved at load time via `hp::find_vtable_slot`). The replacement
 extracts the method name via `ciMethod::print_short_name()` (optional — falls
 back gracefully if the symbol is absent), logs to stderr, then tail-calls the
 original so compilation proceeds normally.
@@ -18,6 +19,22 @@ make test
 
 Runs warm-up loops on `fib()` and `sumLoop()` to trigger tier-4 C2
 compilation. `[jit-logger]` lines appear on stderr for each compiled method.
+
+## Output
+
+```
+[jit-logger] #1  bci=4  install=yes  method= Demo::sumLoop     <- OSR compile (bci >= 0)
+[jit-logger] #2  bci=-1  install=yes  method= Demo::sumLoop    <- normal compile
+...
+[hotpatch] jit-logger: 42 compilations observed; patch reverted
+```
+
+Only C2 is hooked: with `-XX:TieredStopAtLevel=1` or `-Xint` the agent sees
+zero compilations.
+
+## Options
+
+`quiet` | `verbose` (log level only; per-compilation lines are always printed).
 
 ## Notes
 

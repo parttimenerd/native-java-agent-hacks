@@ -4,10 +4,10 @@
  *
  * After a GC that unloads classes, the JVM recomputes the Metaspace "high
  * water mark" via MetaspaceGC::compute_new_size(). That static function reads
- * the current committed size and the (one-shot) _shrink_factor request flag,
- * then rewrites the static MetaspaceGC::_capacity_until_GC threshold: raising
- * it lets Metaspace GROW before the next GC-induced collection; lowering it
- * SHRINKS the threshold so an OOM/GC is triggered sooner. Each call is one
+ * the current committed size and the _shrink_factor damping percentage, then
+ * rewrites the static MetaspaceGC::_capacity_until_GC threshold: raising it
+ * lets Metaspace GROW before the next GC-induced collection; lowering it
+ * SHRINKS the threshold so a GC is triggered sooner. Each call is one
  * grow/shrink/steady decision, and its outcome is exactly the sign of the
  * delta in _capacity_until_GC across the call.
  *
@@ -18,8 +18,9 @@
  * the original (through the bounce stub) and classifies the decision.
  *
  * compute_new_size() runs on the VMThread inside a GC epilogue with JVM locks
- * held, so the hook is strictly async-signal-safe (rule 8): atomic loads of
- * the two statics, atomic counters, clock_gettime — no malloc, no JVM calls.
+ * held, so the hook is strictly async-signal-safe (rule 8): plain loads of the
+ * two statics, atomic counters, snprintf into a stack buffer + write(2) for
+ * the verbose line — no stdio locks, no malloc, no JVM calls.
  * The two statics are located by their Itanium-mangled __DATA symbols via
  * hp::find_symbol (named through HP_MANGLE — never raw literals, rule 9).
  * All patches revert on VMDeath / Agent_OnUnload.
@@ -36,7 +37,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <ctime>
+#include <unistd.h>
 
 // MetaspaceGC::_capacity_until_GC — size_t; bytes of Metaspace that may be
 // committed before the next GC-induced collection is triggered. The grow /
@@ -44,9 +45,10 @@
 // field's delta across the call.
 HP_MANGLE(metaspace_capacity_until_gc,
           "__ZN11MetaspaceGC18_capacity_until_GCE"); // MetaspaceGC::_capacity_until_GC (size_t)
-// MetaspaceGC::_shrink_factor — uint; a one-shot 0..100 "requested shrink"
-// percentage, set externally (e.g. jcmd GC.class_stats) and consumed (zeroed)
-// by compute_new_size().
+// MetaspaceGC::_shrink_factor — uint; the percentage of the computed excess
+// that the next shrink may give back.  compute_new_size() maintains it as
+// damping: reset to 0 by any call that does not shrink, otherwise stepped
+// 0 -> 10 -> 40 -> 100 on successive shrink attempts.
 HP_MANGLE(metaspace_shrink_factor,
           "__ZN11MetaspaceGC14_shrink_factorE"); // MetaspaceGC::_shrink_factor (uint)
 
@@ -103,7 +105,11 @@ static void hook_compute_new_size() {
                          "[metaspace-gsw] %s: capacity_until_GC %zu -> %zu bytes "
                          "(shrink_factor=%u)\n",
                          decision, cap_before, cap_after, shrink_req);
-        if (n > 0) fwrite(buf, 1, (size_t)n, stderr);
+        if (n > 0) {
+            if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+            ssize_t ignored = write(STDERR_FILENO, buf, (size_t)n);
+            (void)ignored;
+        }
     }
 }
 
@@ -143,7 +149,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     g_shrink_factor = (volatile uint32_t*)hp::find_symbol("libjvm", metaspace_shrink_factor);
     if (!g_capacity_until_gc || !g_shrink_factor) {
         HP_ERR("metaspace-grow-shrink-watch: MetaspaceGC statics not found (capacity=%p shrink=%p) "
-               "— agent inert",
+               "— refusing to load",
                (void*)g_capacity_until_gc, (void*)g_shrink_factor);
         return JNI_ERR;
     }
@@ -151,7 +157,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     auto& p = g_ctx.patch_inline(HP_FN(MetaspaceGC, compute_new_size),
                                  (compute_new_size_fn_t)hook_compute_new_size);
     if (!g_ctx.ok()) {
-        HP_ERR("metaspace-grow-shrink-watch: compute_new_size inline patch failed — agent inert");
+        HP_ERR("metaspace-grow-shrink-watch: compute_new_size inline patch failed");
         return JNI_ERR;
     }
     g_orig = p.orig; // bounce stub typed as the original signature
@@ -161,8 +167,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
-    if (!hp::setup_events(jvmti, "metaspace-grow-shrink-watch", cbs, {JVMTI_EVENT_VM_DEATH}))
+    if (!hp::setup_events(jvmti, "metaspace-grow-shrink-watch", cbs, {JVMTI_EVENT_VM_DEATH})) {
+        g_ctx.shutdown(); // no VMDeath callback will ever run to undo it
         return JNI_ERR;
+    }
     return JNI_OK;
 }
 

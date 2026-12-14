@@ -17,6 +17,8 @@ whose cooldown has elapsed.  Each hook independently controls:
   and max to coincide. The `Listener` variant also receives the committed
   capacity, so the reported `pct`/`capBytes` are always consistent.
 - **fullGcFirst** — optionally trigger a full GC and re-check before firing
+  (G1 only; under other collectors, or when the triggering GC was already a
+  full GC, the hook fires without the extra collection)
 - **cooldown** — minimum seconds between consecutive firings (default: 60 s)
 
 ## Java API
@@ -41,7 +43,17 @@ tok.cancel();
 ```
 
 The API jar is auto-added to the bootstrap classpath by the agent, so
-`HeapWatermark` is accessible regardless of the application classloader.
+`HeapWatermark` is accessible regardless of the application classloader. The
+agent looks for `heap-watermark-hooks-api.jar` in the directory that holds the
+agent library; `make all` puts both into `build/`. Compile your application
+against `build/heap-watermark-hooks-api.jar`, run it with only the agent:
+
+```sh
+java -agentpath:$PWD/build/libheap_watermark_hooks.dylib -cp app.jar MyApp
+```
+
+Agent options: none besides the shared log-level keywords (`verbose`,
+`debug`, `quiet`, …).
 
 ## Supported GCs
 
@@ -87,6 +99,10 @@ JNI method IDs are resolved lazily on the first GC (Java is not yet up at
 agent load time).  A `pthread_mutex` + `UNINIT/READY/FAILED` state machine
 ensures init runs at most once and never retries after failure.
 
+Whether the triggering GC was already a full collection is decided by the GC
+operation's vptr (`VM_G1CollectFull`, `VM_GC_HeapInspection`), not by reading
+`VM_GC_Operation::_full` — that field is not in `gHotSpotVMStructs`.
+
 **fullGcFirst safety:** skipped when heap is ≥ 92 % full (a second GC at that
 pressure is unlikely to reclaim enough and risks an OOM crash).  Also guarded
 by a `compare_exchange` so only one thread drives the secondary GC at a time.
@@ -103,7 +119,7 @@ Requires: Maven 3, JDK 25, Clang++ C++17, Apple Silicon macOS Sequoia.
 
 ```sh
 make test                    # G1GC demo
-pytest tests/test_agents.py -k heap_watermark_hooks -v   # 8 pytest cases
+pytest tests/agents/test_heap_watermark_hooks.py -v
 ```
 
 The demo registers hooks at 40 %, 55 %, and 70 % (with `fullGcFirst`),
@@ -114,7 +130,10 @@ allocates until all three fire, then asserts:
 - `HOOK-DEREGISTER-OK` — a pre-cancelled hook never fired
 - `DEMO-PASS`
 
-The pytest suite also runs the demo under SerialGC and ParallelGC.
+The pytest suite also runs the demo under SerialGC and ParallelGC, and checks
+threshold/cooldown semantics (a 100 % hook never fires, a 1 h cooldown fires
+once), throwing and allocating listeners, revert-on-exit, and that a double
+load is refused.
 
 ## Limitations
 
@@ -125,9 +144,10 @@ The pytest suite also runs the demo under SerialGC and ParallelGC.
   its hook-dispatch worker; a worker wedged in user callback code is abandoned
   (it is a daemon and dies with the process) rather than hanging JVM shutdown.
 
-## Platform
+## Verified on
 
 SapMachine / OpenJDK 25 · aarch64 · macOS Sequoia  
 SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)  
-Vtable slot numbers confirmed for this build; verify with `nm`/`lldb` on
-other JVM versions before use.
+Vtable slots are discovered at load time (`hp::find_vtable_slot`); op classes
+missing from a given JVM build (e.g. `VM_GC_Sync_Operation` on JDK 26) are
+skipped with a log line.

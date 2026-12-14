@@ -17,16 +17,17 @@ namespace ih {
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
-// Resolve the interpreter symbols and reset counters.  Sets this engine's log
-// level.  Returns false on an unsupported JVM (symbols absent); callers should
-// then stay inert.  Call once, after VMInit (the dispatch table is only
-// populated once the interpreter has been generated).
+// Resolve the interpreter symbols and reset counters.  Returns false on an
+// unsupported JVM (symbols absent); callers should then stay inert.  Call once,
+// after VMInit (the dispatch table is only populated once the interpreter has
+// been generated).  log_level is passed explicitly because hp::g_log_level is
+// a per-translation-unit static.
 bool core_init(int log_level);
 
 // Revert every hook and restore the dispatch tables.  Call on VMDeath.
 void revert_all();
 
-// True if runtime hook codegen is available on this architecture (x86_64).
+// True if runtime hook codegen is available on this architecture (x86_64, aarch64).
 // When false, discovery still works but add_print_hook() refuses.
 bool hooking_supported();
 
@@ -36,7 +37,6 @@ int num_codes();                  // number of bytecode values (Bytecodes::_name
 const char* bc_name(int bc);      // mnemonic, or "?" if unknown/unavailable
 int name_to_bc(const char* name); // bytecode number, or -1
 void* codelet(int bc);            // live interpreter codelet addr, or nullptr
-bool has_bytecode(int bc);        // true if this opcode has a codelet
 void discover_dump();             // print the full map to stderr
 
 // ── Hooking ──────────────────────────────────────────────────────────────────

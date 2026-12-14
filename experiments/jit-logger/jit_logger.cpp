@@ -1,9 +1,16 @@
 /*
  * jit-logger — educational vtable hack
  *
- * Patches C2Compiler::compile_method() (slot 4) to log every JIT compilation:
- * class::method name, entry BCI, and whether code is being installed.
- * Calls through to the original — compilation proceeds normally.
+ * Patches C2Compiler::compile_method() (vtable slot resolved at load time;
+ * slot 4 on SapMachine 25) to log every C2 compilation: class::method name,
+ * entry BCI (-1 = normal compile, >= 0 = OSR compile at that loop header) and
+ * whether code is being installed. Calls through to the original —
+ * compilation proceeds normally. C1 compilations are not seen.
+ *
+ * Output: "[jit-logger] #N  bci=B  install=yes|no  method=" goes to stderr,
+ * the method name itself is printed by ciMethod::print_short_name() into the
+ * JVM's `tty` stream (stdout), then the newline goes to stderr again. Merge
+ * both streams (2>&1) for intact lines.
  *
  * Category: 🎓 Educational
  */
@@ -14,6 +21,7 @@
 #include "slots.h"
 
 #include <atomic>
+#include <pthread.h>
 #include <string.h>
 
 // 'static outputStream* tty' — internal-linkage mangling; the two underscore
@@ -29,7 +37,6 @@ struct DirectiveSet;
 using compile_method_fn_t = void (*)(void*, ciEnv*, ciMethod*, int, bool, DirectiveSet*);
 // print_short_name(outputStream*) — we pass tty (global outputStream*)
 using print_short_name_fn_t = void (*)(ciMethod*, void* stream);
-using get_tty_fn_t = void**(); // tty is a global: outputStream* tty
 
 // ── globals ───────────────────────────────────────────────────────────────
 static hp::AgentContext g_ctx("jit-logger");
@@ -46,16 +53,16 @@ static void replacement_compile_method(void* self, ciEnv* env, ciMethod* target,
                                        bool install_code, DirectiveSet* directive) {
     uint64_t n = g_count.fetch_add(1) + 1;
 
-    // Print directly to tty via ciMethod::print_short_name if available
+    // compile_method runs on a CompilerThread outside any safepoint and
+    // without JVM locks held, so plain stdio is acceptable here (rule 8).
     if (g_print_short_name && g_tty) {
-        // Use fprintf to stderr so it doesn't interleave with tty.  The mutex
-        // keeps the prefix/name/newline triple of one record adjacent — without
-        // it two compiler threads' prefixes merge into a single line.
+        // The mutex keeps the prefix/name/newline triple of one record
+        // adjacent — without it two compiler threads' prefixes merge into a
+        // single line.
         pthread_mutex_lock(&g_log_lock);
         fprintf(stderr, "[jit-logger] #%lu  bci=%d  install=%s  method=", (unsigned long)n,
                 entry_bci, install_code ? "yes" : "no");
-        // print_short_name writes to the outputStream we pass
-        g_print_short_name(target, g_tty);
+        g_print_short_name(target, g_tty); // name -> tty (stdout)
         fprintf(stderr, "\n");
         pthread_mutex_unlock(&g_log_lock);
     } else {

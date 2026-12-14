@@ -21,8 +21,8 @@ original, then reports completion — snprintf + bare `write()` only, since
 
 An earlier version patched only `VM_ThreadDump` and was **silently inert for
 jcmd/jstack**: since JDK 24 `ThreadDumpDCmd` executes `VM_PrintThreads` +
-`VM_FindDeadlocks`, each dispatched through its own concrete vtable. The round-5
-adversarial probe triggered all four dump paths and counted zero hits.
+`VM_FindDeadlocks`, each dispatched through its own concrete vtable, so jcmd,
+jstack and SIGQUIT dumps went unnoticed.
 
 ## Demo
 
@@ -34,6 +34,11 @@ Triggers three thread dumps via different APIs: `ThreadMXBean.dumpAllThreads()`,
 `ThreadMXBean.getThreadInfo(allIds, MAX_DEPTH)`, and `jcmd Thread.print`.
 `VM_ThreadDump` hits come from the MXBean dumps; the jcmd produces one
 `VM_PrintThreads` and one `VM_FindDeadlocks` hit.
+
+## Options
+
+`quiet` | `verbose` — log level of the `[hotpatch]` info lines only; the
+per-dump `thread-dump-spy: …` lines are always written.
 
 ## Notes
 

@@ -25,49 +25,57 @@ Open `http://localhost:7654` while the REPL is running.
 ## Architecture
 
 ```
-Browser ←→ HTTP server (Java, port 7654) ←→ MathLiveAgent (Java native class)
-                                                    ↕ JNI
-                                            JVMTI agent (C++)
-REPL ←→ MathCalc.java → Math.min/max/abs/floor/random (intercepted by agent)
+Browser ──HTTP──▶ agent HTTP server (C++, 127.0.0.1:7654)
+                        │ POST /control: switch mode = atomic pointer store
+                        ▼
+                  Method::_i2i_entry / _from_interpreted_entry  (Metaspace)
+                        │
+REPL (MathCalc.java) ── Math.min/max/abs/floor/random ──▶ machine-code stub
 ```
 
-- **`MathCalc.java`** — JLine 3 REPL + `com.sun.net.httpserver.HttpServer`
-- **`MathLiveAgent.java`** — native method declarations + JSON builder
-- **`math_live_agent.cpp`** — JVMTI agent, `Method*` surgery, HTTP server
-- **`web/index.html`** — Alpine.js + D3.js dashboard served from jar resources
+| File | Role |
+|---|---|
+| `src/main/java/MathCalc.java` | JLine 3 REPL calling the real `java.lang.Math` |
+| `agent/math_live_agent.cpp` | JVMTI lifecycle, `Method*` surgery, `/control` + `/status` |
+| `agent/aarch64_stubs.cpp` | Generates the replacement method bodies (aarch64 machine code) |
+| `agent/x86_64_stubs.cpp` | Same stubs for Linux x86_64 (the agent `Makefile` picks one by `uname -m`) |
+| `agent/http_server.cpp` | Minimal loopback HTTP server (bounded, timeouts) |
+| `agent/ui_html.h` | Embedded Alpine.js + D3 dashboard served at `/` |
+| `check_headless.py` | Self-contained `make check` driver (no browser) |
 
 ## Technique: `Method*` surgery
 
 **The core trick:** overwrite `Method::_from_interpreted_entry` and
-`Method::_i2i_entry` in HotSpot Metaspace to redirect the interpreter to a
-hand-written aarch64 stub in an `mmap(MAP_JIT)` page.
+`Method::_i2i_entry` in HotSpot Metaspace so the interpreter jumps to a
+hand-written stub (aarch64 or x86_64) in an executable `mmap` page (`MAP_JIT` on macOS) instead of the real
+method body.
 
 ```
 Metaspace:
   Method* for Math.min
-    _from_interpreted_entry ──→ [our stub page]
-    _i2i_entry              ──→ [our stub page]
+    _from_interpreted_entry ──→ stub for the current mode
+    _i2i_entry              ──→ stub for the current mode
 
-Stub page (mmap MAP_JIT, PROT_READ|WRITE|EXEC):
-  stub_zero:    mov w0, #0      // load result
-                ldr x19, [sp]   // restore caller SP
-                br  lr          // return
-  stub_swap:    ldr w0, [x20]   // load arg0
-                ldr w1, [x20,8] // load arg1
-                mov w2, w0      // swap
-                mov w0, w1
-                ldr x19, [sp]
-                br  lr
+Stub page (one per method):
+  0x000 normal:   count call; ldr w0,[x20]; ldr w1,[x20,#8]; cmp; csel  → min/max
+  0x080 zero:     count call; mov x0,#0
+  0x100 swapped:  count call; same as normal with the condition reversed
+                  (every stub ends with: mov sp,x19; ret)
+  0x200 literal pool: &counter, &override flag, &override value, original entry
 ```
+
+`Math.random`'s single stub checks the override flag: if set it returns the
+override value, otherwise it tail-jumps into the *original* interpreter entry,
+so the honest mode really is random.
 
 Field offsets (`_from_interpreted_entry` at `+0x…`) are read at load time from
 `gHotSpotVMStructs` — HotSpot's own introspection table, used by
 async-profiler and `jhsdb`. No hard-coded offsets.
 
-`Method*` resolution: `jmethodID` → `Method*` via private symbol
-`__ZN6Method26checked_resolve_jmethod_idEP10_jmethodID` located with
-`hp::find_symbol` (Mach-O `LC_SYMTAB` walk, same as `dlsym` but for private
-symbols).
+`Method*` resolution: `jmethodID` → `Method*` via the private libjvm function
+`Method::checked_resolve_jmethod_id(_jmethodID*)`, located by demangled name
+with `hp::find_fn_by_demangled` (symbol-table walk, like `dlsym` but for
+private symbols).
 
 ### Why not vtable patching?
 
@@ -77,7 +85,7 @@ on `_from_interpreted_entry` is the right lever.
 
 ### Interpreter-only limitation
 
-The JIT compiler resolves call targets at compile time and emits a direct `BL`
+The JIT compiler resolves call targets at compile time and emits a direct call
 instruction (or inlines the method body entirely). Once a call site is JIT
 compiled, the `_from_interpreted_entry` pointer is never consulted again.
 
@@ -87,17 +95,47 @@ compiled, the `_from_interpreted_entry` pointer is never consulted again.
 3. Use `make run-xint` to force interpreter-only mode (10–50× slower but patches
    are universally effective).
 
-Full breakdown of limitations in the browser UI's "How it works" panel.
+JDK code calls `Math.min`/`max`/`abs` too, so a "lying" mode can break JDK
+internals (string concatenation, JLine's terminal layout, ...) — that is the
+point of the demo, not a bug. The headless check uses `Math.random` for this
+reason.
 
 ### aarch64 stub ABI
 
 | Register | Role |
 |---|---|
-| `r20` | Java expression stack base (args at `[r20]`, `[r20+8]`) |
-| `r19` | Caller SP (restore to `sp`) |
+| `x20` | Java expression stack (last-pushed arg at `[x20]`, previous at `[x20+8]`) |
+| `x19` | Sender SP (moved back into `sp` before `ret`) |
+| `x12` | `Method*` (left untouched for the random tail-jump) |
+| `x9`, `x10` | Scratch (counter update, literal loads) |
 | `lr` | Return address |
 | `w0` | Integer return value |
 | `d0` | Double return value |
+
+### x86_64 stub ABI
+
+At an interpreted method entry the caller's `invokestatic` has pushed the return
+address, so the stack looks like `[rsp]` = return address, `[rsp+8]` = last
+argument, `[rsp+16]` = previous int argument (a `double` argument sits at
+`[rsp+8]`).
+
+| Register | Role |
+|---|---|
+| `rsp` | `[rsp]` return address; Java arguments start at `[rsp+8]` |
+| `r13` | Sender SP (`rsp+8`); a plain `ret` leaves `rsp == r13`, like the interpreter's `remove_activation` |
+| `rbx` | `Method*` (left untouched for the random tail-jump) |
+| `r10`, `r11` | Scratch (counter `LOCK INC`, immediates, `cmov` operand) |
+| `eax` | Integer return value |
+| `xmm0` | Double return value |
+
+The caller's return entry rebuilds its own expression-stack pointer from the
+frame's `last_sp` slot and pushes `eax`/`xmm0` per the callee's result type, so
+the stub does not pop arguments. Mode "normal" for `Math.random` tail-jumps to the
+saved original `_i2i_entry` with `rsp`/`rbx`/`r13` untouched. Absolute addresses
+are embedded as 64-bit immediates (no literal pool). Like on aarch64, the stubs
+only intercept interpreted call sites; no intrinsic needs to be disabled
+(`min`/`max`/`abs(int)`/`floor`/`random` have no template-interpreter intrinsic
+entry), but `-Xint` (`make run-xint`) is required for universal coverage.
 
 ### Math.random() attack surface
 
@@ -118,7 +156,7 @@ This agent implements the first variant. The others are documented in
 
 ```sh
 cd math-live
-make        # builds jar + libmath_live.dylib
+make        # builds the jar + agent/build/libmath_live.{dylib,so}
 ```
 
 **Requirements:** Maven 3.x · JDK 25 · Clang++ C++17 · Node.js (for Playwright tests)
@@ -130,7 +168,10 @@ make run        # interpreter + JIT (patches may not fire for hot call sites)
 make run-xint   # interpreter-only mode (-Xint); patches always fire, 10-50× slower
 ```
 
-Then open `http://localhost:7654` in a browser.
+Then open `http://localhost:7654` in a browser. Pass `=port=NNNN` to the agent
+(`-agentpath:.../libmath_live.dylib=port=8000`) to use another port; an invalid
+value is reported and the default is kept. If the port is taken the agent
+still patches, just without the UI.
 
 ### REPL commands
 
@@ -161,32 +202,44 @@ pointer, and the active stub. Call counters pulse on each invocation.
 ## Test
 
 ```sh
+make check      # headless: REPL smoke + Math.random interception via /control
 make test       # Playwright browser tests (requires `make run` running in another terminal)
 ```
 
-The test suite checks:
-- Page loads with live badge
-- Diagram SVG renders with method boxes and arrows
-- API calls change the intercepted return value
-- Call counters update after REPL input
-- "How it works" panel is present
+`tests/agents/test_math_live.py` (pytest) additionally checks that every mode
+changes what Java code sees, the entry points are restored at `VMDeath`, invalid
+commands are rejected without changing state, and hostile HTTP input cannot
+destabilize the JVM.
 
 ## HTTP API
 
-Replies are `{"ok":true}` or `{"error":"unknown"}`.
+The server binds `127.0.0.1` only. Replies to `/control` are `{"ok":true}` or
+`{"error":"<reason>"}` (unknown method, mode out of range for that method,
+non-numeric value); a rejected command changes nothing. A `POST` carrying a
+foreign `Origin` header (another website in your browser) is refused with
+`403`; clients without `Origin` (curl, scripts) are accepted. Requests are
+limited to an 8 KB head and 4 KB body.
 
 | Endpoint | Method | Body | Effect |
 |---|---|---|---|
-| `/` | GET | — | Serves `index.html` |
-| `/status` | GET | — | JSON: modes, call counts, method addresses |
+| `/` | GET | — | Serves the dashboard |
+| `/status` | GET | — | JSON: `patched_methods`, modes, random override, call counts |
 | `/control` | POST | `{"method":"setMinMode","arg":1}` | min mode (0=normal, 1=zero, 2=swap) |
 | `/control` | POST | `{"method":"setMaxMode","arg":1}` | max mode (0=normal, 1=zero, 2=swap) |
 | `/control` | POST | `{"method":"setAbsMode","arg":1}` | abs mode (0=normal, 1=zero) |
 | `/control` | POST | `{"method":"setFloorMode","arg":1}` | floor mode (0=normal, 1=zero) |
-| `/control` | POST | `{"method":"setRandomOverride","enabled":true,"value":0.42}` | Override random |
+| `/control` | POST | `{"method":"setRandomOverride","enabled":true,"value":0.42}` | Override random (`value` optional; kept when omitted) |
 | `/control` | POST | `{"method":"resetCounters"}` | Zero all call counters |
+
+## Cleanup
+
+On `VMDeath` (and `Agent_OnUnload`, same once-guarded path) the HTTP server is
+stopped first, then both entry fields of every patched method are restored.
+The stub pages stay mapped: a thread may still be running a stub it entered
+just before the restore.
 
 ## Verified on
 
 SapMachine 25 · aarch64 · macOS Sequoia.
+OpenJDK 25 · x86_64 · Linux (Ubuntu).
 `gHotSpotVMStructs` field offsets are read at runtime — no hard-coded constants.

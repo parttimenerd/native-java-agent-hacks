@@ -10,7 +10,8 @@ repo rule that every agent exposes a `check` target:
     and the REPL must exit cleanly on `exit`.
 
   Phase 2 (agent interception):
-    Run MathCalc WITH libmath_live.dylib attached in the background, wait for
+    Run MathCalc WITH libmath_live attached (HTTP control API on a free
+    loopback port, so parallel runs never collide) in the background, wait for
     the REPL banner (JLine fully initialized), then override Math.random to a
     fixed value via POST /control {"method":"setRandomOverride","enabled":true,
     "value":0.42} and require `random()` to print "= 0.420000", proving the
@@ -33,8 +34,13 @@ import sys
 import threading
 import time
 
-PORT = 7654
 TIMEOUT_S = 30
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def fail(msg, captured=b""):
@@ -74,17 +80,9 @@ def main():
         fail(f"REPL smoke: expected '= 3' and clean exit (rc={smoke.returncode})", out)
 
     # ── Phase 2: interception via HTTP control + REPL ────────────────────────
-    # Preflight: the agent binds its HTTP server to PORT at load. Fail fast
-    # with an actionable message if a stale MathCalc (or anything else) is
-    # already holding it, instead of surfacing later as a REPL timeout.
-    try:
-        with socket.create_connection(("localhost", PORT), timeout=1):
-            fail(f"port {PORT} already in use — kill the stale MathCalc JVM "
-                 "holding it, then rerun", b"")
-    except (ConnectionRefusedError, TimeoutError, OSError):
-        pass  # port free, as expected
+    port = free_port()
     proc = subprocess.Popen(
-        ["java", f"-agentpath:{dylib}", "-jar", jar],
+        ["java", f"-agentpath:{dylib}=port={port}", "-jar", jar],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -106,7 +104,7 @@ def main():
                 lines_q,
                 lambda l: b"math-live calculator" in l,
                 TIMEOUT_S,
-                "REPL banner (port already in use? agent failed to load?)",
+                "REPL banner (agent failed to load?)",
             )
         )
         # On non-aarch64 hosts the agent logs a skip message and does nothing.
@@ -121,11 +119,6 @@ def main():
         if b"patched Math.random" not in captured[0]:
             fail("agent did not patch Math.random", captured[0])
 
-        # Raw-socket POST with one send: the agent's HTTP server reads the
-        # request in a single recv(). http.client splits headers/body into two
-        # sends, and if the trailing bytes arrive after that recv, the server's
-        # close() RSTs the connection mid-response (curl gets lucky; our read
-        # of the reply does not).
         body = b'{"method":"setRandomOverride","enabled":true,"value":0.42}'
         request = (
             b"POST /control HTTP/1.1\r\nHost: localhost\r\n"
@@ -133,7 +126,7 @@ def main():
             + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
             + body
         )
-        with socket.create_connection(("localhost", PORT), timeout=TIMEOUT_S) as sock:
+        with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT_S) as sock:
             sock.sendall(request)
             reply = b""
             while True:

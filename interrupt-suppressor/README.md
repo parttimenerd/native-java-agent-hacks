@@ -31,15 +31,15 @@ logged.
 ## Build
 
 ```sh
-make        # builds libinterrupt_suppressor.dylib + InterruptSuppressor.class
+make        # builds build/libinterrupt_suppressor.dylib + build/InterruptDemo.class
 ```
 
 ## Run
 
 ```sh
 java -Xint \
-     -agentpath:$PWD/libinterrupt_suppressor.dylib \
-     -cp . InterruptSuppressor
+     -agentpath:$PWD/build/libinterrupt_suppressor.dylib \
+     -cp build InterruptDemo
 ```
 
 ## Test

@@ -11,7 +11,7 @@ from conftest import REPO, agent, assert_no_crash, lib_ext, run
     f"{REPO}/math-live/agent/libmath_live.{lib_ext()}=xyzzy",
     f"{REPO}/thread-namer/libthread_namer.{lib_ext()}=xyzzy=1",
     f"{REPO}/thread-hider/libthread_hider.{lib_ext()}=xyzzy=1",
-    f"{REPO}/tty-capture/libtty_compressor.{lib_ext()}=xyzzy=1",
+    f"{agent('tty-capture', lib='tty_compressor')}=xyzzy=1",
 ], ids=["ml-port-alpha", "ml-port-neg", "ml-port-huge", "ml-garbage",
         "namer-garbage", "hider-garbage", "tty-garbage"])
 def test_agents_survive_bogus_options(spec):

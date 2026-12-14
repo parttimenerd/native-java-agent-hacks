@@ -1,5 +1,10 @@
 include ../../common.mk
 
+BUILD_DIR = build
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
 # Collision-free scratch prefix (see HP_TMP_ROOT in common.mk): pytest and
 # run_tests.sh invoke `make test` concurrently in the gate sweep and used to
 # interleave into the shared fixed /tmp assertion file.
@@ -7,28 +12,45 @@ HP_TMP := $(call HP_TMP_ROOT,heap-dumper-sanitizer)
 # Override to debug: make test OUT=/tmp/hds-out.txt
 OUT := $(HP_TMP).out.txt
 
-TARGETS = libheap_dumper_sanitizer.$(LIB_EXT)
+LIB = $(BUILD_DIR)/libheap_dumper_sanitizer.$(LIB_EXT)
+AGENT_HEADERS = slots.h hprof_scanner.h memory_probe.h
+UNIT_TEST = $(BUILD_DIR)/hprof_scanner_test
+CLASSES = $(BUILD_DIR)/Demo.class $(BUILD_DIR)/SecretApp.class
 
 JDK_MAJOR := $(shell java -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p')
 
-all: $(TARGETS) Demo.class
+all: $(LIB) $(CLASSES) $(UNIT_TEST)
 
-libheap_dumper_sanitizer.$(LIB_EXT): heap_dumper_sanitizer.cpp $(HOTPATCH_H) slots.h
+$(LIB): heap_dumper_sanitizer.cpp $(AGENT_HEADERS) $(HOTPATCH_H) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 	@echo "Built: $@"
 
-Demo.class: Demo.java
-	javac $(JAVAC_FLAGS) Demo.java OverlapTarget.java
+# Standalone (no JVM) unit test of the HPROF stream walker.
+$(UNIT_TEST): hprof_scanner_test.cpp hprof_scanner.h | $(BUILD_DIR)
+	$(CXX) -std=c++17 -O1 -Wall -o $@ $<
 
-test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
+$(BUILD_DIR)/Demo.class: Demo.java OverlapTarget.java | $(BUILD_DIR)
+	javac $(JAVAC_FLAGS) -d $(BUILD_DIR) Demo.java OverlapTarget.java
+
+$(BUILD_DIR)/SecretApp.class: SecretApp.java | $(BUILD_DIR)
+	javac $(JAVAC_FLAGS) -d $(BUILD_DIR) SecretApp.java
+
+unit-test: $(UNIT_TEST)
+	./$(UNIT_TEST)
+
+# Demo.java runs every scenario (plain / gz / MXBean / parallel / overlapping
+# requests) in one JVM, then twice more with the flush patch forced to fail
+# (fail-closed refusal via jcmd and via the MXBean).  The greps pin the
+# reported outcomes.
+test: unit-test $(LIB) $(CLASSES)
 	@rm -f $(OUT)
-	@java -Ddemo.agent.path=$(CURDIR)/libheap_dumper_sanitizer.$(LIB_EXT) -agentpath:$(CURDIR)/libheap_dumper_sanitizer.$(LIB_EXT) -cp . Demo > $(OUT) 2>&1 \
+	@java -Ddemo.agent.path=$(CURDIR)/$(LIB) -agentpath:$(CURDIR)/$(LIB) -cp $(BUILD_DIR) Demo > $(OUT) 2>&1 \
 	  || { cat $(OUT); echo "FAIL: heap-dumper-sanitizer (demo exit)"; exit 1; }
 	@HEAP_DUMPER_SANITIZER_TEST_FAIL_FLUSH_PATCH=1 \
-	  java -Ddemo.agent.path=$(CURDIR)/libheap_dumper_sanitizer.$(LIB_EXT) -agentpath:$(CURDIR)/libheap_dumper_sanitizer.$(LIB_EXT) -cp . Demo --expect-fail-closed >> $(OUT) 2>&1 \
+	  java -Ddemo.agent.path=$(CURDIR)/$(LIB) -agentpath:$(CURDIR)/$(LIB) -cp $(BUILD_DIR) Demo --expect-fail-closed >> $(OUT) 2>&1 \
 	  || { cat $(OUT); echo "FAIL: heap-dumper-sanitizer (fail-closed demo exit)"; exit 1; }
 	@HEAP_DUMPER_SANITIZER_TEST_FAIL_FLUSH_PATCH=1 \
-	  java -Ddemo.agent.path=$(CURDIR)/libheap_dumper_sanitizer.$(LIB_EXT) -agentpath:$(CURDIR)/libheap_dumper_sanitizer.$(LIB_EXT) -cp . Demo --mxbean-fail-closed >> $(OUT) 2>&1 \
+	  java -Ddemo.agent.path=$(CURDIR)/$(LIB) -agentpath:$(CURDIR)/$(LIB) -cp $(BUILD_DIR) Demo --mxbean-fail-closed >> $(OUT) 2>&1 \
 	  || { cat $(OUT); echo "FAIL: heap-dumper-sanitizer (mxbean fail-closed demo exit)"; exit 1; }
 	@grep -q "DEMO-PASS" $(OUT) \
 	  && grep -q "GZ-DEMO-PASS" $(OUT) \
@@ -51,16 +73,23 @@ test: libheap_dumper_sanitizer.$(LIB_EXT) Demo.class
 	  && cat $(OUT) \
 	  && echo "PASS: heap-dumper-sanitizer" \
 	  || { cat $(OUT); echo "FAIL: heap-dumper-sanitizer"; exit 1; }
+	@rm -f $(OUT)
 
-# Full scenario suite uses GC.heap_dump -parallel= and -gz= which require JDK 25+.
-check: $(TARGETS) Demo.class
+# The scenario suite uses GC.heap_dump -parallel= and -gz=, which need JDK 25+.
+check: all
 	@if [ "$(JDK_MAJOR)" -ge 25 ] 2>/dev/null; then \
 	  $(MAKE) -f $(firstword $(MAKEFILE_LIST)) test; \
 	else \
-	  echo "SKIP: heap-dumper-sanitizer (requires JDK 25+, got JDK $(JDK_MAJOR))"; \
+	  ./$(UNIT_TEST) && \
+	  echo "SKIP: heap-dumper-sanitizer JVM scenarios (requires JDK 25+, got JDK $(JDK_MAJOR))" && \
 	  echo "PASS: heap-dumper-sanitizer"; \
 	fi
 
 clean:
-	rm -f $(TARGETS) Demo.class OverlapTarget.class /tmp/heap_dumper_sanitizer_out*.txt /tmp/hp-heap-dumper-sanitizer.* /tmp/heap-dumper-sanitizer-requested-*.hprof /tmp/heap-dumper-sanitizer-gz-*.hprof.gz /tmp/heap-dumper-sanitizer-blocked-*.hprof /tmp/heap-dumper-sanitizer-overlap-*.hprof.gz /tmp/heap-dumper-sanitizer-parallel-*.hprof /tmp/heap-dumper-sanitizer-parallel-child-*.log /tmp/sanitized_heap_vmop.hprof
+	rm -rf $(BUILD_DIR)
+	rm -f /tmp/hp-heap-dumper-sanitizer.* /tmp/heap-dumper-sanitizer-requested-*.hprof \
+	  /tmp/heap-dumper-sanitizer-gz-*.hprof.gz /tmp/heap-dumper-sanitizer-blocked-*.hprof \
+	  /tmp/heap-dumper-sanitizer-overlap-*.hprof.gz /tmp/heap-dumper-sanitizer-parallel-*.hprof \
+	  /tmp/heap-dumper-sanitizer-parallel-child-*.log
 
+.PHONY: all unit-test test check clean

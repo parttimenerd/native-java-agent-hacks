@@ -25,34 +25,13 @@
  *   in _thread_in_vm state. JVMTI VMInit callbacks already satisfy this:
  *   the JVM transitions the JavaThread to _thread_in_vm before firing VMInit.
  *
- *   We hand-build a VM_Operation subclass whose vtable matches what
- *   VMThread::execute() expects. The vtable layout (from __ZTV12VM_Operation):
- *     slot 0: offset-to-top / RTTI (skip)
- *     slot 1: typeinfo pointer (skip)
- *     slot 2: ~VM_Operation()  (destructor)
- *     slot 3: ~VM_Operation()  (deleting destructor)
- *     slot 4: doit_prologue()  → returns true (default)
- *     slot 5: doit()           → our callback
- *     slot 6: doit_epilogue()  → no-op (default)
- *     slot 7: type()           → returns VMOp_ForceSafepoint (6)
- *     slot 8: name()           → returns "ForceSafepoint"
- *     slot 9: allow_nested_vm_operations() → false
- *    slot 10: safepoint_required() → true (default for most ops)
- *    slot 11: is_cheap_allocated() → false
+ *   Instead of reconstructing a VM_Operation vtable slot by slot, we copy the
+ *   real VM_ForceSafepoint vtable (a concrete op with every slot valid) and
+ *   override only its doit() slot with our logging version. doit() is located
+ *   at runtime with find_vtable_slot() so the agent survives the slot drifting
+ *   between JDK versions. See build_vm_op().
  *
- *   Rather than reconstructing the full vtable, we use VMThread's symbol
- *   directly: the real VM_ForceSafepoint class is in libjvm. We locate
- *   its vtable via Mach-O symbol scan and build an instance on the stack
- *   with our own vtable that has all slots pointing to stubs except doit().
- *
- *   Simpler approach: since VM_ForceSafepoint::doit() is empty (it just
- *   forces the safepoint itself), we use it as a template and call
- *   VMThread::execute() directly with a struct that has:
- *   - a manually constructed vtable pointer in slot 0
- *   - _calling_thread = nullptr (set by execute())
- *   This avoids any C++ ABI subtlety.
- *
- * Verified on: SapMachine 25 aarch64 macOS.
+ * Verified on: SapMachine 25 aarch64 macOS; OpenJDK 26 aarch64 macOS.
  */
 
 #include "../hotpatch/hotpatch.h"
@@ -104,50 +83,35 @@ typedef void (*vmthread_execute_fn)(void* /* VM_Operation* */);
 static vmthread_execute_fn g_vmthread_execute = nullptr;
 
 // ---------------------------------------------------------------------------
-// Mode 1: VM_Operation hand-crafted vtable
+// Mode 1: trigger a safepoint via a hand-built VM_Operation
 //
-// VM_Operation virtual method table layout (verified by inspecting
-// __ZTV12VM_Operation via nm — the base class vtable in the binary):
-//
-//   vtable[0]  = offset-to-top (0)
-//   vtable[1]  = RTTI pointer
-//   vtable[2]  = ~VM_Operation (complete object destructor)
-//   vtable[3]  = ~VM_Operation (deleting destructor)
-//   vtable[4]  = doit_prologue() → returns true
-//   vtable[5]  = doit()          ← PURE VIRTUAL in base, must provide
-//   vtable[6]  = doit_epilogue() → no-op
-//   vtable[7]  = type()          ← PURE VIRTUAL in base, must provide
-//   vtable[8]  = name()          → returns type name string
-//   vtable[9]  = allow_nested_vm_operations() → false
-//   vtable[10] = safepoint_required()         → true  (most ops)
-//   vtable[11] = is_cheap_allocated()         → false
-//
-// Our hand-built vtable only needs doit() and type().  For all other
-// pure-virtual or overrideable slots we reuse the base class implementations
-// from libjvm — found via the __ZTV12VM_Operation symbol.
+// Rather than reconstruct a full VM_Operation vtable slot by slot (the layout
+// drifts between JDK versions), we copy VM_ForceSafepoint's real vtable — a
+// concrete op whose every slot is valid — and override only the doit() slot,
+// located at runtime with find_vtable_slot(). See build_vm_op() below.
 // ---------------------------------------------------------------------------
 
 // vtable for VM_ForceSafepoint:
-HP_MANGLE(vm_force_safepoint_vtable, "_ZTV17VM_ForceSafepoint");
-// vtable for VM_Operation:
-HP_MANGLE(vm_operation_vtable, "_ZTV12VM_Operation");
+HP_MANGLE(vm_force_safepoint_vtable, "__ZTV17VM_ForceSafepoint");
 // SafepointMechanism::_poll_page_armed_value:
-HP_MANGLE(spm_poll_page_armed, "_ZN18SafepointMechanism22_poll_page_armed_valueE");
+HP_MANGLE(spm_poll_page_armed, "__ZN18SafepointMechanism22_poll_page_armed_valueE");
 // SafepointMechanism::_poll_page_disarmed_value:
-HP_MANGLE(spm_poll_page_disarmed, "_ZN18SafepointMechanism25_poll_page_disarmed_valueE");
+HP_MANGLE(spm_poll_page_disarmed, "__ZN18SafepointMechanism25_poll_page_disarmed_valueE");
 // SafepointMechanism::_poll_word_armed_value:
-HP_MANGLE(spm_poll_word_armed, "_ZN18SafepointMechanism22_poll_word_armed_valueE");
+HP_MANGLE(spm_poll_word_armed, "__ZN18SafepointMechanism22_poll_word_armed_valueE");
 // SafepointMechanism::_poll_word_disarmed_value:
-HP_MANGLE(spm_poll_word_disarmed, "_ZN18SafepointMechanism25_poll_word_disarmed_valueE");
+HP_MANGLE(spm_poll_word_disarmed, "__ZN18SafepointMechanism25_poll_word_disarmed_valueE");
 // SafepointMechanism::_polling_page:
-HP_MANGLE(spm_polling_page, "_ZN18SafepointMechanism13_polling_pageE");
+HP_MANGLE(spm_polling_page, "__ZN18SafepointMechanism13_polling_pageE");
 // SafepointSynchronize::_state:
-HP_MANGLE(sp_sync_state, "_ZN20SafepointSynchronize6_stateE");
+HP_MANGLE(sp_sync_state, "__ZN20SafepointSynchronize6_stateE");
 
 #if SP_MODE == 1
 
-// The doit() that actually runs at safepoint on the VMThread
-static void my_doit_impl(void* self) {
+// The doit() that actually runs at safepoint on the VMThread. Replaces
+// VM_ForceSafepoint::doit() (an empty method — the safepoint itself is the
+// side effect) so we can log that we reached the safepointed VMThread.
+static void my_doit_impl(void* /*self*/) {
     fprintf(stderr, "safepoint_hijack: doit() running on VMThread!\n");
     if (g_sp_state) {
         int s = *g_sp_state;
@@ -169,111 +133,59 @@ static void my_doit_impl(void* self) {
     fprintf(stderr, "safepoint_hijack: doit() complete — all Java threads stopped.\n");
 }
 
-// type() must return VMOp_ForceSafepoint = 6
-// (enum order: Halt=0, SafepointALot=1, ThreadDump=2, PrintThreads=3,
-//  FindDeadlocks=4, ClearICs=5, ForceSafepoint=6)
-static int my_type_impl(void* self) {
-    return 6; // VMOp_ForceSafepoint
-}
-
-// We build the VM_Operation instance layout:
-//   [0] = vtable pointer  → points to our vtable
-//   [8] = _calling_thread → nullptr (set by VMThread::execute before doit)
-//
-// Layout of VM_Operation (from vmOperation.hpp):
-//   class VM_Operation : public StackObj {
-//     Thread* _calling_thread;   // only field
-//   };
-// StackObj has no members. So the object is:
-//   offset 0: vtable*
-//   offset 8: _calling_thread (Thread*)
-//
-// Our vtable must have the right RTTI + all virtual slots.
-// Strategy: copy the base __ZTV12VM_Operation vtable and patch slots 5 and 7.
-
+// The VM_Operation we hand to VMThread::execute() has the HotSpot layout:
+//   class VM_Operation : public StackObj { Thread* _calling_thread; };
+// StackObj adds no fields, so:
+//   offset 0: vtable*            → our copy of VM_ForceSafepoint's vtable
+//   offset 8: _calling_thread    → nullptr (execute() fills it in)
 struct MyVMOp {
     void** vtable_ptr;    // offset 0: C++ vptr
     void* calling_thread; // offset 8: _calling_thread
 };
 
-static void** g_base_vtable = nullptr; // __ZTV12VM_Operation + 2 (skip offset/rtti)
-static void* g_my_vtable[20] = {};     // our patched copy
+static void* g_my_vtable[20] = {}; // our copy of VM_ForceSafepoint's vtable
 static MyVMOp g_my_op = {};
 
 static bool build_vm_op() {
-    // Use VM_ForceSafepoint's real vtable — it's a concrete class with all
-    // virtual methods implemented. Its doit() is empty (the safepoint itself
-    // IS the side effect). We then patch just doit() to add our logging.
+    // VM_ForceSafepoint is concrete — every virtual slot (type(), name(),
+    // doit(), …) is already filled in. Copy its vtable and replace only the
+    // doit() slot with our logging version; every other slot keeps the real
+    // JVM implementation, so the object behaves like a genuine ForceSafepoint.
     //
-    // __ZTV17VM_ForceSafepoint: vtable symbol (points to offset-to-top).
-    // Objects store a vptr to &vtable[2] (first function entry).
+    // The vtable symbol points at the offset-to-top word; objects point their
+    // vptr at &vtable[2] (past offset-to-top + RTTI), so fn_start is +2.
     void* raw = hp::find_symbol("libjvm", vm_force_safepoint_vtable);
     if (!raw) {
-        // fall back to base class
-        raw = hp::find_symbol("libjvm", vm_operation_vtable);
-        fprintf(stderr, "safepoint_hijack: VM_ForceSafepoint vtable not found, using base\n");
-    }
-    if (!raw) {
-        fprintf(stderr, "safepoint_hijack: no vtable found\n");
+        fprintf(stderr, "safepoint_hijack: VM_ForceSafepoint vtable not found\n");
         return false;
     }
-    fprintf(stderr, "safepoint_hijack: vtable raw @ %p\n", raw);
+    void** fn_start = (void**)raw + 2;
+    memcpy(g_my_vtable, fn_start, sizeof(g_my_vtable));
 
-    // Skip offset-to-top (slot 0) and RTTI pointer (slot 1) → first function
-    void** fn_start = (void**)((char*)raw + 2 * sizeof(void*));
-    g_base_vtable = fn_start;
-
-    // Copy enough slots — VM_Operation has ≤12 virtual methods
-    memcpy(g_my_vtable, fn_start, 12 * sizeof(void*));
-
-    // Dump the vtable to find the pure-virtual (null/purecall) slots
-    fprintf(stderr, "safepoint_hijack: vtable function slots:\n");
-    for (int i = 0; i < 12; i++) {
-        fprintf(stderr, "  [%2d] = %p\n", i, fn_start[i]);
+    // Locate doit() by scanning the vtable, not a hard-coded slot number: on
+    // SapMachine 25 VM_ForceSafepoint declares its own doit(), while on newer
+    // builds the slot is inherited (from VM_EmptyOperation / VM_Operation).
+    // Try each known provider in turn; bail safely if none matches.
+    // doit() is a verified nullary, single-overload method — the _ARGS form is
+    // used (with an empty argument anchor) so the signature is explicit.
+    int doit_slot = hp::find_vtable_slot(HP_SLOT_ARGS(VM_ForceSafepoint, doit, ), 20);
+    if (doit_slot < 0)
+        doit_slot = hp::find_vtable_slot(
+            HP_SLOT_INHERITED_ARGS(VM_ForceSafepoint, VM_EmptyOperation, doit, ), 20);
+    if (doit_slot < 0)
+        doit_slot = hp::find_vtable_slot(
+            HP_SLOT_INHERITED_ARGS(VM_ForceSafepoint, VM_Operation, doit, ), 20);
+    if (doit_slot < 0) {
+        fprintf(stderr, "safepoint_hijack: could not locate doit() slot — not triggering\n");
+        return false;
     }
 
-    // Find the doit() slot: it's the first null (pure-virtual in base) or the
-    // VM_ForceSafepoint doit (which is empty — an inlined no-op).
-    // Cross-reference against the base vtable to find which slots were pure-virtual.
-    void* base_raw = hp::find_symbol("libjvm", vm_operation_vtable);
-    void** base_fn = base_raw ? (void**)((char*)base_raw + 2 * sizeof(void*)) : nullptr;
-
-    if (base_fn) {
-        fprintf(stderr, "safepoint_hijack: base vtable function slots:\n");
-        for (int i = 0; i < 12; i++) {
-            fprintf(stderr, "  base[%2d] = %p%s\n", i, base_fn[i],
-                    (base_fn[i] == nullptr || base_fn[i] == (void*)-1) ? " (PURE)" : "");
-        }
-        // Identify pure-virtual slots in the base — these are what subclass overrides
-        // Typical layout (confirmed empirically above):
-        //   0: destructor (complete)
-        //   1: destructor (deleting)
-        //   2: doit_prologue   — has impl in base (returns true)
-        //   3: doit            — PURE in base (null or __cxa_pure_virtual)
-        //   4: doit_epilogue   — has impl in base (no-op)
-        //   5: type()          — PURE in base
-        //   6: name()          — has impl in base
-        //   7: allow_nested_vm_operations — has impl
-        //   8: safepoint_required         — has impl
-        //   9: is_cheap_allocated         — has impl
-        // In VM_ForceSafepoint, slots 3 and 5 are filled in.
-        // We replace slot 3 (doit) with our logging version.
-    }
-
-    // Patch doit() at slot 3
-    g_my_vtable[3] = (void*)my_doit_impl;
-    // type() at slot 5 is already correct from VM_ForceSafepoint vtable (returns 6)
-    // If we used the base, fill it in explicitly:
-    if (base_fn && g_my_vtable[5] == base_fn[5]) {
-        g_my_vtable[5] = (void*)my_type_impl;
-    }
-
-    // Build the operation object
+    g_my_vtable[doit_slot] = (void*)my_doit_impl;
     g_my_op.vtable_ptr = g_my_vtable;
     g_my_op.calling_thread = nullptr; // execute() sets this
 
-    fprintf(stderr, "safepoint_hijack: VM_Operation built — vtable @ %p, doit=%p type=%p\n",
-            g_my_vtable, g_my_vtable[3], g_my_vtable[5]);
+    fprintf(stderr, "safepoint_hijack: VM_Operation built — doit() at slot %d → %p\n", doit_slot,
+            (void*)my_doit_impl);
     return true;
 }
 
@@ -287,6 +199,10 @@ static bool build_vm_op() {
 
 static uintptr_t g_saved_armed = 0;
 static uintptr_t g_saved_disarmed = 0;
+// True only between a successful swap and its restore, so restore is
+// idempotent (VMInit, VMDeath and Agent_OnUnload all call it) and never writes
+// the zero-initialised saved values back if the swap never happened.
+static std::atomic<bool> g_swapped{false};
 
 static void swap_poll_values() {
     if (!g_poll_page_armed || !g_poll_page_disarmed) {
@@ -303,11 +219,12 @@ static void swap_poll_values() {
     *g_poll_page_armed = g_saved_disarmed;
     *g_poll_page_disarmed = g_saved_armed;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    g_swapped.store(true);
     fprintf(stderr, "safepoint_hijack: swap complete — safepoint polling inverted!\n");
 }
 
 static void restore_poll_values() {
-    if (!g_poll_page_armed) return;
+    if (!g_swapped.exchange(false)) return;
     *g_poll_page_armed = g_saved_armed;
     *g_poll_page_disarmed = g_saved_disarmed;
     std::atomic_thread_fence(std::memory_order_seq_cst);

@@ -3,7 +3,7 @@
  *
  * For each requested method (option: method=pkg.Class.method, repeatable):
  *   1. resolve the jmethodID -> Method* (Method::checked_resolve_jmethod_id)
- *   2. build a tiny aarch64 "counting forwarder" stub in a JIT page:
+ *   2. build a tiny aarch64/x86_64 "counting forwarder" stub in a JIT page:
  *      atomically increment a per-method counter, then branch to the method's
  *      ORIGINAL _i2i_entry — the real method always executes.
  *   3. atomically swap Method::_i2i_entry (offset from gHotSpotVMStructs)
@@ -20,12 +20,19 @@
  * slots are swapped to the stub; the stub forwards to the original _i2i_entry
  * so interpreter->interpreter and compiled->interpreted calls are all counted.
  *
+ * Method::_flags (MethodFlags, u4) is not exported in gHotSpotVMStructs; its
+ * offset is derived at load time from its exported neighbours: it is the u4
+ * directly before Method::_intrinsic_id and directly after the later of
+ * _access_flags / _vtable_index (true for JDK 21 through 26).  If that layout
+ * check fails the flag bits are left alone and only the entry swap is done.
+ *
  * Limitations:
- *  - aarch64 only; the stub uses ARMv8.1 LSE atomics (STADD). The agent
- *    self-disables on CPUs without them (all Apple silicon has LSE).
+ *  - aarch64 (ARMv8.1 LSE STADD stub) and Linux x86_64 (LOCK INC stub via
+ *    r11). The agent stays inert elsewhere; the demo then prints SKIP-ARCH.
  *  - native/abstract methods must not be targeted (no generic _i2i_entry).
- *  - if Method::set_not_compilable cannot be resolved, counting still works
- *    but compiled executions of the target stop incrementing the counter.
+ *  - if Method::set_not_compilable or the _flags offset cannot be resolved,
+ *    counting still works but compiled executions of the target stop
+ *    incrementing the counter (exact under -Xint).
  *
  * All patches are reverted on VMDeath and Agent_OnUnload, including the
  * not-compilable flag bits (same CAS pattern as jit-suppressor's allow()).
@@ -34,13 +41,14 @@
  *   public static native long   totalCalls();
  *   public static native String callSummary();  // METHOD-COUNTER <name>=<n> ... total=<n>
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia. Requires ARMv8.1 LSE.
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia (needs LSE); OpenJDK 25 Linux x86_64.
  */
 
 #include "hotpatch/hotpatch.h"
 #include "hotpatch/hotpatch_jni.h"
 #include "hotpatch/jit_memory.h"
 #include "hotpatch/method_entry_patch.h"
+#include "hotpatch/vmstructs.h"
 
 #include <jvmti.h>
 #include <jni.h>
@@ -66,6 +74,7 @@
 static constexpr int kMaxTargets = 16;
 static constexpr size_t kStubBytes = 0x80; // 56 bytes used, padded
 static constexpr size_t kPageSize = 4096;
+static_assert(kMaxTargets * kStubBytes <= kPageSize, "all stubs must fit in one JIT page");
 
 struct Target {
     std::string class_name; // internal form: "com/acme/Foo"
@@ -98,16 +107,19 @@ static Slot g_slots[kMaxTargets];
 static std::atomic<bool> g_setup_done{false};
 static void* g_stub_page = nullptr;
 
-// Method::_flags (MethodFlags::_status, u4) offset: NOT in gHotSpotVMStructs —
-// offset verified via disassembly of SapMachine 25 aarch64 (same constant
-// jit-suppressor uses for allow()). Status bits (methodFlags.hpp):
+// MethodFlags::_status bits (methodFlags.hpp):
 //   bit 8  is_not_c2_compilable  (0x100)
 //   bit 9  is_not_c1_compilable  (0x200)
 //   bit 12 dont_inline           (0x1000)
 // Only bits this agent set itself are ever cleared (Slot.nc_set / Slot.di_set).
 static constexpr uint32_t kNotCompilableBits = 0x300u;
 static constexpr uint32_t kDontInlineBit = 0x1000u;
-static constexpr size_t kMethodFlagsOffset = 0x30;
+// Offset of Method::_flags, or -1 if it could not be derived (see header).
+static int g_method_flags_offset = -1;
+
+static std::atomic<uint32_t>* method_flags(void* method_ptr) {
+    return reinterpret_cast<std::atomic<uint32_t>*>((char*)method_ptr + g_method_flags_offset);
+}
 
 // ---------------------------------------------------------------------------
 // Options: method=pkg.Class.name (repeatable, comma-separated)
@@ -119,30 +131,32 @@ static void parse_options(const char* options) {
     size_t pos = 0;
     while (pos < opt.size()) {
         size_t comma = opt.find(',', pos);
-        std::string tok =
-            (comma == std::string::npos) ? opt.substr(pos) : opt.substr(pos, comma - pos);
-        pos = (comma == std::string::npos) ? opt.size() : comma + 1;
-        if (tok.rfind("method=", 0) == 0 && g_target_count >= kMaxTargets) {
+        if (comma == std::string::npos) comma = opt.size();
+        std::string tok = opt.substr(pos, comma - pos);
+        pos = comma + 1;
+        if (tok.empty() || hp::is_log_keyword(tok.c_str())) continue;
+        if (tok.rfind("method=", 0) != 0) {
+            HP_ERR("method-call-counter: unknown option '%s' — ignored", tok.c_str());
+            continue;
+        }
+        if (g_target_count >= kMaxTargets) {
             HP_ERR("method-call-counter: target cap (%d) reached — ignoring '%s'", kMaxTargets,
                    tok.c_str());
             continue;
         }
-        if (tok.rfind("method=", 0) == 0) {
-            std::string spec = tok.substr(strlen("method="));
-            size_t dot = spec.rfind('.');
-            if (dot == std::string::npos || dot == 0 || dot == spec.size() - 1) {
-                HP_ERR("method-call-counter: malformed target '%s' (want Class.method)",
-                       spec.c_str());
-                continue;
-            }
-            Target t;
-            t.class_name = spec.substr(0, dot);
-            for (char& c : t.class_name) {
-                if (c == '.') c = '/';
-            }
-            t.method_name = spec.substr(dot + 1);
-            g_targets[g_target_count++] = std::move(t);
+        std::string spec = tok.substr(strlen("method="));
+        size_t dot = spec.rfind('.');
+        if (dot == std::string::npos || dot == 0 || dot == spec.size() - 1) {
+            HP_ERR("method-call-counter: malformed target '%s' (want Class.method)", spec.c_str());
+            continue;
         }
+        Target t;
+        t.class_name = spec.substr(0, dot);
+        for (char& c : t.class_name) {
+            if (c == '.') c = '/';
+        }
+        t.method_name = spec.substr(dot + 1);
+        g_targets[g_target_count++] = std::move(t);
     }
 }
 
@@ -150,22 +164,64 @@ static void parse_options(const char* options) {
 // aarch64 counting-forwarder stub emission
 // ---------------------------------------------------------------------------
 
-#if defined(__aarch64__)
-
-// Requires ARMv8.1 LSE (STADD). All Apple silicon qualifies.
-static bool lse_available() {
-#if defined(__APPLE__)
+// The stub is aarch64 machine code and needs ARMv8.1 LSE (STADD); all Apple
+// silicon qualifies.  Everywhere else the agent stays inert.
+static bool cpu_supported() {
+#if defined(__aarch64__) && defined(__APPLE__)
     int value = 0;
     size_t size = sizeof(value);
     return sysctlbyname("hw.optional.armv8_1_atomics", &value, &size, nullptr, 0) == 0 &&
            value == 1;
-#elif defined(__linux__)
+#elif defined(__aarch64__) && defined(__linux__)
     return (getauxval(AT_HWCAP) & HWCAP_ATOMICS) != 0;
+#elif defined(__x86_64__) && defined(__linux__)
+    return true; // LOCK INC is baseline x86_64
 #else
     return false;
 #endif
 }
 
+#if defined(__x86_64__)
+// x86_64 stub layout (byte offsets from base):
+//   0  push r11                  41 53
+//   2  movabs r11, <counter>     49 BB imm64
+//  12  lock inc qword [r11]      F0 49 FF 03
+//  16  pop r11                   41 5B
+//  18  jmp [rip+0]               FF 25 00 00 00 00
+//  24  .quad forward_target
+//
+// Register contract: at an interpreter entry (i2i from invoke* handlers or
+// from c2i adapters) rbx=Method*, r13=sender sp, rax/rdx/rcx/rsi/rdi etc. may
+// carry call state (return address, argument/flags), so none of them are
+// touched. r11 (rscratch2) is only HotSpot-internal scratch; it is still
+// saved/restored with push/pop (the return address sits at [rsp], nothing
+// reads below rsp) so the stub is fully transparent. Flags are dead on entry.
+static void* emit_counting_forwarder(uint8_t* page, size_t slot_off, std::atomic<uint64_t>* counter,
+                                     void* forward_target) {
+    uint8_t* base = page + slot_off;
+    uint8_t* p = base;
+    *p++ = 0x41;
+    *p++ = 0x53; // push r11
+    *p++ = 0x49;
+    *p++ = 0xBB; // movabs r11, imm64
+    const uint64_t counter_addr = reinterpret_cast<uint64_t>(counter);
+    std::memcpy(p, &counter_addr, 8);
+    p += 8;
+    *p++ = 0xF0;
+    *p++ = 0x49;
+    *p++ = 0xFF;
+    *p++ = 0x03; // lock inc qword [r11]
+    *p++ = 0x41;
+    *p++ = 0x5B; // pop r11
+    *p++ = 0xFF;
+    *p++ = 0x25;
+    std::memset(p, 0, 4); // jmp [rip+0] -> literal right after
+    p += 4;
+    const uint64_t forward_addr = reinterpret_cast<uint64_t>(forward_target);
+    std::memcpy(p, &forward_addr, 8);
+    return base;
+}
+#else
 // Stub layout (word offsets from base):
 //   0  sub  sp, sp, #16          save a 16-byte scratch slot
 //   1  stp  x16, x17, [sp]       save rscratch1/2 (both clobbered below)
@@ -209,7 +265,7 @@ static void* emit_counting_forwarder(uint8_t* page, size_t slot_off, std::atomic
     std::memcpy(base + 48, &forward_addr, sizeof(forward_addr));
     return base;
 }
-#endif // defined(__aarch64__)
+#endif
 
 // ---------------------------------------------------------------------------
 // Patch application
@@ -270,20 +326,15 @@ static bool patch_method(jmethodID mid, const char* display) {
         return false;
     }
 
-#if defined(__aarch64__)
-    hp::jit_write_begin((uint8_t*)g_stub_page + slot * kStubBytes, kStubBytes);
+    uint8_t* stub_mem = (uint8_t*)g_stub_page + slot * kStubBytes;
+    hp::jit_write_begin(stub_mem, kStubBytes);
     void* stub =
         emit_counting_forwarder((uint8_t*)g_stub_page, slot * kStubBytes, &s.count, s.orig_i2i);
-    hp::jit_write_end((uint8_t*)g_stub_page + slot * kStubBytes, kStubBytes);
-#else
-    HP_ERR("method-call-counter: unsupported architecture — %s not patched", display);
-    return false;
-#endif
+    hp::jit_write_end(stub_mem, kStubBytes);
 
     // Atomic entry-point swaps; concurrent dispatchers get old or new entry.
     // invoke* handlers dispatch through _from_interpreted_entry, c2i adapters
     // through _i2i_entry — patch both.
-#if defined(__aarch64__)
     hp::write_ptr_atomic(i2i_slot, stub);
     hp::write_ptr_atomic(interp_slot, stub);
 
@@ -291,28 +342,28 @@ static bool patch_method(jmethodID mid, const char* display) {
     s.active = true;
     snprintf(s.display, sizeof(s.display), "%s", display);
 
-    if (g_set_not_compilable) {
+    // Keep counting exact past the compile threshold.  Both steps need the
+    // derived Method::_flags offset — set_not_compilable writes the same
+    // word, and revert must be able to clear what we set.
+    if (g_method_flags_offset < 0 || !g_set_not_compilable) {
+        HP_INFO("method-call-counter: WARNING: cannot mark %s not-compilable/dont-inline; "
+                "counts may stop once it or its callers are JIT-compiled",
+                display);
+    } else {
         g_set_not_compilable(method_ptr, "method-call-counter", -1, false);
         s.nc_set = true;
-    } else {
-        HP_INFO("method-call-counter: WARNING: Method::set_not_compilable unavailable; "
-                "%s counts may stop if the method is JIT-compiled",
-                display);
+        // set_not_compilable alone is NOT enough: hot callers (C1 full-profile,
+        // C2/OSR) happily inline a not-compilable callee, and an inlined body
+        // never touches _i2i_entry.  Method::set_dont_inline is header-inline
+        // (no runtime symbol), so set the dont_inline status bit directly —
+        // both C1 and C2 refuse to inline it.
+        method_flags(method_ptr)->fetch_or(kDontInlineBit, std::memory_order_seq_cst);
+        s.di_set = true;
     }
-
-    // set_not_compilable alone is NOT enough for exact counting: hot callers
-    // (C1 full-profile, C2/OSR) happily inline a not-compilable callee, and an
-    // inlined body never touches _i2i_entry, so calls were silently uncounted.
-    // Method::set_dont_inline is header-inline (no runtime symbol), so set the
-    // dont_inline status bit directly — both C1 and C2 refuse to inline it.
-    auto* flags = reinterpret_cast<std::atomic<uint32_t>*>((char*)method_ptr + kMethodFlagsOffset);
-    flags->fetch_or(kDontInlineBit, std::memory_order_seq_cst);
-    s.di_set = true;
 
     HP_INFO("method-call-counter: patched %s (Method*=%p orig_i2i=%p stub=%p)", display, method_ptr,
             s.orig_i2i, stub);
     return true;
-#endif // defined(__aarch64__)
 }
 
 // Called with klass in a prepared state: either from the ClassPrepare event or
@@ -345,7 +396,7 @@ static void apply_targets_for_class(jclass klass, const std::string& class_sig) 
         }
         g_jvmti->Deallocate(reinterpret_cast<unsigned char*>(methods));
         if (!patched) {
-            HP_ERR("method-call-counter: method %s not found in %s", display.c_str(),
+            HP_ERR("method-call-counter: no patchable method %s in %s", display.c_str(),
                    class_sig.c_str());
         }
         g_targets[t].done = true; // don't retry (first-overload-only limitation)
@@ -447,6 +498,11 @@ static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
 }
 
 static void revert_all() {
+    // Snapshot the per-method counts while the slots are still active —
+    // build_summary() only lists active slots.
+    char summary[1024];
+    build_summary(summary, sizeof(summary));
+
     int patched = 0;
     for (int i = 0; i < kMaxTargets; i++) {
         Slot& s = g_slots[i];
@@ -455,15 +511,10 @@ static void revert_all() {
         auto* interp_slot =
             reinterpret_cast<void**>((char*)s.method_ptr + g_offsets.from_interpreted_entry);
         hp::write_ptr_atomic(i2i_slot, s.orig_i2i);
-        if (s.orig_from_interpreted) {
-            hp::write_ptr_atomic(interp_slot, s.orig_from_interpreted);
-            s.orig_from_interpreted = nullptr;
-        }
+        hp::write_ptr_atomic(interp_slot, s.orig_from_interpreted);
         if (s.nc_set || s.di_set) {
             uint32_t mask = (s.nc_set ? kNotCompilableBits : 0u) | (s.di_set ? kDontInlineBit : 0u);
-            auto* flags =
-                reinterpret_cast<std::atomic<uint32_t>*>((char*)s.method_ptr + kMethodFlagsOffset);
-            flags->fetch_and(~mask, std::memory_order_seq_cst);
+            method_flags(s.method_ptr)->fetch_and(~mask, std::memory_order_seq_cst);
             s.nc_set = false;
             s.di_set = false;
         }
@@ -472,9 +523,7 @@ static void revert_all() {
         patched++;
     }
     if (patched > 0) {
-        char buf[1024];
-        build_summary(buf, sizeof(buf));
-        HP_INFO("method-call-counter: %s", buf);
+        HP_INFO("method-call-counter: %s", summary);
         HP_INFO("method-call-counter: reverted %d Method* patch(es)", patched);
     }
     if (g_stub_page) {
@@ -498,38 +547,30 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     if (g_target_count == 0) {
         HP_INFO("method-call-counter loaded (no targets — pass method=pkg.Class.name)");
         HP_INFO("method-call-counter: nothing to do; staying inert");
-        return 0;
+        return JNI_OK;
+    }
+    if (!cpu_supported()) {
+        HP_ERR("method-call-counter: needs aarch64 (ARMv8.1 LSE) or Linux x86_64 — staying inert");
+        return JNI_OK;
     }
 
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
+    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) {
         HP_ERR("method-call-counter: no JVMTI env");
-        return 1;
+        return JNI_ERR;
     }
-    if (!hp::read_method_entry_offsets(g_offsets)) return 1;
+    if (!hp::read_method_entry_offsets(g_offsets)) return JNI_ERR;
 
     g_resolver = hp::find_resolve_jmethod_id();
     if (!g_resolver) {
         HP_ERR("method-call-counter: Method::checked_resolve_jmethod_id not found");
-        return 1;
+        return JNI_ERR;
     }
     g_set_not_compilable = (set_not_compilable_fn)hp::find_fn_by_demangled(
         HP_FN_ARGS(Method, set_not_compilable, char const*, int, bool));
+    g_method_flags_offset = hp::find_method_flags_offset("method-call-counter");
 
-#if !defined(__aarch64__)
-    HP_ERR("method-call-counter: aarch64-only agent — disabled");
-    return 0;
-#else
-    if (!lse_available()) {
-        HP_ERR("method-call-counter: CPU lacks ARMv8.1 LSE atomics — disabled");
-        return 0;
-    }
-    if (g_target_count > (int)(kPageSize / kStubBytes)) {
-        HP_ERR("method-call-counter: too many targets (max %d)", (int)(kPageSize / kStubBytes));
-        return 1;
-    }
     g_stub_page = hp::alloc_jit_page(kPageSize);
-    if (!g_stub_page) return 1;
-#endif
+    if (!g_stub_page) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.ClassPrepare = on_class_prepare;
@@ -537,14 +578,15 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     cbs.VMDeath = on_vm_death;
     if (!hp::setup_events(g_jvmti, "method-call-counter", cbs,
                           {JVMTI_EVENT_CLASS_PREPARE, JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH}))
-        return 1;
+        return JNI_ERR;
 
-    HP_INFO("method-call-counter loaded, %d target(s)", g_target_count);
+    HP_INFO("method-call-counter loaded, %d target(s), Method::_flags at +%d", g_target_count,
+            g_method_flags_offset);
     for (int t = 0; t < g_target_count; t++) {
         HP_INFO("method-call-counter: target %s.%s", g_targets[t].class_name.c_str(),
                 g_targets[t].method_name.c_str());
     }
-    return 0;
+    return JNI_OK;
 }
 
 extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {

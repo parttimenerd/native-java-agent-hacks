@@ -6,10 +6,10 @@ import subprocess
 
 import pytest
 
-from conftest import REPO, agent, lib_ext, run, jdk_major_version
+from conftest import agent, agent_cp, run, jdk_major_version
 
 _AGENT = agent("thread-hider")
-_CP = f"{REPO}/thread-hider"
+_CP = agent_cp("thread-hider")
 
 
 def test_thread_hider_hides_main():

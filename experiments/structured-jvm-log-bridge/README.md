@@ -7,8 +7,9 @@ bridges structured records to Java through a native callback.
 ## Technique
 
 - Resolve the live `_tty` singleton with `hp::find_symbol`
-- Use `hp::InstanceVtablePatch` to patch the canonical
-  `hp::slots::DEFAULT_STREAM_WRITE` slot
+- Use `hp::InstanceVtablePatch` to patch the `defaultStream::write(const char*,
+  size_t)` slot of that one object (slot resolved at load time via
+  `hp::find_vtable_slot`; other `defaultStream` instances are untouched)
 - In the hot-path hook, copy the write into a bounded C++ ring buffer and then
   forward to the original `defaultStream::write`
 - A dedicated daemon thread attaches to the JVM and drains buffered records into
@@ -31,6 +32,15 @@ few JVM tty writes, then asserts that:
 - parsing into `level`/`area` and GC-specific text is opportunistic on the
   `_tty` path and may remain sparse on this JVM build
 - no records were dropped in the bounded buffer during the demo
+
+The pytest suite additionally checks that the JVM's own tty output (e.g.
+`-XX:+PrintCompilation` lines) still reaches stdout unchanged, that an
+application without a `Demo` class runs normally, and that a foreign `Demo`
+class without the natives is tolerated.
+
+## Options
+
+`quiet` | `verbose` (log level only).
 
 ## Building and testing
 

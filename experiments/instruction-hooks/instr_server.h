@@ -10,7 +10,8 @@
 namespace ih {
 
 // Start the control panel on 127.0.0.1:<port> on a background thread.
-// Sets this module's log level.  Returns false if the socket could not bind.
+// Returns false if the socket could not bind.  log_level is passed explicitly
+// because hp::g_log_level is a per-translation-unit static.
 bool server_start(int port, int log_level);
 
 // Stop the server and join its thread (call on VMDeath).

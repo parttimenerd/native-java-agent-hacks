@@ -28,7 +28,9 @@ test:
 	  $(MAKE) -C $$d test || exit 1; \
 	done
 
-TECHNIQUES = vtable-shared-patch vtable-instance-patch inline-trampoline method-ptr-surgery
+# Every technique demo has all/check/clean targets; `make check` runs them all.
+TECHNIQUES = vtable-shared-patch vtable-instance-patch inline-trampoline method-ptr-surgery \
+	find-symbol jni-field-read template-interpreter-patch
 
 check:
 	@for d in $(AGENTS); do \
@@ -106,7 +108,7 @@ format-check:
 	@$(CLANG_FORMAT) --dry-run --Werror $(FMT_FILES) \
 	  && echo "PASS: clang-format ($(words $(FMT_FILES)) files)"
 
-tidy: tty-capture/agents/jfr/tty_log_event_bytes.h
+tidy: tty-capture/build/tty_log_event_bytes.h
 	@if [ -z "$(strip $(DOCTEST_DIR))" ]; then \
 	  echo "error: doctest headers not found - run 'make -C hotpatch all' first"; \
 	  echo "       (required to analyse hotpatch/tests translation units)"; \
@@ -116,5 +118,5 @@ tidy: tty-capture/agents/jfr/tty_log_event_bytes.h
 	  sh -c '"$(CLANG_TIDY)" "$$0" -- -std=c++20 $(TIDY_INCLUDES)' \
 	  && echo "PASS: clang-tidy ($(words $(TIDY_FILES)) translation units)"
 
-tty-capture/agents/jfr/tty_log_event_bytes.h:
-	$(MAKE) -C tty-capture agents/jfr/tty_log_event_bytes.h
+tty-capture/build/tty_log_event_bytes.h:
+	$(MAKE) -C tty-capture build/tty_log_event_bytes.h

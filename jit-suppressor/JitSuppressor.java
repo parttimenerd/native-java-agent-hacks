@@ -1,17 +1,24 @@
+/**
+ * Java API of the jit-suppressor agent. Load the agent with
+ * {@code -agentpath:/path/to/libjit_suppressor.so}; it binds these natives when
+ * this class is prepared. Without the agent every call throws
+ * {@link UnsatisfiedLinkError}.
+ *
+ * <p>Class names are internal names with '/' separators, e.g.
+ * {@code "com/example/Foo"} or {@code "com/example/Outer$Inner"}. Classes that
+ * are not loaded yet are suppressed as soon as they are loaded.
+ */
 public class JitSuppressor {
-    static {
-        // natives registered by JVMTI agent via ClassPrepare
-    }
 
-    /** Suppress all methods in a class. classInternalName uses '/' separators. */
+    /** Keep every method of the class out of the JIT (C1 and C2). */
     public static native void suppress(String classInternalName);
 
-    /** Suppress a specific method in a class. */
+    /** Keep every overload of {@code methodName} in the class out of the JIT. */
     public static native void suppress(String classInternalName, String methodName);
 
-    /** Re-enable JIT for a class (removes class-level suppression). */
+    /** Undo all suppress() calls for the class; its methods may be compiled again. */
     public static native void allow(String classInternalName);
 
-    /** Query whether a class is suppressed. */
+    /** True if suppress(classInternalName) is in effect (method-level suppressions are not reported). */
     public static native boolean isSuppressed(String classInternalName);
 }

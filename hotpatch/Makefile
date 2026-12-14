@@ -3,7 +3,7 @@ include ../common.mk
 BUILD_DIR := build
 
 # Serialize nested make invocation bodies: pytest `make all` and
-# run_tests.sh `make test` can race inside BUILD_DIR when the tree is dirty,
+# concurrent `make test` runs can race inside BUILD_DIR when the tree is dirty,
 # corrupting the link of shared targets.  mkdir is atomic on POSIX and works
 # on macOS (no flock(1) there); the trap releases the lock even on failure.
 # The wait is BOUNDED (~3 min): if a lock holder is killed mid-recipe the
@@ -50,3 +50,5 @@ check: test
 
 clean:
 	rm -rf $(BUILD_DIR)
+	rm -f libhotpatch_test.$(LIB_EXT) libhotpatch_bench.$(LIB_EXT)
+	rm -f tests/fixtures/libhotpatch_inline_target.$(LIB_EXT) tests/fixtures/libhotpatch_vtable_target.$(LIB_EXT)

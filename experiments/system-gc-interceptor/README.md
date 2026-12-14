@@ -15,8 +15,9 @@ This experiment uses sanctioned `Method*` surgery:
 3. Replace both entry pointers for:
    - `java/lang/System.gc:()V`
    - `java/lang/Runtime.gc:()V`
-4. Point them at tiny hand-written aarch64 leaf stubs that increment counters
-   and immediately return `void`
+4. Point them at tiny hand-written leaf stubs that atomically increment a
+   counter and immediately return `void` (aarch64: `ldxr`/`stxr` loop;
+   x86_64: `lock inc`), so counts stay exact under multi-threaded callers
 5. Allocate the executable stub page through the shared `hotpatch/jit_memory.h`
    helper so Apple Silicon JIT write-protection is handled consistently
 
@@ -34,6 +35,11 @@ then asserts:
 
 - each method was intercepted exactly once
 - aggregate GC collection counts did not increase
+
+The pytest suite (`tests/agents/test_system_gc_interceptor.py`) additionally
+checks that `-Xlog:gc` shows no `System.gc()` collection with the agent (and
+does without it), that counters are exact under an 8-thread call storm, and
+that the `quiet` option silences the info log without disabling interception.
 
 ## Building and testing
 
@@ -55,4 +61,4 @@ make -C experiments/system-gc-interceptor check   # PASS: system-gc-interceptor
 - This intercepts Java API calls only; `jcmd GC.run` remains a separate dcmd
   path (see `experiments/dcmd-policy` for the corresponding
   operator-path policy agent)
-- The replacement stub is currently implemented only for aarch64 macOS
+- The stubs are hand-assembled for aarch64 and x86_64 only

@@ -1,51 +1,54 @@
 /*
- * tty_ws: JVMTI agent that intercepts every string the JVM writes through its
- * internal `tty` stream (defaultStream) and streams each line live to a
- * browser over WebSocket.  A gzip backup log is also written on VMDeath,
- * sharing the same LogBuffer infrastructure as tty_compressor.
+ * tty_ws: stream everything HotSpot prints through its internal `tty` stream
+ * live to a browser over WebSocket, and keep a gzip backup of the same text
+ * (identical to tty_compressor's output file).
  *
- * Architecture:
- *   hooked_write  →  LogBuffer (gz backup)
- *                 →  line_feed  →  ring buffer  →  pump thread  →  ws_broadcast
+ * Data flow:
+ *   hooked_tty_write ─┬─► LogBuffer (gzip backup, closed at VMDeath)
+ *   hooked_ul_*      ─┘─► line_feed ─► line ring ─► pump thread ─► ws_broadcast
  *
- *   A separate server thread accepts HTTP/WebSocket connections.
- *   The pump thread drains the ring buffer every 20 ms so that ws_broadcast
- *   (frame building + send(2)) never stalls the JVM tty hot path.
+ *   The hooks only memcpy into fixed buffers (AGENTS.md rule 8); the pump
+ *   thread drains the ring every 20 ms and does all socket I/O. A server
+ *   thread accepts connections on <bind>:<port> (default 127.0.0.1 only):
+ *     GET /           embedded dashboard (filter, auto-scroll, download)
+ *     GET /ws         WebSocket upgrade; each tty line is one text frame
+ *   Clients only see lines written after they connect.
  *
- * Self-contained: no external libraries beyond zlib and macOS CommonCrypto
- * (SHA-1 for WebSocket handshake, both ship with macOS).
+ * Technique: same _tty per-instance vtable swap (and optional capture_ul UL
+ * hooks) as tty_compressor — see agents/common/agent_common.h.
  *
- * Options (comma-separated, via -agentpath:...=<options>):
+ * Options (comma-separated, -agentpath:libtty_ws.so=<options>):
+ *   port=<n>              HTTP/WebSocket port (default 7655)
+ *   bind=<ipv4>           listen address (default 127.0.0.1; bind=0.0.0.0 exposes the
+ *                         unauthenticated stream to the network — deliberate only)
+ *   logdir=<dir>          gz backup directory (default: cwd)
+ *   path=<file.gz|dir>    exact gz backup file if it ends in .gz, else a directory
+ *   file=<...>            alias for path=
+ *   verbose               extra lifecycle messages + stats on stderr
+ *   quiet                 suppress the one startup and one exit status line
+ *   skip_original_write   capture only — the console no longer sees tty output
+ *   soft_install          a failed hook is reported only in verbose mode
+ *   capture_ul            also capture -Xlog output written to stdout/stderr
+ * Unknown, misplaced or malformed options fail startup (JNI_ERR). A port that
+ * is already in use is reported but does not stop the JVM (the gz backup
+ * still works).
  *
- *   logdir=<path>           write a timestamped .gz backup into this directory
- *   path=<path>             if path ends in .gz use it directly; otherwise a dir
- *   file=<path>             alias for path=
- *   port=<n>                HTTP/WS listen port (default 7655; 1–65535)
- *   verbose                 print agent lifecycle messages to stderr
- *   skip_original_write     capture without forwarding to the original write
- *   soft_install            continue loading even if the vtable hook fails
+ * The WebSocket handshake (SHA-1 + base64) is self-contained in ws_handshake.h,
+ * so the agent needs no crypto library on either platform.
  *
- * Startup fails (JNI_ERR) on unknown or malformed options.
- *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Verified on: SapMachine/OpenJDK 25 aarch64 macOS Sequoia, x86_64 Linux.
  */
 
 #include "hotpatch/hotpatch.h"
 #include "hotpatch/hotpatch_jni.h"
 #include "agents/common/agent_common.h"
 
-#include <jvmti.h>
 #include <jni.h>
-#include <zlib.h>
+#include <jvmti.h>
 
-#if defined(__APPLE__)
-#include <CommonCrypto/CommonDigest.h> // SHA-1, ships with macOS
-#else
-#include <openssl/sha.h> // SHA-1 on Linux
-#endif
+#include "agents/ws/ws_handshake.h"
 
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -53,117 +56,88 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
-// ── Agent identity ─────────────────────────────────────────────────────────────
-
 static constexpr std::string_view kAgent = "tty-ws";
+static constexpr std::string_view kTag = "ws"; // prefix of the status lines
 
 #define ERR(...) tty_agents::log_error(kAgent, __VA_ARGS__)
-#define INFO(v, ...) tty_agents::log_info((v), kAgent, __VA_ARGS__)
+#define INFO(...) tty_agents::log_info(g_opts.verbose, kAgent, __VA_ARGS__)
 
-// ── Configuration ─────────────────────────────────────────────────────────────
+// ── Capture state ─────────────────────────────────────────────────────────────
 
-using WriteFn = void (*)(void*, const char*, size_t);
-using XlogWriteFn = void (*)(void*, const void*, const char*);
-
-struct Config {
-    std::filesystem::path path{"."};
-    bool path_is_file = false;
-    int port = 7655;
-    bool verbose = false;
-    bool skip_original_write = false;
-    bool soft_install = false;
-    bool capture_ul = false;
-};
-
-static Config g_config;
-
-// ── Global state ──────────────────────────────────────────────────────────────
-
+static tty_agents::Options g_opts;
 static tty_agents::LogBuffer<> g_log;
 static tty_agents::Stats g_stats;
-static hp::InstanceVtablePatch g_patch;
-static std::atomic<WriteFn> g_orig_write = nullptr;
-static std::atomic_bool g_uninstalled = false;
 
-static XlogWriteFn g_orig_xlog_stdout = nullptr;
-static XlogWriteFn g_orig_xlog_stderr = nullptr;
-static hp::VtablePatch<XlogWriteFn> g_patch_stdout;
-static hp::VtablePatch<XlogWriteFn> g_patch_stderr;
+static hp::InstanceVtablePatch g_tty_patch;
+static std::atomic<tty_agents::TtyWriteFn> g_orig_tty_write{nullptr};
+static tty_agents::UlHooks g_ul;
+static tty_agents::UlDecorations g_dec;
+static std::filesystem::path g_log_path; // announced at startup and exit
+
+static bool g_loaded = false; // Agent_OnLoad succeeded once (see already_loaded)
+static bool g_install_attempted = false;
+static bool g_installed = false;
+static std::atomic_bool g_uninstalled{false};
 
 // ── WebSocket server state ────────────────────────────────────────────────────
 
-static std::mutex g_ws_mutex;
+static std::mutex g_ws_mutex; // guards g_ws_clients
 static std::vector<int> g_ws_clients;
 static int g_server_fd = -1;
 static pthread_t g_server_thread = 0;
-static std::atomic_bool g_server_running = false;
+static std::atomic_bool g_server_running{false};
 
-// ── Line ring buffer (pump thread side) ───────────────────────────────────────
-// hooked_write assembles incoming bytes into lines in fixed buffers (rule 8:
-// no allocation on the tty hot path).  Complete lines go into a ring; the pump
-// thread drains the ring and calls ws_broadcast() off the hot path.
+// ── Line ring buffer ──────────────────────────────────────────────────────────
+// The hooks assemble bytes into lines (g_lines) and push complete lines into
+// a fixed ring; the pump thread pops them and broadcasts. When the ring is full
+// new lines are dropped (counted in g_dropped_lines) — the tty writer never waits.
 
-static constexpr size_t kPendingCap = 8192;
-static constexpr size_t kLineCap = 1024;
+static constexpr size_t kLineCap = 1024; // longer lines are split into several frames
 static constexpr size_t kRingLines = 512;
 static constexpr size_t kPumpBatch = 32;
 
-static char g_pending[kPendingCap];
-static size_t g_pending_len = 0;
+static std::mutex g_line_mutex; // guards everything below
+static tty_agents::LineAssembler<kLineCap> g_lines;
 static char g_ring[kRingLines][kLineCap];
 static size_t g_ring_lens[kRingLines];
 static size_t g_ring_r = 0, g_ring_w = 0;
 
 static std::atomic<uint64_t> g_dropped_lines{0};
-static std::mutex g_line_mutex;
 static std::atomic_bool g_pump_stop{false};
 static pthread_t g_pump_thread = 0;
 
-// ── Base64 (RFC 4648, no line breaks) ─────────────────────────────────────────
+// ── WebSocket I/O ─────────────────────────────────────────────────────────────
 
-static std::string base64_encode(const uint8_t* data, size_t len) {
-    static constexpr char B64[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
-        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
-        if (i + 2 < len) v |= data[i + 2];
-        out += B64[(v >> 18) & 63];
-        out += B64[(v >> 12) & 63];
-        out += (i + 1 < len) ? B64[(v >> 6) & 63] : '=';
-        out += (i + 2 < len) ? B64[v & 63] : '=';
-    }
-    return out;
-}
-
-// ── WebSocket helpers ─────────────────────────────────────────────────────────
-
-static std::string ws_accept_key(const std::string& key) {
-    static constexpr char GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    const std::string concat = key + GUID;
-#if defined(__APPLE__)
-    uint8_t sha1[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1(concat.data(), static_cast<CC_LONG>(concat.size()), sha1);
-    return base64_encode(sha1, CC_SHA1_DIGEST_LENGTH);
+// Write all of `len` bytes; false if the peer is gone. Never raises SIGPIPE
+// (the JVM ignores it by default, but not under -Xrs).
+static bool send_all(int fd, const void* data, size_t len) {
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_NOSIGNAL;
 #else
-    uint8_t sha1[SHA_DIGEST_LENGTH];
-    SHA1(reinterpret_cast<const unsigned char*>(concat.data()), concat.size(), sha1);
-    return base64_encode(sha1, SHA_DIGEST_LENGTH);
+    constexpr int kFlags = 0; // macOS: SO_NOSIGPIPE is set on each client socket
 #endif
+    const char* p = static_cast<const char*>(data);
+    while (len > 0) {
+        const ssize_t n = ::send(fd, p, len, kFlags);
+        if (n <= 0) return false;
+        p += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
 }
 
-static void ws_send_text(int fd, const char* data, size_t len) {
+// Send one unmasked text frame (server→client frames are never masked).
+static bool ws_send_text(int fd, const char* data, size_t len) {
     uint8_t header[10];
     size_t hlen;
     header[0] = 0x81; // FIN + text opcode
@@ -181,19 +155,18 @@ static void ws_send_text(int fd, const char* data, size_t len) {
             header[2 + i] = (len >> (56 - 8 * i)) & 0xff;
         hlen = 10;
     }
-    ::write(fd, header, hlen); // best-effort; ignore EPIPE
-    ::write(fd, data, len);
+    return send_all(fd, header, hlen) && send_all(fd, data, len);
 }
 
+// Send one line to every connected client; drop clients that went away.
 static void ws_broadcast(const char* data, size_t len) {
     std::lock_guard lock(g_ws_mutex);
     std::vector<int> alive;
     alive.reserve(g_ws_clients.size());
     for (int fd : g_ws_clients) {
-        ws_send_text(fd, data, len);
         char tmp;
-        const int r = static_cast<int>(recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT));
-        if (r == 0)
+        const bool peer_closed = recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+        if (peer_closed || !ws_send_text(fd, data, len))
             ::close(fd);
         else
             alive.push_back(fd);
@@ -323,7 +296,13 @@ struct HttpRequest {
 
 // ── HTTP/WS connection handler ─────────────────────────────────────────────────
 
+// Serve one connection: a WebSocket upgrade on /ws joins the broadcast list,
+// any other GET gets the dashboard, everything else a 404.
 static void handle_client(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     char buf[4096];
     const ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
     if (n <= 0) {
@@ -334,37 +313,42 @@ static void handle_client(int fd) {
 
     const auto req = HttpRequest::parse(buf, static_cast<size_t>(n));
 
-    if (req.is_ws_upgrade && req.path == "/ws") {
+    if (req.is_ws_upgrade && req.path == "/ws" && !req.ws_key.empty()) {
         const std::string resp = "HTTP/1.1 101 Switching Protocols\r\n"
                                  "Upgrade: websocket\r\n"
                                  "Connection: Upgrade\r\n"
                                  "Sec-WebSocket-Accept: " +
-                                 ws_accept_key(req.ws_key) + "\r\n\r\n";
-        ::write(fd, resp.data(), resp.size());
+                                 ws::accept_key(req.ws_key) + "\r\n\r\n";
+        if (!send_all(fd, resp.data(), resp.size())) {
+            ::close(fd);
+            return;
+        }
         std::lock_guard lock(g_ws_mutex);
         g_ws_clients.push_back(fd);
-        return; // fd owned by broadcast loop
+        return; // fd now owned by ws_broadcast / uninstall
     }
 
     if (req.method == "GET") {
         char header[256];
-        std::snprintf(header, sizeof(header),
-                      "HTTP/1.1 200 OK\r\n"
-                      "Content-Type: text/html; charset=utf-8\r\n"
-                      "Content-Length: %zu\r\n"
-                      "Connection: close\r\n\r\n",
-                      sizeof(INDEX_HTML) - 1);
-        ::write(fd, header, std::strlen(header));
-        ::write(fd, INDEX_HTML, sizeof(INDEX_HTML) - 1);
+        const int hlen = std::snprintf(header, sizeof(header),
+                                       "HTTP/1.1 200 OK\r\n"
+                                       "Content-Type: text/html; charset=utf-8\r\n"
+                                       "Content-Length: %zu\r\n"
+                                       "Connection: close\r\n\r\n",
+                                       sizeof(INDEX_HTML) - 1);
+        if (send_all(fd, header, static_cast<size_t>(hlen)))
+            send_all(fd, INDEX_HTML, sizeof(INDEX_HTML) - 1);
     } else {
         static constexpr char r404[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        ::write(fd, r404, sizeof(r404) - 1);
+        send_all(fd, r404, sizeof(r404) - 1);
     }
     ::close(fd);
 }
 
 // ── HTTP server thread ─────────────────────────────────────────────────────────
 
+// Accept loop on <bind>:<port> (default 127.0.0.1); one short-lived thread per connection.
+// Polls with a 200 ms timeout so uninstall() can stop it via g_server_running.
 static void* server_thread_fn(void*) {
     g_server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (g_server_fd < 0) {
@@ -377,16 +361,28 @@ static void* server_thread_fn(void*) {
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(static_cast<uint16_t>(g_config.port));
+    if (::inet_pton(AF_INET, g_opts.bind.c_str(), &addr.sin_addr) != 1) { // validated at load
+        ERR("bad bind address '%s' — live streaming disabled", g_opts.bind.c_str());
+        ::close(g_server_fd);
+        return nullptr;
+    }
+    addr.sin_port = htons(static_cast<uint16_t>(g_opts.port));
 
     if (::bind(g_server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ERR("bind() on port %d failed", g_config.port);
+        ERR("cannot listen on port %d: %s — live streaming disabled, gz backup still "
+            "written (pick another port with port=<n>)",
+            g_opts.port, std::strerror(errno));
+        tty_agents::log_notice(g_opts.quiet, kTag,
+                               "streaming disabled (cannot listen on %s:%d), "
+                               "gz backup → %s",
+                               g_opts.bind.c_str(), g_opts.port, g_log_path.c_str());
         ::close(g_server_fd);
         return nullptr;
     }
     ::listen(g_server_fd, 8);
-    INFO(g_config.verbose, "HTTP+WS server on http://localhost:%d", g_config.port);
+    INFO("HTTP+WS server on http://localhost:%d", g_opts.port);
+    tty_agents::log_notice(g_opts.quiet, kTag, "streaming on http://%s:%d (backup → %s)",
+                           g_opts.bind.c_str(), g_opts.port, g_log_path.c_str());
 
     while (g_server_running.load(std::memory_order_acquire)) {
         pollfd pfd{g_server_fd, POLLIN, 0};
@@ -401,7 +397,7 @@ static void* server_thread_fn(void*) {
         }
 
         pthread_t t;
-        pthread_create(
+        const int rc = pthread_create(
             &t, nullptr,
             [](void* arg) -> void* {
                 const int fd = *static_cast<int*>(arg);
@@ -410,6 +406,11 @@ static void* server_thread_fn(void*) {
                 return nullptr;
             },
             fdp);
+        if (rc != 0) {
+            delete fdp;
+            ::close(client);
+            continue;
+        }
         pthread_detach(t);
     }
     ::close(g_server_fd);
@@ -425,36 +426,17 @@ static void ring_push_locked(const char* line, size_t n) noexcept {
         g_dropped_lines.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    if (n > kLineCap - 1) n = kLineCap - 1;
+    n = std::min(n, kLineCap);
     const size_t slot = g_ring_w % kRingLines;
     std::memcpy(g_ring[slot], line, n);
     g_ring_lens[slot] = n;
     ++g_ring_w;
 }
 
-// Accumulate bytes from hooked_write into lines; push complete lines into ring.
-// Must use only fixed POD buffers (rule 8: no allocation on the tty hot path).
+// Hot path: assemble writes into lines and queue complete lines for the pump.
 static void line_feed(const char* str, size_t len) noexcept {
     std::lock_guard lock(g_line_mutex);
-    while (len > 0) {
-        size_t room = kPendingCap - g_pending_len;
-        if (room == 0) {
-            ring_push_locked(g_pending, g_pending_len);
-            g_pending_len = 0;
-            room = kPendingCap;
-        }
-        const char* nl = static_cast<const char*>(std::memchr(str, '\n', len));
-        size_t take = nl ? static_cast<size_t>(nl - str) + 1 : len;
-        if (take > room) take = room;
-        std::memcpy(g_pending + g_pending_len, str, take);
-        g_pending_len += take;
-        str += take;
-        len -= take;
-        if (g_pending_len > 0 && g_pending[g_pending_len - 1] == '\n') {
-            ring_push_locked(g_pending, g_pending_len);
-            g_pending_len = 0;
-        }
-    }
+    g_lines.feed(str, len, ring_push_locked);
 }
 
 // ── Pump thread ────────────────────────────────────────────────────────────────
@@ -489,10 +471,7 @@ static void* pump_thread_fn(void*) {
                 ws_broadcast(g_ring[slot], g_ring_lens[slot]);
                 ++g_ring_r;
             }
-            if (g_pending_len > 0) {
-                ws_broadcast(g_pending, g_pending_len);
-                g_pending_len = 0;
-            }
+            g_lines.flush(ws_broadcast); // trailing partial line
             break;
         }
 
@@ -502,217 +481,85 @@ static void* pump_thread_fn(void*) {
     return nullptr;
 }
 
-// ── Hook ──────────────────────────────────────────────────────────────────────
+// ── Hooks (hot path: fixed buffers + atomics only) ────────────────────────────
 
-static void hooked_write(void* self, const char* str, size_t len) noexcept {
-    g_stats.writes.fetch_add(1, std::memory_order_relaxed);
-    g_stats.bytes.fetch_add(len, std::memory_order_relaxed);
-
+static void capture(const char* str, size_t len) noexcept {
     g_log.append({str, len});
-
-    if (!g_config.skip_original_write)
-        if (const auto orig = g_orig_write.load(std::memory_order_acquire)) orig(self, str, len);
-
     line_feed(str, len);
 }
 
-// ── UL (Unified Logging) stdout/stderr hooks ──────────────────────────────────
+static void hooked_tty_write(void* self, const char* str, size_t len) noexcept {
+    g_stats.count_text(str, len);
+    capture(str, len);
+    if (g_opts.skip_original_write) return;
+    if (const auto orig = g_orig_tty_write.load(std::memory_order_acquire)) orig(self, str, len);
+}
 
-static void hooked_xlog_write(void* self, const void* dec, const char* msg,
-                              XlogWriteFn orig) noexcept {
-    if (!g_config.skip_original_write && orig) orig(self, dec, msg);
+static void on_ul_write(tty_agents::UlWriteFn orig, void* self, const void* decorations,
+                        const char* msg) noexcept {
+    if (!g_opts.skip_original_write && orig) orig(self, decorations, msg);
     if (!msg) return;
-    const size_t n = std::strlen(msg);
-    g_stats.writes.fetch_add(1, std::memory_order_relaxed);
-    g_stats.bytes.fetch_add(n, std::memory_order_relaxed);
-    g_log.append({msg, n});
-    line_feed(msg, n);
+    const size_t len = std::strlen(msg);
+    g_stats.count(len, 1);
+    // UL passes the bare message: re-add "[uptime][level][tags] " and the newline.
+    tty_agents::emit_ul_line(g_dec, decorations, msg, len, capture);
 }
-
-static void hooked_xlog_stdout(void* self, const void* d, const char* msg) noexcept {
-    hooked_xlog_write(self, d, msg, g_orig_xlog_stdout);
+static void hooked_ul_stdout(void* self, const void* d, const char* msg) noexcept {
+    on_ul_write(g_ul.out.orig, self, d, msg);
 }
-static void hooked_xlog_stderr(void* self, const void* d, const char* msg) noexcept {
-    hooked_xlog_write(self, d, msg, g_orig_xlog_stderr);
-}
-
-// ── Option parser ─────────────────────────────────────────────────────────────
-
-// Returns false on unknown or malformed options → Agent_OnLoad returns JNI_ERR.
-static bool parse_options(const char* options) {
-    if (!options || *options == '\0') return true;
-
-    std::string_view input{options};
-
-    while (!input.empty()) {
-        const auto comma = input.find(',');
-        const auto option = input.substr(0, comma);
-
-        if (option.starts_with("logdir=")) {
-            const auto v = option.substr(7);
-            if (v.empty()) {
-                ERR("logdir= requires a non-empty path");
-                return false;
-            }
-            g_config.path = v;
-            g_config.path_is_file = false;
-
-        } else if (option.starts_with("path=") || option.starts_with("file=")) {
-            const auto v = option.substr(5);
-            if (v.empty()) {
-                ERR("path=/file= requires a non-empty value");
-                return false;
-            }
-            g_config.path = v;
-            g_config.path_is_file = tty_agents::has_gz_extension(g_config.path);
-
-        } else if (option.starts_with("port=")) {
-            const auto v = option.substr(5);
-            if (v.empty()) {
-                ERR("port= requires a value");
-                return false;
-            }
-            // Convert without strtol to avoid locale dependency.
-            int p = 0;
-            for (const char c : v) {
-                if (c < '0' || c > '9') {
-                    ERR("invalid port '%.*s'", static_cast<int>(v.size()), v.data());
-                    return false;
-                }
-                p = p * 10 + (c - '0');
-                if (p > 65535) {
-                    ERR("port out of range: %d", p);
-                    return false;
-                }
-            }
-            if (p < 1) {
-                ERR("port must be 1–65535");
-                return false;
-            }
-            g_config.port = p;
-
-        } else if (option == "verbose") {
-            g_config.verbose = true;
-
-        } else if (option == "quiet") {
-            // no-op: default is already non-verbose; accepted for compatibility
-
-        } else if (option == "skip_original_write") {
-            g_config.skip_original_write = true;
-
-        } else if (option == "soft_install") {
-            g_config.soft_install = true;
-
-        } else if (option == "capture_ul") {
-            g_config.capture_ul = true;
-
-        } else if (!option.empty()) {
-            ERR("unknown option '%.*s'", static_cast<int>(option.size()), option.data());
-            return false;
-        }
-
-        if (comma == std::string_view::npos) break;
-        input.remove_prefix(comma + 1);
-    }
-
-    return true;
+static void hooked_ul_stderr(void* self, const void* d, const char* msg) noexcept {
+    on_ul_write(g_ul.err.orig, self, d, msg);
 }
 
 // ── Install / uninstall ───────────────────────────────────────────────────────
 
-static bool g_installed = false;
-
+// Hooks tty (and UL if requested). Tried at most once: every failure except
+// "tty not initialised yet" (handled by the caller) is permanent.
 static bool install() {
-    if (g_installed) return true;
+    if (g_install_attempted) return g_installed;
+    g_install_attempted = true;
 
-    void* tty_symbol = hp::find_symbol("libjvm", hp::syms::tty);
-    if (!tty_symbol) {
-        ERR("_tty not found in libjvm");
+    int slot = -1;
+    const auto r =
+        tty_agents::install_tty_hook(g_tty_patch, hooked_tty_write, g_orig_tty_write, &slot);
+    if (r != tty_agents::TtyHookResult::kInstalled) {
+        if (g_opts.soft_install)
+            INFO("tty hook not installed: %s (soft_install: continuing)", tty_agents::describe(r));
+        else
+            ERR("tty hook not installed: %s — tty output will NOT be captured "
+                "(add soft_install to silence this)",
+                tty_agents::describe(r));
         return false;
     }
+    INFO("hooked defaultStream::write (vtable slot %d)", slot);
 
-    void* stream = *static_cast<void**>(tty_symbol);
-    if (!stream) {
-        ERR("_tty is null");
-        return false;
+    if (g_opts.capture_ul) {
+        g_dec.resolve();
+        if (!g_dec.available())
+            INFO("LogDecorations::decoration not resolved — UL lines are captured undecorated");
+        g_ul.install(hooked_ul_stdout, hooked_ul_stderr, g_opts.verbose, kAgent);
     }
 
-    void** vtable = *static_cast<void***>(stream);
-
-    const int write_slot =
-        hp::find_vtable_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
-    if (write_slot < 0) {
-        ERR("could not find defaultStream::write slot");
-        return false;
-    }
-
-    const auto class_vtable_name = hp::make_vtable_sym("defaultStream");
-    auto** class_vtable = static_cast<void**>(hp::find_symbol("libjvm", class_vtable_name.c_str()));
-
-    if (!class_vtable) {
-        ERR("defaultStream vtable not found");
-        return false;
-    }
-
-    if (vtable[write_slot] != class_vtable[2 + write_slot]) {
-        ERR("defaultStream::write is already redirected; refusing to chain");
-        return false;
-    }
-
-    if (!g_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long))) {
-        ERR("vtable patch prepare failed");
-        return false;
-    }
-
-    g_orig_write.store(reinterpret_cast<WriteFn>(vtable[write_slot]), std::memory_order_release);
-
-    g_patch.patch_slot(write_slot, reinterpret_cast<void*>(hooked_write));
-    g_patch.commit(stream);
-
-    INFO(g_config.verbose, "hook installed at vtable slot %d", write_slot);
     g_installed = true;
-
-    if (g_config.capture_ul) {
-        if (g_patch_stdout._init(
-                HP_SLOT_INHERITED_ARGS(LogStdoutOutput, LogFileStreamOutput, write, LogDecorations),
-                hooked_xlog_stdout))
-            g_orig_xlog_stdout = g_patch_stdout.orig;
-        else
-            INFO(g_config.verbose, "LogStdoutOutput hook failed (UL stdout not captured)");
-
-        if (g_patch_stderr._init(
-                HP_SLOT_INHERITED_ARGS(LogStderrOutput, LogFileStreamOutput, write, LogDecorations),
-                hooked_xlog_stderr))
-            g_orig_xlog_stderr = g_patch_stderr.orig;
-        else
-            INFO(g_config.verbose, "LogStderrOutput hook failed (UL stderr not captured)");
-    }
-
     return true;
 }
 
+// Shared cleanup for VMDeath and Agent_OnUnload; runs once.
 static void uninstall() {
     if (g_uninstalled.exchange(true)) return;
 
-    g_server_running.store(false, std::memory_order_release);
+    g_server_running.store(false, std::memory_order_release); // server thread exits within 200 ms
 
-    if (g_patch.is_active()) {
-        g_patch.shutdown();
-        g_orig_write.store(nullptr, std::memory_order_release);
-    }
+    if (g_tty_patch.is_active()) g_tty_patch.shutdown();
+    g_orig_tty_write.store(nullptr, std::memory_order_release);
+    g_ul.revert();
 
-    g_patch_stdout.revert();
-    g_patch_stderr.revert();
-    g_orig_xlog_stdout = g_orig_xlog_stderr = nullptr;
-
-    // Stop pump thread (it final-drains the ring before exiting).
+    // The pump thread drains the ring (and any partial line) before exiting.
     if (g_pump_thread) {
         g_pump_stop.store(true, std::memory_order_release);
         pthread_join(g_pump_thread, nullptr);
         g_pump_thread = 0;
     }
-
-    // Close all WS clients.
     {
         std::lock_guard lock(g_ws_mutex);
         for (const int fd : g_ws_clients)
@@ -720,79 +567,69 @@ static void uninstall() {
         g_ws_clients.clear();
     }
 
-    g_log.close();
-
-    INFO(g_config.verbose, "closed  captured=%llu writes / %llu bytes  ws-lines-dropped=%llu",
+    const auto written = g_log.close();
+    INFO("closed  captured=%llu writes / %llu bytes  ws-lines-dropped=%llu",
          static_cast<unsigned long long>(g_stats.writes.load()),
          static_cast<unsigned long long>(g_stats.bytes.load()),
          static_cast<unsigned long long>(g_dropped_lines.load()));
+    if (written.empty())
+        tty_agents::log_notice(g_opts.quiet, kTag, "nothing captured, no gz backup written");
+    else
+        tty_agents::log_notice(g_opts.quiet, kTag, "captured %llu lines / %llu bytes → %s",
+                               static_cast<unsigned long long>(g_stats.lines.load()),
+                               static_cast<unsigned long long>(g_stats.bytes.load()),
+                               written.string().c_str());
 }
 
-// ── JVMTI callbacks ───────────────────────────────────────────────────────────
+// ── JVMTI ─────────────────────────────────────────────────────────────────────
 
 static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
-    if (!install() && !g_config.soft_install) {
-        ERR("hook installation failed (set soft_install to suppress)");
-    }
+    install();
 }
 
 static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
     uninstall();
 }
 
-// ── Agent entry ───────────────────────────────────────────────────────────────
-
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    if (!parse_options(options)) return JNI_ERR;
+    if (tty_agents::already_loaded(g_loaded, kAgent)) return JNI_OK;
+    if (!tty_agents::parse_options(options, g_opts,
+                                   tty_agents::kLogFileOptions | tty_agents::kPortOption, kAgent))
+        return JNI_ERR;
+    hp::g_log_level = g_opts.verbose ? 1 : 0;
 
-    hp::g_log_level = g_config.verbose ? 1 : 0;
-
-    // Attempt early install before VMInit to capture pre-init JIT output.
-    {
-        void* sym = hp::find_symbol("libjvm", hp::syms::tty);
-        if (sym && *static_cast<void**>(sym)) {
-            (void)install();
-        }
-    }
-
-    // Determine gz backup path.
-    std::optional<std::filesystem::path> log_path;
-    if (g_config.path_is_file) {
-        log_path = g_config.path;
-    } else {
-        log_path = tty_agents::make_log_path(g_config.path);
-        if (!log_path) {
-            ERR("could not determine log path");
-            return JNI_ERR;
-        }
-    }
-
-    INFO(g_config.verbose, "log file: %s  port: %d", log_path->string().c_str(), g_config.port);
-
-    if (!g_log.open(*log_path)) {
-        ERR("failed to open log");
+    // Open the backup first: a bad path must fail startup before anything is patched.
+    const auto log_path = tty_agents::resolve_log_path(g_opts);
+    if (!log_path) {
+        ERR("could not build a log file name");
         return JNI_ERR;
     }
+    INFO("log file: %s  bind: %s  port: %d", log_path->string().c_str(), g_opts.bind.c_str(),
+         g_opts.port);
+    if (!g_log.open(*log_path)) return JNI_ERR;
+    g_log_path = *log_path;
 
     jvmtiEnv* jvmti = nullptr;
-    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2) != JNI_OK) {
-        ERR("GetEnv failed");
+    if (vm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        ERR("GetEnv(JVMTI) failed");
         g_log.close();
         return JNI_ERR;
     }
+
+    // tty usually exists already at OnLoad; hooking now also captures output
+    // printed before VMInit. Otherwise VMInit installs the hook.
+    if (tty_agents::tty_initialised()) install();
 
     jvmtiEventCallbacks callbacks{};
     callbacks.VMInit = cb_vm_init;
     callbacks.VMDeath = cb_vm_death;
-
     if (!hp::setup_events(jvmti, "tty-ws", callbacks,
                           {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH})) {
-        ERR("JVMTI event setup failed");
-        g_log.close();
+        uninstall();
         return JNI_ERR;
     }
 
-    // Start pump thread before the server so no writes are missed.
+    // Pump first so no line pushed before the server is up gets stranded.
     g_pump_stop.store(false, std::memory_order_relaxed);
     if (pthread_create(&g_pump_thread, nullptr, pump_thread_fn, nullptr) != 0) {
         ERR("pump thread create failed — WebSocket streaming disabled");
@@ -801,12 +638,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     g_server_running.store(true, std::memory_order_release);
     if (pthread_create(&g_server_thread, nullptr, server_thread_fn, nullptr) != 0) {
-        ERR("server thread create failed");
+        ERR("server thread create failed — WebSocket streaming disabled");
         g_server_running.store(false, std::memory_order_relaxed);
     } else {
         pthread_detach(g_server_thread);
     }
-
+    g_loaded = true;
     return JNI_OK;
 }
 

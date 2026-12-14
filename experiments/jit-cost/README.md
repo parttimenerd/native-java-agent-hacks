@@ -7,7 +7,7 @@ JVM shuts down.
 ## What it does
 
 ```
-$ java -XX:+TieredCompilation -agentpath:libjit_cost.dylib -cp . YourApp
+$ java -XX:+TieredCompilation -agentpath:build/libjit_cost.dylib -cp . YourApp
 ...
 [jit-cost] 29 compilations, 3.7 ms total (C1=24/1.1ms C2=5/2.6ms)
 [jit-cost] slowest compiles:
@@ -45,7 +45,7 @@ per-event stream.
 ## Build & run
 
 ```
-make            # builds libjit_cost.dylib + JitCostDemo.class
+make            # builds build/libjit_cost.dylib + build/JitCostDemo.class
 make test       # smoke run against JitCostDemo
 make check      # asserted self-check (prints PASS: jit-cost)
 ```
@@ -60,6 +60,14 @@ Passed after `=` on `-agentpath`, comma- or space-separated:
 | `verbose` | — | also live-log each compile ≥ `min_ms` |
 | `top=<n>` | `10` | keep the n slowest compiles (1..64) |
 | `min_ms=<n>` | `0` | only compiles ≥ n ms enter the slow table / live stream |
+
+Invalid `top=` / `min_ms=` values (out of range, negative, trailing garbage)
+are reported on stderr and the default is kept. The aggregate report is
+always printed at VMDeath, also under `quiet`.
+
+Per-tier counts follow the JVM's compiler configuration: with
+`-XX:TieredStopAtLevel=1` only C1 compiles (C2 = 0), with
+`-XX:-TieredCompilation` only C2, and under `-Xint` nothing is compiled.
 
 ## Rules compliance
 

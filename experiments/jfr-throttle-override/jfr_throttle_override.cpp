@@ -1,9 +1,19 @@
 /*
- * jfr-throttle-override — educational vtable hack
+ * jfr-throttle-override — disable JFR's adaptive event throttling
  *
- * Patches JfrEventThrottler::next_window_params() (slot resolved at runtime)
- * — the virtual method the JFR adaptive sampler calls at each window boundary
- * to decide how many events to allow in the next sampling window.
+ * JFR throttles high-volume events (jdk.ObjectAllocationSample, ...) with an
+ * adaptive sampler: at every sampling-window boundary it asks the event's
+ * JfrEventThrottler for the next window's parameters via the virtual
+ * JfrEventThrottler::next_window_params(const JfrSamplerWindow*).
+ *
+ * This agent patches that vtable slot (index resolved at load time) with a
+ * replacement that always returns "1 000 000 samples per 1 ms window" and
+ * sets `reconfigure`, so every window is effectively unthrottled. Observable
+ * effect: a recording with `throttle=100/s` keeps thousands of samples/s.
+ *
+ * The replacement runs on whichever Java thread crosses a window boundary
+ * while emitting an event, so it only bumps an atomic counter and logs the
+ * first few windows (rule 8). The patch is reverted on VMDeath/Agent_OnUnload.
  *
  * Category: 🎓 Educational
  */
@@ -16,8 +26,9 @@
 #include <atomic>
 #include <stddef.h>
 
-// ── opaque types ─────────────────────────────────────────────────────────────
-
+// Mirror of JfrSamplerParams (jfrAdaptiveSampler.hpp). Needed because the
+// replacement must *return* one by reference; the expired-window argument is
+// treated as opaque.
 struct JfrSamplerParams {
     size_t sample_points_per_window;
     size_t window_duration_ms;
@@ -25,28 +36,11 @@ struct JfrSamplerParams {
     mutable bool reconfigure;
 };
 
-// JfrSamplerWindow is opaque; we only read its measured_population_size.
-// Layout from jfrAdaptiveSampler.hpp:
-//   JfrSamplerParams _params;         // 4 * size_t + bool = 32+1 bytes -> padded to 40
-//   int64_t _end_ticks;
-//   size_t _sampling_interval;
-//   size_t _projected_population_size;
-//   volatile size_t _measured_population_size;   ← we read this
-struct JfrSamplerWindowOpaque {
-    JfrSamplerParams params;                  // 40 bytes (3 size_t + bool + padding)
-    int64_t end_ticks;                        // 8 bytes
-    size_t sampling_interval;                 // 8 bytes
-    size_t projected_population_size;         // 8 bytes
-    volatile size_t measured_population_size; // 8 bytes
-};
-
-using next_window_params_fn_t = const JfrSamplerParams& (*)(void* self,
-                                                            const JfrSamplerWindowOpaque* expired);
+using next_window_params_fn_t = const JfrSamplerParams& (*)(void* self, const void* expired);
 
 // ── globals ───────────────────────────────────────────────────────────────────
 
 static hp::AgentContext g_ctx("jfr-throttle-override");
-static next_window_params_fn_t g_orig = nullptr;
 static std::atomic<uint64_t> g_calls{0};
 
 // Pinned params: sample everything, very short windows
@@ -59,18 +53,15 @@ static JfrSamplerParams g_max_params = {
 
 // ── replacement ───────────────────────────────────────────────────────────────
 
-static const JfrSamplerParams&
-replacement_next_window_params(void* self, const JfrSamplerWindowOpaque* expired) {
+static const JfrSamplerParams& replacement_next_window_params(void* /*self*/,
+                                                              const void* /*expired*/) {
     uint64_t n = g_calls.fetch_add(1) + 1;
 
-    // Rule 8: this hook runs on the JFR sampler thread inside JVM machinery —
-    // no unbounded fprintf. Log the first few windows for the demo, then only
-    // rarely.
+    // Rule 8: runs inside JVM event-emission machinery — no unbounded
+    // fprintf. Log the first few windows for the demo, then only rarely.
     if (n <= 3 || (n & 0xFFFF) == 0) {
-        size_t measured = expired ? expired->measured_population_size : 0;
-        HP_INFO("jfr-throttle-override: window #%lu  measured_population=%zu  "
-                "-> pinning to 1M samples/1ms window",
-                (unsigned long)n, measured);
+        HP_INFO("jfr-throttle-override: window #%lu -> pinning to 1M samples/1ms window",
+                (unsigned long)n);
     }
 
     // Force reconfigure so the sampler applies our params immediately
@@ -104,13 +95,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         HP_ERR("jfr-throttle-override: slot resolution failed");
         return JNI_ERR;
     }
-    auto& p = g_ctx.patch_vtable(JFR_EVENT_THROTTLER_NEXT_WINDOW,
-                                 (next_window_params_fn_t)replacement_next_window_params);
+    // The original is never called: every window gets the pinned params.
+    g_ctx.patch_vtable<next_window_params_fn_t>(JFR_EVENT_THROTTLER_NEXT_WINDOW,
+                                                replacement_next_window_params);
     if (!g_ctx.ok()) {
         HP_ERR("jfr-throttle-override: vtable patch failed");
         return JNI_ERR;
     }
-    g_orig = p.orig;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;

@@ -6,29 +6,23 @@
  * and redirect its vptr to that copy.  Patch the copy's slot.  Other objects
  * still use the original shared vtable.
  *
- *   Shared Dog vtable          fido's private vtable copy
- *   ┌─────────────────┐        ┌─────────────────────────┐
- *   │  slot 0: speak ──────────► (unchanged) speak        │
- *   └─────────────────┘      ↗ │  slot 0: hook_speak ◄── │ ← patched
- *         ↑ vptr in rex      │  └─────────────────────────┘
- *                            └── fido's vptr (redirected)
+ *   rex  ── vptr ──► shared Dog vtable        [speak → Dog::speak]
+ *   fido ── vptr ──► fido's private copy      [speak → hook_speak ─► Dog::speak]
  *
  * The Itanium C++ ABI places two words BEFORE the first virtual function
  * pointer: vptr[-2] is the offset-to-top and vptr[-1] is the RTTI pointer.
- * Both must be copied to the private table so that dynamic_cast and type_info
- * queries continue to work correctly on the patched object.
+ * Both are copied into the private table so typeid / dynamic_cast keep
+ * working on the patched object (the demo checks typeid while patched).
  *
- * Page-protection note: the shared vtable lives in __DATA_CONST on macOS
- * (made read-only by dyld after fixups).  We only READ it here (memcpy), so
- * no mprotect is needed for the source.  The private copy is backed by a
- * plain PROT_READ|PROT_WRITE mmap page — no executable permission required
- * because the copy contains function POINTERS, not code.
+ * No page-protection changes are needed: the shared vtable is only READ, and
+ * the private copy is ordinary heap memory holding function POINTERS (not
+ * code), so it needs no executable permission.
  */
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/mman.h>
+#include <typeinfo>
 
 // ── Target class ─────────────────────────────────────────────────────────────
 
@@ -61,34 +55,33 @@ static void** get_vptr(void* obj) {
 }
 static void set_vptr(void* obj, void** vt) {
     void*** vptr_field = reinterpret_cast<void***>(obj);
-    // The object (stack or heap) is already writable — no mprotect needed.
-    // A direct write to the vptr field is safe.
-    *vptr_field = vt;
+    *vptr_field = vt; // the object itself is ordinary writable memory
 }
 
-// Copy a vtable, including the two-word Itanium ABI prefix at vptr[-2..−1].
-// (offset-to-top and RTTI pointer)  Returns a pointer to slot 0 of the copy
-// (i.e. the value that should be stored in the vptr field).
-static constexpr int ABI_PREFIX = 2; // words before slot 0
-static constexpr int VTABLE_SLOTS = 8;
+// Itanium ABI vtable shape: [offset-to-top][RTTI] | slot 0, slot 1, ...
+// The vptr stored in an object points at slot 0, i.e. past the 2-word prefix.
+static constexpr int ABI_PREFIX = 2;
+// Dog's virtual slots: speak(), ~Dog() complete-object dtor, ~Dog() deleting dtor.
+// (hp::InstanceVtablePatch sizes this from the vtable symbol instead.)
+static constexpr int DOG_VTABLE_SLOTS = 3;
 
+// Heap-allocate a copy of prefix + slots.  Returns the address of slot 0 of the
+// copy (the value to store in an object's vptr field).
 static void** clone_vtable(void** src) {
-    // Allocate an aligned page for the vtable copy.  PROT_READ|PROT_WRITE is
-    // sufficient — the copy holds function pointers, not code.
-    int total = ABI_PREFIX + VTABLE_SLOTS;
-    void** alloc = reinterpret_cast<void**>(
-        mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (alloc == MAP_FAILED) {
-        perror("mmap");
+    const size_t words = ABI_PREFIX + DOG_VTABLE_SLOTS;
+    void** alloc = static_cast<void**>(std::calloc(words, sizeof(void*)));
+    if (!alloc) {
+        perror("calloc");
         std::abort();
     }
-    // Copy prefix (src - ABI_PREFIX) + slots (src[0..VTABLE_SLOTS-1]).
-    // Use char* arithmetic to avoid GCC -Warray-bounds on the negative offset.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    std::memcpy(alloc, reinterpret_cast<const char*>(src) - ABI_PREFIX * (int)sizeof(void*),
-                (size_t)total * sizeof(void*));
-    // Return pointer to slot 0 (past the prefix), matching the vptr convention
+    // char* arithmetic avoids GCC -Warray-bounds on the negative offset.
+    std::memcpy(alloc, reinterpret_cast<const char*>(src) - ABI_PREFIX * sizeof(void*),
+                words * sizeof(void*));
     return alloc + ABI_PREFIX;
+}
+
+static void free_vtable_clone(void** clone) {
+    std::free(clone - ABI_PREFIX);
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -124,20 +117,20 @@ int main() {
     pa->speak(); // → hook
     printf("  rex:\n");
     pb->speak(); // → original (unaffected)
-    printf("\n");
+    // RTTI is read through vptr[-1], which the clone copied.
+    bool rtti_ok = typeid(*pa) == typeid(Dog);
+    printf("  typeid(fido) is still Dog: %s\n\n", rtti_ok ? "yes" : "NO");
 
-    // Revert: restore fido's vptr to the shared vtable.
+    // Revert: restore fido's vptr to the shared vtable, then free the copy.
     set_vptr(&fido, shared_vtable);
-    // The page containing the vtable copy (alloc, not fido_vtable).
-    void** alloc = fido_vtable - ABI_PREFIX;
-    munmap(alloc, 4096);
+    free_vtable_clone(fido_vtable);
 
     printf("After revert:\n");
     pa->speak();
     pb->speak();
     printf("\n");
 
-    bool pass = (g_hook_calls == 1);
+    bool pass = g_hook_calls == 1 && rtti_ok;
     printf("Hook fired %d time(s) — expected 1 (only fido, once): %s\n\n", g_hook_calls,
            pass ? "PASS" : "FAIL");
     if (!pass) return 1;

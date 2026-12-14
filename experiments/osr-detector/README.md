@@ -41,7 +41,12 @@ make check      # asserted self-check (prints PASS: osr-detector)
 
 ## Options
 
-`quiet` | `verbose` (verbose live-logs each OSR compile as it happens).
+`quiet` | `verbose` (verbose live-logs each OSR compile as it happens:
+`osr-detector: live OSR #1 bci=4 C2 OsrDemo::main`).
+
+The report lists at most 64 OSR compiles; the count line covers all of them.
+With `-XX:TieredStopAtLevel=1` only C1 entries appear, with
+`-XX:-TieredCompilation` only C2 entries, and with `-Xint` nothing is compiled.
 
 Verified on: SapMachine 25 · aarch64 · macOS Sequoia  
 SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)

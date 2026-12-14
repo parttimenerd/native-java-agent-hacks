@@ -8,19 +8,22 @@ after JFR finalizes each chunk, then compressed in a background thread.
 
 Hooks two vtable slots in `libjvm` via `hp::VtablePatch`:
 
-- **`JfrSafepointWriteVMOperation::doit`** (slot 0) — fires during each periodic
-  JFR flush. The agent `dup()`s the JfrChunkWriter fd (`+72`), resolves the chunk
-  file path via `fcntl(F_GETPATH)`, and enqueues a compression task into a static
-  pool (no heap allocation at safepoint). Up to 16 chunks can be in-flight
-  simultaneously.
+- **`JfrChunkWriter::close`** (`hp::InlinePatch`) — every chunk close,
+  periodic rotation and the final `rec.close()`. At entry the chunk fd is still
+  open: the agent `dup()`s it, resolves the chunk path (`F_GETPATH` on macOS,
+  `/proc/self/fd` on Linux) and enqueues a task from a static pool (no heap
+  allocation at the safepoint; up to 16 chunks in flight).
+- **`JfrSafepointWriteVMOperation::doit`** (vtable slot 0) — periodic flush;
+  enqueues the open chunk of `JfrRepository::chunkwriter()` the same way, in
+  case the inline patch could not be installed.
+- **`JfrSafepointClearVMOperation::doit`** (vtable slot 0) — fires after the
+  chunk was closed; wakes the compressor thread.
 
-- **`JfrSafepointClearVMOperation::doit`** (slot 0) — fires after
-  `post_safepoint_write` calls `JfrChunkWriter::close()`. Signals the compressor
-  thread immediately via `pthread_cond_signal`.
-
-A single persistent compressor thread (started at `VMInit`, joined at `VMDeath`)
-drains the task queue. It uses `pthread_cond_timedwait` with a 50 ms timeout to
-also catch the final chunk from `rec.close()`, which does not trigger `Clear::doit`.
+A single compressor thread (started at `VMInit`, joined at `VMDeath`) drains
+the queue, compressing every chunk whose fd field reads -1 (closed). It wakes
+at least every 50 ms. If no hook queued anything, shutdown falls back to
+compressing the newest chunk in the JFR repository (`$TMPDIR/*_<pid>/`) or the
+`filename=` file.
 
 At `VMDeath`, the agent logs a session summary:
 
@@ -60,18 +63,12 @@ For longer recordings (tens of MB), zstd-max converges to roughly 20-25% of the
 original. gzip-9 compresses faster because it streams data while zstd-max buffers
 the whole chunk before compressing.
 
-### Object layout (SapMachine 25 aarch64, disassembly-verified)
+### No hard-coded offsets
 
-```
-JfrChunkWriter:
-  +72: int fd          ← set to -1 when chunk is closed
-  +80: JfrChunk*       ← path() returns const char*
-
-JfrSafepointWriteVMOperation:
-  +16: JfrRecorderService*
-         +32: JfrStorage*
-                +32: JfrChunkWriter*
-```
+`JfrChunkWriter` is not in `gHotSpotVMStructs`. Instead of a fixed offset for
+its `int` fd field, the agent scans the object's int fields once for the one
+holding an open descriptor of a `*.jfr` file and caches that offset (logged as
+`JfrChunkWriter fd field discovered at +N`; N = 72 on SapMachine 25).
 
 ## Usage
 
@@ -109,7 +106,9 @@ cd experiments/jfr-gz-writer
 make
 ```
 
-Dependencies: `zlib`, `zstd` (Homebrew: `brew install zstd`).
+Dependencies: `zlib`, `zstd` (macOS: `brew install zstd`; Ubuntu:
+`apt install zlib1g-dev libzstd-dev`). Override the zstd location with
+`make ZSTD_PREFIX=/usr`.
 
 ## Smoke test
 

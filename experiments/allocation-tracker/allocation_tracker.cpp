@@ -13,9 +13,8 @@
  *         JDK 26+: mem_allocate(unsigned long)  — bool* parameter removed
  *
  * Patching ONLY mem_allocate silently counts nothing for ordinary workloads:
- * small-object churn never leaves thread-local TLAB refills. The original
- * (pre-2026-09-23) single-patch version demonstrated exactly this failure —
- * its own 1000 x 8 KB-array demo printed "total allocations: 0".
+ * small-object churn is served from TLABs and never reaches the slow path,
+ * so both entry points are needed.
  *
  * Demonstrates:
  *   - Shared vtable patching with hp::AgentContext (two slots, one GC vtable)
@@ -26,18 +25,22 @@
  * Options:
  *   -agentpath:liballocation_tracker.dylib         — track allocations
  *   -agentpath:liballocation_tracker.dylib=quiet   — suppress logging
+ *                                                    (including the report)
+ *
+ * Both hooks run on mutator threads inside the allocation path, so they only
+ * bump relaxed atomics before tail-calling the original (rule 8).  The patches
+ * are installed in Agent_OnLoad, before the heap exists, so the g_original_*
+ * pointers are always set before any hook can fire.
  *
  * Verified on: SapMachine 25, 26 aarch64 macOS Sequoia.
  */
 
 #include "../../hotpatch/hotpatch.h"
-#include "hotpatch/hotpatch_jni.h"
+#include "../../hotpatch/hotpatch_jni.h"
 #include <jvmti.h>
 #include <jni.h>
-#include <cstdio>
-#include <cstring>
-#include <cstdlib>
 #include <atomic>
+#include <cstdint>
 
 // Statistics: slow path (mem_allocate) and TLAB refills (allocate_new_tlab)
 static std::atomic<uint64_t> g_slow_bytes(0);
@@ -80,11 +83,7 @@ static void* replacement_allocate_new_tlab(void* heap, unsigned long min_size,
                                            unsigned long* actual_size) {
     g_tlab_bytes.fetch_add(requested_size * 8, std::memory_order_relaxed);
     g_tlab_refills.fetch_add(1, std::memory_order_relaxed);
-
-    if (g_original_allocate_new_tlab) {
-        return g_original_allocate_new_tlab(heap, min_size, requested_size, actual_size);
-    }
-    return nullptr;
+    return g_original_allocate_new_tlab(heap, min_size, requested_size, actual_size);
 }
 
 static hp::AgentContext g_ctx("allocation-tracker");
@@ -131,13 +130,10 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
 
-    // Register the VMDeath cleanup path (AGENTS.md rule 6). If the JVMTI env
-    // cannot be obtained, Agent_OnUnload still performs the same cleanup.
     jvmtiEnv* jvmti = nullptr;
-    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) == JNI_OK && jvmti) {
-        jvmtiEventCallbacks cbs{};
-        cbs.VMDeath = on_vm_death;
-        (void)hp::setup_events(jvmti, "allocation-tracker", cbs, {JVMTI_EVENT_VM_DEATH});
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        HP_ERR("allocation_tracker: GetEnv(JVMTI) failed");
+        return JNI_ERR;
     }
 
     // G1CollectedHeap::mem_allocate — slow path.
@@ -149,7 +145,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
                                      (mem_allocate_v2_t)replacement_mem_allocate_v2);
         if (!g_ctx.ok()) {
             HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate() [JDK 26+]");
-            return 1;
+            return JNI_ERR;
         }
         g_original_mem_allocate_v2 = p.orig;
         HP_INFO(
@@ -160,7 +156,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
                                (mem_allocate_v1_t)replacement_mem_allocate_v1);
         if (!g_ctx.ok()) {
             HP_ERR("allocation_tracker: failed to patch G1CollectedHeap::mem_allocate() [JDK ≤25]");
-            return 1;
+            return JNI_ERR;
         }
         g_original_mem_allocate_v1 = p.orig;
         HP_INFO("allocation_tracker: patched G1CollectedHeap::mem_allocate(unsigned long, bool*) "
@@ -181,7 +177,14 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         HP_INFO("allocation_tracker: allocate_new_tlab slot not found — slow path only");
     }
 
-    return 0;
+    // Registered last: on any earlier failure the JVM aborts startup anyway.
+    jvmtiEventCallbacks cbs{};
+    cbs.VMDeath = on_vm_death;
+    if (!hp::setup_events(jvmti, "allocation-tracker", cbs, {JVMTI_EVENT_VM_DEATH})) {
+        g_ctx.shutdown(); // no VMDeath callback will ever run to undo the patches
+        return JNI_ERR;
+    }
+    return JNI_OK;
 }
 
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {

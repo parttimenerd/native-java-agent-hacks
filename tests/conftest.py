@@ -48,15 +48,28 @@ def assert_no_crash(out, code, what):
     assert "hs_err" not in out, f"{what} wrote hs_err:\n{out}"
 
 
-def agent(name):
-    base = os.path.basename(name).replace('-', '_')
+def agent(name, lib=None):
+    """Path to an agent's shared library. Agents build into <dir>/build/;
+    the legacy in-tree location is the fallback. `lib` overrides the library
+    base name for directories that ship several agents (npe-stub, tty-capture)."""
+    base = lib or os.path.basename(name).replace('-', '_')
+    build_lib = f"{REPO}/{name}/build/lib{base}.{lib_ext()}"
+    if os.path.exists(build_lib):
+        return build_lib
     return f"{REPO}/{name}/lib{base}.{lib_ext()}"
+
+
+def agent_cp(name):
+    """Classpath holding an agent's compiled demo classes (<dir>/build/ when
+    present, else the agent directory itself)."""
+    cp_build = f"{REPO}/{name}/build"
+    return cp_build if os.path.isdir(cp_build) else f"{REPO}/{name}"
 
 
 def _run_agent_demo(dir_name, class_name, extra_java=None, agent_opts="", timeout=90):
     """Run an agent demo: java -agentpath:<agent>[=opts] -cp <dir> <class>."""
     lib = agent(dir_name)
-    cp = f"{REPO}/{dir_name}"
+    cp = agent_cp(dir_name)
     cmd = ["java", f"-agentpath:{lib}{agent_opts}"]
     cmd += extra_java or []
     cmd += ["-cp", cp, class_name]

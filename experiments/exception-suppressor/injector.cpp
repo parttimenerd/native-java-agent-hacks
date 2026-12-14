@@ -1,8 +1,10 @@
 /*
- * injector — fires multiple different exception types via JVMTI StopThread
- * to verify exception-suppressor intercepts all of them.
+ * injector — test helper for exception-suppressor: fires five different
+ * exception types via JVMTI StopThread to verify the suppressor intercepts
+ * all of them.  Not an interception agent itself (patches nothing).
  *
- * Injects one exception every 400 ms into the thread named "victim":
+ * 600 ms after VMInit it looks up the thread named "victim" and injects one
+ * exception every 400 ms:
  *   1. RuntimeException
  *   2. IllegalStateException
  *   3. NullPointerException   (normally unchecked, here thrown async)
@@ -10,7 +12,8 @@
  *   5. StackOverflowError
  *
  * All go through AsyncExceptionHandshake::do_thread — the single vtable
- * slot patched by exception-suppressor.
+ * slot patched by exception-suppressor.  Demo.java's victim sleeps 4 s, which
+ * covers the whole injection schedule (0.6 s + 5 x 0.4 s).
  */
 
 #include <jvmti.h>
@@ -28,11 +31,11 @@ static JavaVM* g_jvm = nullptr;
 static jthread find_victim(JNIEnv*) {
     jint count = 0;
     jthread* threads = nullptr;
-    g_jvmti->GetAllThreads(&count, &threads);
+    if (g_jvmti->GetAllThreads(&count, &threads) != JVMTI_ERROR_NONE) return nullptr;
     jthread target = nullptr;
     for (int i = 0; i < count; i++) {
         jvmtiThreadInfo info{};
-        g_jvmti->GetThreadInfo(threads[i], &info);
+        if (g_jvmti->GetThreadInfo(threads[i], &info) != JVMTI_ERROR_NONE) continue;
         bool match = info.name && strcmp(info.name, "victim") == 0;
         g_jvmti->Deallocate((unsigned char*)info.name);
         if (match) {
@@ -52,7 +55,12 @@ static void fire(JNIEnv* env, jthread target, const char* class_name) {
     }
     jmethodID ctor = env->GetMethodID(cls, "<init>", "(Ljava/lang/String;)V");
     jstring msg = env->NewStringUTF("injected async");
-    jobject exc = env->NewObject(cls, ctor, msg);
+    jobject exc = ctor && msg ? env->NewObject(cls, ctor, msg) : nullptr;
+    if (!exc) {
+        env->ExceptionClear();
+        fprintf(stderr, "[injector] could not construct %s\n", class_name);
+        return;
+    }
     jvmtiError err = g_jvmti->StopThread(target, (jthrowable)exc);
     fprintf(stderr, "[injector] StopThread(%s): %s\n", class_name,
             err == JVMTI_ERROR_NONE ? "OK" : "FAILED");
@@ -104,16 +112,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* /*options*/, void*) {
     }
 
     jvmtiCapabilities caps{};
-    caps.can_signal_thread = 1;
-    if (g_jvmti->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
-        fprintf(stderr, "injector: can_signal_thread capability refused\n");
-        return JNI_ERR;
-    }
+    caps.can_signal_thread = 1; // required for StopThread
+    if (!hp::add_capabilities(g_jvmti, "injector", &caps)) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = cb_vm_init;
     if (!hp::setup_events(g_jvmti, "injector", cbs, {JVMTI_EVENT_VM_INIT})) return JNI_ERR;
-    return 0;
+    return JNI_OK;
 }
 
 // Nothing to revert: this agent only fires JVMTI StopThread injections.

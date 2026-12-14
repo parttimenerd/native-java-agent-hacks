@@ -1,501 +1,243 @@
+# tty-capture — three agents that capture HotSpot's internal tty stream.
+#
+#   make            build build/libtty_{compressor,ws,jfr}.{so,dylib} + test classes
+#   make check      fast end-to-end checks of all three agents (PASS: tty-capture)
+#   make check-all  check + extra option/edge-case checks
+#   make demo       run each agent once, verbosely, and show what it captured
+#
+# Every check runs the JVM in its own scratch directory under /tmp, so capture
+# files never land in the source tree and parallel `make` runs do not collide.
+# The thorough behavioural suite is tests/agents/test_tty_capture.py (pytest).
+
 include ../common.mk
+
+BUILD_DIR = build
+
+# C++20 for std::span / string_view::starts_with in agents/common.
 override CXXFLAGS := $(subst -std=c++17,-std=c++20,$(CXXFLAGS)) -I$(CURDIR)
 LDFLAGS += -lz
 
-# ── Source paths ──────────────────────────────────────────────────────────────
+COMMON_H  = agents/common/agent_common.h
 
-SRC_COMPRESSOR = agents/compressor/tty_compressor.cpp
-SRC_WS         = agents/ws/tty_ws.cpp
-SRC_JFR        = agents/jfr/tty_jfr.cpp
-SRC_JFR_EVENT  = agents/jfr/TtyLogEvent.java
-COMMON_H       = agents/common/agent_common.h
+TARGET_COMPRESSOR = $(BUILD_DIR)/libtty_compressor.$(LIB_EXT)
+TARGET_WS         = $(BUILD_DIR)/libtty_ws.$(LIB_EXT)
+TARGET_JFR        = $(BUILD_DIR)/libtty_jfr.$(LIB_EXT)
+AGENTS            = $(TARGET_COMPRESSOR) $(TARGET_WS) $(TARGET_JFR)
 
-TEST_DIR = test
+# TtyLogEvent.class is embedded into libtty_jfr as a C byte array.
+JFR_EVENT_CLASS = $(BUILD_DIR)/jfr/TtyLogEvent.class
+JFR_EVENT_BYTES = $(BUILD_DIR)/tty_log_event_bytes.h
 
-# ── Output artefacts ──────────────────────────────────────────────────────────
+WS_HANDSHAKE_TEST = $(BUILD_DIR)/ws_handshake_test
 
-TARGET          = libtty_compressor.$(LIB_EXT)
-TARGET_WS       = libtty_ws.$(LIB_EXT)
-TARGET_JFR      = libtty_jfr.$(LIB_EXT)
-JFR_EVENT_BYTES = agents/jfr/tty_log_event_bytes.h
+TEST_PROGRAMS = Test GcLogTest StressTtyTest TtyDemo OverheadBench
+TEST_CLASSES  = $(patsubst %,$(BUILD_DIR)/%.class,$(TEST_PROGRAMS))
 
-# ── Phony targets ─────────────────────────────────────────────────────────────
+# java with the test programs on the class path
+JAVA_TEST = java -cp $(CURDIR)/$(BUILD_DIR)
 
-.PHONY: all clean \
-        test test-ws test-jfr test-silent demo-ws \
-        check check-all \
-        check-verbose check-logdir check-path-gz check-file-alias \
-        check-skip check-unknown-opt check-empty-path check-empty-logdir \
-        check-pid check-stress check-gz-content \
-        check-gc-tty check-gc-ul-not-captured check-no-flags-empty \
-        check-stats check-soft-install \
-        check-ws check-ws-verbose check-ws-port check-ws-unknown-opt \
-        check-ws-gz check-ws-skip \
-        check-jfr check-jfr-verbose check-jfr-unknown-opt \
-        check-jfr-skip check-jfr-soft-install check-jfr-ul \
+# Unique scratch root for this make invocation (see HP_TMP_ROOT in common.mk).
+SCRATCH := $(call HP_TMP_ROOT,tty-capture)
+# Start a recipe line in a fresh, empty scratch dir named after the target.
+IN_SCRATCH = rm -rf $(SCRATCH)/$@ && mkdir -p $(SCRATCH)/$@ && cd $(SCRATCH)/$@
+# First gz capture in the current directory (empty if none).
+FIRST_GZ = $$(ls log_file_*.gz 2>/dev/null | head -1)
+
+.PHONY: all clean test check check-all demo demo-compressor demo-ws demo-jfr \
+        check-compressor check-compressor-skip check-compressor-path check-compressor-ul \
+        check-compressor-options check-ws check-ws-handshake check-ws-options \
+        check-jfr check-jfr-ul check-jfr-options \
         bench-overhead bench-renaissance bench-matrix
 
-all: $(TARGET) $(TARGET_WS) $(TARGET_JFR) \
-     $(TEST_DIR)/Test.class $(TEST_DIR)/GcLogTest.class
+all: $(AGENTS) $(TEST_CLASSES) $(WS_HANDSHAKE_TEST)
 
-# ── Agent builds ──────────────────────────────────────────────────────────────
+$(BUILD_DIR) $(BUILD_DIR)/jfr:
+	mkdir -p $@
 
-$(TARGET): $(SRC_COMPRESSOR) $(COMMON_H) $(HOTPATCH_H)
+# ── Agents ────────────────────────────────────────────────────────────────────
+
+$(TARGET_COMPRESSOR): agents/compressor/tty_compressor.cpp $(COMMON_H) $(HOTPATCH_H) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
-	@echo "Built: $@"
 
-ifeq ($(UNAME_S),Darwin)
-WS_LDFLAGS = -framework CoreFoundation
-else
-WS_LDFLAGS = -lssl -lcrypto
-endif
-
-$(TARGET_WS): $(SRC_WS) $(COMMON_H) $(HOTPATCH_H)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(WS_LDFLAGS) -o $@ $<
-	@echo "Built: $@"
-
-$(TARGET_JFR): $(SRC_JFR) $(COMMON_H) $(HOTPATCH_H) $(JFR_EVENT_BYTES)
+$(TARGET_WS): agents/ws/tty_ws.cpp agents/ws/ws_handshake.h $(COMMON_H) $(HOTPATCH_H) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
-	@echo "Built: $@"
 
-# ── Java: JFR event class and embedded header ────────────────────────────────
+$(TARGET_JFR): agents/jfr/tty_jfr.cpp $(JFR_EVENT_BYTES) $(COMMON_H) $(HOTPATCH_H) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 
-agents/jfr/TtyLogEvent.class: $(SRC_JFR_EVENT)
-	javac $(JAVAC_FLAGS) -d agents/jfr $<
+$(JFR_EVENT_CLASS): agents/jfr/TtyLogEvent.java | $(BUILD_DIR)/jfr
+	javac $(JAVAC_FLAGS) -d $(BUILD_DIR)/jfr $<
 
-$(JFR_EVENT_BYTES): agents/jfr/TtyLogEvent.class
-	xxd -i $< \
-	  | sed -e 's/^unsigned char [^[]*\[\]/static const uint8_t kTtyLogEventClass[]/' \
-	        -e 's/^unsigned int [^=]*= /static const jsize kTtyLogEventClassLen = /' \
-	        > $@
-	@echo "Generated: $@"
+# Portable replacement for `xxd -i` (od is POSIX; xxd is often missing on Linux).
+$(JFR_EVENT_BYTES): $(JFR_EVENT_CLASS)
+	{ echo '// Generated from agents/jfr/TtyLogEvent.java by the Makefile. Do not edit.'; \
+	  echo 'static const uint8_t kTtyLogEventClass[] = {'; \
+	  od -An -v -tx1 $< | sed -e 's/[0-9a-f][0-9a-f]/0x&,/g'; \
+	  echo '};'; \
+	  echo 'static const jsize kTtyLogEventClassLen = sizeof(kTtyLogEventClass);'; } > $@
 
-# ── Java: test programs ───────────────────────────────────────────────────────
+# Compatibility alias: the repo-root `make tidy` asks for the header by its
+# old in-tree name; it now lives in build/ (tty_jfr.cpp includes it relatively).
+.PHONY: agents/jfr/tty_log_event_bytes.h
+agents/jfr/tty_log_event_bytes.h: $(JFR_EVENT_BYTES)
 
-$(TEST_DIR)/%.class: $(TEST_DIR)/%.java
-	javac $(JAVAC_FLAGS) -d $(TEST_DIR) $<
+$(WS_HANDSHAKE_TEST): agents/ws/ws_handshake_test.cpp agents/ws/ws_handshake.h | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O1 -Wall -I$(CURDIR) -o $@ $<
 
-TEST_CP = -cp $(CURDIR)/$(TEST_DIR)
+$(BUILD_DIR)/%.class: test/%.java | $(BUILD_DIR)
+	javac $(JAVAC_FLAGS) -d $(BUILD_DIR) $<
 
-# ── Interactive targets ───────────────────────────────────────────────────────
+# ── Demos (interactive, no assertions) ────────────────────────────────────────
 
-test: $(TARGET) $(TEST_DIR)/Test.class
-	java -agentpath:$(CURDIR)/$(TARGET)=verbose \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test 2>&1; \
-	gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	[ -n "$$gz" ] && ls -lh "$$gz" && \
-	  echo "--- first 10 lines ---" && \
-	  gunzip -c "$$gz" | head -10 || true; \
-	rm -f log_file_*.gz
+demo: demo-compressor demo-jfr
 
-test-ws: $(TARGET_WS) $(TEST_DIR)/Test.class
-	java -agentpath:$(CURDIR)/$(TARGET_WS)=verbose \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test 2>&1; \
-	gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	[ -n "$$gz" ] && ls -lh "$$gz" || true; \
-	rm -f log_file_*.gz
+demo-compressor: $(TARGET_COMPRESSOR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_COMPRESSOR)=verbose -XX:+PrintCompilation Test \
+	   >/dev/null && \
+	 echo "--- first 10 captured lines (gunzip -c $(SCRATCH)/$@/log_file_*.gz) ---" && \
+	 gunzip -c log_file_*.gz | head -10
 
-test-jfr: $(TARGET_JFR) $(TEST_DIR)/Test.class
-	@rm -f tty_jfr_test.jfr
-	java -agentpath:$(CURDIR)/$(TARGET_JFR)=verbose \
-	     -XX:StartFlightRecording=filename=$(CURDIR)/tty_jfr_test.jfr,dumponexit=true \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test 2>&1
-	@echo "--- JFR events (me.bechberger.TtyLog) ---"
-	jfr print --events me.bechberger.TtyLog tty_jfr_test.jfr | head -30
+demo-jfr: $(TARGET_JFR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_JFR)=verbose \
+	   -XX:StartFlightRecording=filename=out.jfr -XX:+PrintCompilation Test >/dev/null && \
+	 echo "--- jfr print --events me.bechberger.TtyLog $(SCRATCH)/$@/out.jfr ---" && \
+	 jfr print --events me.bechberger.TtyLog out.jfr | head -20
 
-test-silent: $(TARGET) $(TEST_DIR)/Test.class
-	java -agentpath:$(CURDIR)/$(TARGET) \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test 2>&1; \
-	rm -f log_file_*.gz
+# Runs until you press Ctrl-C; open http://localhost:7655 while it runs.
+demo-ws: $(TARGET_WS) $(BUILD_DIR)/TtyDemo.class
+	$(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_WS)=verbose,logdir=/tmp \
+	  -XX:+PrintCompilation TtyDemo
 
-demo-ws: $(TARGET_WS) $(TEST_DIR)/TtyDemo.class
-	java -agentpath:$(CURDIR)/$(TARGET_WS)=verbose \
-	     -XX:+PrintCompilation -Xlog:gc::tty \
-	     $(TEST_CP) TtyDemo
+# ── Checks ────────────────────────────────────────────────────────────────────
 
-# ════════════════════════════════════════════════════════════════════════════════
-# CI checks — tty_compressor ($(TARGET))
-# ════════════════════════════════════════════════════════════════════════════════
+test: check
 
-# Basic: gz file written, bytes > 0, compile lines present.
-check: $(TARGET) $(TEST_DIR)/Test.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET) \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test \
-	     >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] || { echo "FAIL: check (no gz written)"; exit 1; }; \
-	 bytes=$$(gunzip -c "$$gz" | wc -c | tr -d ' '); \
-	 lines=$$(gunzip -c "$$gz" | grep -c '::' || true); \
-	 [ "$$bytes" -gt 0 ] && [ "$$lines" -gt 0 ] \
-	   && echo "PASS: check ($$gz: $$bytes bytes, $$lines compile lines)" \
-	   || { echo "FAIL: check ($$bytes bytes, $$lines compile lines)"; exit 1; }; \
-	 rm -f "$$gz"
+check: check-compressor check-ws-handshake check-ws check-jfr
+	@[ -n "$(SCRATCH)" ] && rm -rf "$(SCRATCH)"
+	@echo "PASS: tty-capture"
 
-# verbose emits [tty-compressor] to stderr.
-check-verbose: $(TARGET) $(TEST_DIR)/Test.class
-	@output=$$(java -agentpath:$(CURDIR)/$(TARGET)=verbose \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test 2>&1); \
-	 rm -f log_file_*.gz; \
-	 echo "$$output" | grep -q '\[tty-compressor\]' \
-	   && echo "PASS: check-verbose" \
-	   || { echo "FAIL: check-verbose ([tty-compressor] absent)"; exit 1; }
+check-all: check check-compressor-skip check-compressor-path check-compressor-ul \
+           check-compressor-options check-ws-options check-jfr-ul check-jfr-options
+	@[ -n "$(SCRATCH)" ] && rm -rf "$(SCRATCH)"
+	@echo "PASS: tty-capture (all checks)"
 
-# verbose output includes stats line.
-check-stats: $(TARGET) $(TEST_DIR)/Test.class
-	@output=$$(java -agentpath:$(CURDIR)/$(TARGET)=verbose \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test 2>&1); \
-	 rm -f log_file_*.gz; \
-	 echo "$$output" | grep -q 'write(s)' \
-	   && echo "PASS: check-stats" \
-	   || { echo "FAIL: check-stats (stats line absent from verbose output)"; exit 1; }
+# PrintCompilation output lands in a valid gzip in the cwd; verbose mode logs
+# the revert at VMDeath.
+check-compressor: $(TARGET_COMPRESSOR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 out=$$($(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_COMPRESSOR)=verbose \
+	          -XX:+PrintCompilation Test 2>&1) || { echo "$$out"; echo "FAIL: $@ (jvm exit)"; exit 1; }; \
+	 gz=$(FIRST_GZ); \
+	 [ -n "$$gz" ] || { echo "$$out"; echo "FAIL: $@ (no log_file_*.gz)"; exit 1; }; \
+	 gunzip -t "$$gz" || { echo "FAIL: $@ (corrupt gzip)"; exit 1; }; \
+	 n=$$(gunzip -c "$$gz" | grep -c '::'); \
+	 [ "$$n" -gt 0 ] || { echo "FAIL: $@ (no PrintCompilation lines in $$gz)"; exit 1; }; \
+	 echo "$$out" | grep -q 'patch reverted and log closed' \
+	   || { echo "$$out"; echo "FAIL: $@ (no revert message)"; exit 1; }; \
+	 echo "PASS: $@ ($$n compile lines)"
 
-# logdir= places file in the specified directory.
-check-logdir: $(TARGET) $(TEST_DIR)/Test.class
-	@rm -f /tmp/log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET)=logdir=/tmp \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test \
-	     >/dev/null 2>&1 || true
-	@gz=$$(ls -t /tmp/log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] \
-	   && echo "PASS: check-logdir ($$gz)" \
-	   || { echo "FAIL: check-logdir (no file in /tmp)"; exit 1; }; \
-	 rm -f "$$gz"
+# skip_original_write: the console stays silent, the capture does not.
+check-compressor-skip: $(TARGET_COMPRESSOR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 out=$$($(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_COMPRESSOR)=skip_original_write \
+	          -XX:+PrintCompilation Test 2>&1); \
+	 if echo "$$out" | grep -q '::'; then echo "FAIL: $@ (compile lines on console)"; exit 1; fi; \
+	 gunzip -c $(FIRST_GZ) | grep -q '::' || { echo "FAIL: $@ (nothing captured)"; exit 1; }; \
+	 echo "PASS: $@"
 
-# path=foo.gz creates that exact file.
-check-path-gz: $(TARGET) $(TEST_DIR)/Test.class
-	@rm -f /tmp/tty_check_path.gz
-	@java -agentpath:$(CURDIR)/$(TARGET)=path=/tmp/tty_check_path.gz \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test \
-	     >/dev/null 2>&1 || true
-	@[ -f /tmp/tty_check_path.gz ] \
-	   && echo "PASS: check-path-gz" \
-	   || { echo "FAIL: check-path-gz"; exit 1; }
-	@rm -f /tmp/tty_check_path.gz
+# path=<file>.gz writes exactly that file; logdir=<dir> a timestamped file there.
+check-compressor-path: $(TARGET_COMPRESSOR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && mkdir logs && \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_COMPRESSOR)=path=exact.gz \
+	   -XX:+PrintCompilation Test >/dev/null 2>&1; \
+	 [ -s exact.gz ] || { echo "FAIL: $@ (path=exact.gz not written)"; exit 1; }; \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_COMPRESSOR)=logdir=logs \
+	   -XX:+PrintCompilation Test >/dev/null 2>&1; \
+	 ls logs | grep -qE '^log_file_[0-9]{8}_[0-9]{6}_[0-9]+\.gz$$' \
+	   || { echo "FAIL: $@ (logdir= file missing or badly named)"; exit 1; }; \
+	 echo "PASS: $@"
 
-# file= is an alias for path=.
-check-file-alias: $(TARGET) $(TEST_DIR)/Test.class
-	@rm -f /tmp/tty_check_alias.gz
-	@java -agentpath:$(CURDIR)/$(TARGET)=file=/tmp/tty_check_alias.gz \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test \
-	     >/dev/null 2>&1 || true
-	@[ -f /tmp/tty_check_alias.gz ] \
-	   && echo "PASS: check-file-alias" \
-	   || { echo "FAIL: check-file-alias"; exit 1; }
-	@rm -f /tmp/tty_check_alias.gz
+# capture_ul: -Xlog:gc output on stdout ends up in the gz.
+check-compressor-ul: $(TARGET_COMPRESSOR) $(BUILD_DIR)/GcLogTest.class
+	@$(IN_SCRATCH) && \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_COMPRESSOR)=capture_ul -Xlog:gc GcLogTest \
+	   >/dev/null 2>&1; \
+	 gunzip -c $(FIRST_GZ) | grep -q 'GC(' || { echo "FAIL: $@ (no GC lines captured)"; exit 1; }; \
+	 echo "PASS: $@"
 
-# skip_original_write: compile lines must not appear on stderr.
-check-skip: $(TARGET) $(TEST_DIR)/Test.class
-	@output=$$(java -agentpath:$(CURDIR)/$(TARGET)=skip_original_write \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test 2>&1); \
-	 rm -f log_file_*.gz; \
-	 if echo "$$output" | grep -q '::'; then \
-	     echo "FAIL: check-skip (compile lines leaked to stderr)"; exit 1; \
-	 else \
-	     echo "PASS: check-skip"; \
-	 fi
+# Bad options fail startup with a message naming the option.
+check-compressor-options: $(TARGET_COMPRESSOR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 for opt in typo_xyz logdir= path= port=8080; do \
+	   out=$$($(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_COMPRESSOR)=$$opt Test 2>&1) \
+	     && { echo "FAIL: $@ ($$opt accepted)"; exit 1; }; \
+	   echo "$$out" | grep -q "'$$opt'" || { echo "$$out"; echo "FAIL: $@ ($$opt not named)"; exit 1; }; \
+	 done; \
+	 echo "PASS: $@"
 
-# Unknown option → non-zero JVM exit.
-check-unknown-opt: $(TARGET) $(TEST_DIR)/Test.class
-	@java -agentpath:$(CURDIR)/$(TARGET)=typo_xyz \
-	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
-	 [ "$$ret" -ne 0 ] \
-	   && echo "PASS: check-unknown-opt (exit $$ret)" \
-	   || { echo "FAIL: check-unknown-opt (expected non-zero)"; exit 1; }
+check-ws-handshake: $(WS_HANDSHAKE_TEST)
+	@$(WS_HANDSHAKE_TEST)
 
-# Empty path= → non-zero JVM exit.
-check-empty-path: $(TARGET) $(TEST_DIR)/Test.class
-	@java -agentpath:$(CURDIR)/$(TARGET)=path= \
-	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
-	 [ "$$ret" -ne 0 ] \
-	   && echo "PASS: check-empty-path (exit $$ret)" \
-	   || { echo "FAIL: check-empty-path (expected non-zero)"; exit 1; }
+# The ws agent writes the same gz backup as tty_compressor (streaming itself
+# is covered by the pytest suite, which talks WebSocket to the agent).
+check-ws: $(TARGET_WS) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 port=$$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_WS)=port=$$port -XX:+PrintCompilation Test \
+	   >/dev/null 2>&1 || { echo "FAIL: $@ (jvm exit)"; exit 1; }; \
+	 gunzip -c $(FIRST_GZ) | grep -q '::' || { echo "FAIL: $@ (no gz backup)"; exit 1; }; \
+	 echo "PASS: $@"
 
-# Empty logdir= → non-zero JVM exit.
-check-empty-logdir: $(TARGET) $(TEST_DIR)/Test.class
-	@java -agentpath:$(CURDIR)/$(TARGET)=logdir= \
-	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
-	 [ "$$ret" -ne 0 ] \
-	   && echo "PASS: check-empty-logdir (exit $$ret)" \
-	   || { echo "FAIL: check-empty-logdir (expected non-zero)"; exit 1; }
+check-ws-options: $(TARGET_WS) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 for opt in port=0 port=65536 port=abc port= badopt; do \
+	   out=$$($(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_WS)=$$opt Test 2>&1) \
+	     && { echo "FAIL: $@ ($$opt accepted)"; exit 1; }; \
+	   echo "$$out" | grep -q "'$$opt'" || { echo "$$out"; echo "FAIL: $@ ($$opt not named)"; exit 1; }; \
+	 done; \
+	 echo "PASS: $@"
 
-# Filename matches log_file_YYYYMMDD_HHMMSS_PID.gz.
-check-pid: $(TARGET) $(TEST_DIR)/Test.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET) \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test \
-	     >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] || { echo "FAIL: check-pid (no gz)"; exit 1; }; \
-	 echo "$$gz" | grep -qE 'log_file_[0-9]{8}_[0-9]{6}_[0-9]+\.gz' \
-	   && echo "PASS: check-pid ($$gz)" \
-	   || { echo "FAIL: check-pid (bad pattern: $$gz)"; exit 1; }; \
-	 rm -f "$$gz"
+# PrintCompilation lines show up as me.bechberger.TtyLog events.
+check-jfr: $(TARGET_JFR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_JFR) \
+	   -XX:StartFlightRecording=filename=out.jfr -XX:+PrintCompilation Test >/dev/null 2>&1 \
+	   || { echo "FAIL: $@ (jvm exit)"; exit 1; }; \
+	 n=$$(jfr print --events me.bechberger.TtyLog out.jfr | grep -c 'message = .*::'); \
+	 [ "$$n" -gt 0 ] || { echo "FAIL: $@ (no TtyLog events with compile lines)"; exit 1; }; \
+	 echo "PASS: $@ ($$n events)"
 
-# No tty output → no gz file left on disk.
-check-no-flags-empty: $(TARGET) $(TEST_DIR)/Test.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET)=soft_install \
-	     -Xlog:disable $(TEST_CP) Test >/dev/null 2>&1 || true
-	@count=$$(ls log_file_*.gz 2>/dev/null | wc -l | tr -d ' '); \
-	 [ "$$count" -eq 0 ] \
-	   && echo "PASS: check-no-flags-empty (no orphan gz)" \
-	   || { echo "FAIL: check-no-flags-empty ($$count gz file(s) left)"; exit 1; }
+# capture_ul: -Xlog:gc lines become events with area "gc" and a level.
+check-jfr-ul: $(TARGET_JFR) $(BUILD_DIR)/GcLogTest.class
+	@$(IN_SCRATCH) && \
+	 $(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_JFR)=capture_ul \
+	   -XX:StartFlightRecording=filename=out.jfr -Xlog:gc GcLogTest >/dev/null 2>&1; \
+	 jfr print --events me.bechberger.TtyLog out.jfr > events.txt; \
+	 grep -q 'area = "gc"' events.txt && grep -q 'level = "info"' events.txt \
+	   || { head -40 events.txt; echo "FAIL: $@ (no gc/info events)"; exit 1; }; \
+	 echo "PASS: $@"
 
-# soft_install: JVM exits 0 even if hook fails (force failure via bad vtable check).
-check-soft-install: $(TARGET) $(TEST_DIR)/Test.class
-	@java -agentpath:$(CURDIR)/$(TARGET)=soft_install \
-	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
-	 rm -f log_file_*.gz; \
-	 [ "$$ret" -eq 0 ] \
-	   && echo "PASS: check-soft-install (exit 0)" \
-	   || { echo "FAIL: check-soft-install (got exit $$ret)"; exit 1; }
-
-# Heavy JIT stress test (StressTtyTest).
-check-stress: $(TARGET) $(TEST_DIR)/StressTtyTest.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET) \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) StressTtyTest >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] || { echo "FAIL: check-stress (no gz)"; exit 1; }; \
-	 bytes=$$(gunzip -c "$$gz" | wc -c | tr -d ' '); \
-	 [ "$$bytes" -gt 2000 ] \
-	   && echo "PASS: check-stress ($$gz: $$bytes bytes)" \
-	   || { echo "FAIL: check-stress (only $$bytes bytes)"; exit 1; }; \
-	 rm -f "$$gz"
-
-# The gz is a valid archive with readable content.
-check-gz-content: $(TARGET) $(TEST_DIR)/Test.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET) \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test \
-	     >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] || { echo "FAIL: check-gz-content (no gz)"; exit 1; }; \
-	 gunzip -t "$$gz" \
-	   || { echo "FAIL: check-gz-content (invalid gzip)"; exit 1; }; \
-	 first=$$(gunzip -c "$$gz" | head -1); \
-	 [ -n "$$first" ] \
-	   && echo "PASS: check-gz-content ($$first)" \
-	   || { echo "FAIL: check-gz-content (empty content)"; exit 1; }; \
-	 rm -f "$$gz"
-
-# -XX:+PrintCompilation lines from JIT-heavy GcLogTest appear in the captured gz.
-check-gc-tty: $(TARGET) $(TEST_DIR)/GcLogTest.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET) \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) GcLogTest >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] || { echo "FAIL: check-gc-tty (no gz)"; exit 1; }; \
-	 gunzip -c "$$gz" | grep -q '::' \
-	   && echo "PASS: check-gc-tty (JIT compilation lines captured)" \
-	   || { echo "FAIL: check-gc-tty (no compilation content in gz)"; exit 1; }; \
-	 rm -f "$$gz"
-
-# -Xlog:gc:stdout does NOT appear in the gz (goes through UL, not tty).
-check-gc-ul-not-captured: $(TARGET) $(TEST_DIR)/GcLogTest.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET)=skip_original_write \
-	     -Xlog:gc:stdout \
-	     $(TEST_CP) GcLogTest >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 if [ -z "$$gz" ]; then \
-	     echo "PASS: check-gc-ul-not-captured (no gz, UL not captured)"; \
-	 else \
-	     if gunzip -c "$$gz" | grep -qi 'gc\|heap\|pause'; then \
-	         echo "FAIL: check-gc-ul-not-captured (GC content leaked into gz)"; \
-	         rm -f "$$gz"; exit 1; \
-	     else \
-	         echo "PASS: check-gc-ul-not-captured (gz empty of GC content)"; \
-	         rm -f "$$gz"; \
-	     fi; \
-	 fi
-
-# ════════════════════════════════════════════════════════════════════════════════
-# CI checks — tty_ws ($(TARGET_WS))
-# ════════════════════════════════════════════════════════════════════════════════
-
-# Basic: agent loads, gz backup written.
-check-ws: $(TARGET_WS) $(TEST_DIR)/Test.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET_WS) \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] \
-	   && echo "PASS: check-ws (gz backup written: $$gz)" \
-	   || { echo "FAIL: check-ws (no gz written)"; exit 1; }; \
-	 rm -f "$$gz"
-
-# verbose emits [tty-ws] to stderr.
-check-ws-verbose: $(TARGET_WS) $(TEST_DIR)/Test.class
-	@output=$$(java -agentpath:$(CURDIR)/$(TARGET_WS)=verbose \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test 2>&1); \
-	 rm -f log_file_*.gz; \
-	 echo "$$output" | grep -q '\[tty-ws\]' \
-	   && echo "PASS: check-ws-verbose" \
-	   || { echo "FAIL: check-ws-verbose ([tty-ws] absent)"; exit 1; }
-
-# HTTP server responds on the configured port.
-check-ws-port: $(TARGET_WS) $(TEST_DIR)/Test.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET_WS)=port=17655 \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test >/dev/null 2>&1 &
-	@JVM_PID=$$!; \
-	 sleep 0.8; \
-	 result=$$(curl -sf --max-time 2 http://localhost:17655/ 2>/dev/null | head -c 20); \
-	 wait "$$JVM_PID" 2>/dev/null || true; \
-	 rm -f log_file_*.gz; \
-	 [ -n "$$result" ] \
-	   && echo "PASS: check-ws-port (HTTP response received)" \
-	   || { echo "FAIL: check-ws-port (no response on :17655)"; exit 1; }
-
-# skip_original_write: compile lines absent from stderr.
-check-ws-skip: $(TARGET_WS) $(TEST_DIR)/Test.class
-	@output=$$(java -agentpath:$(CURDIR)/$(TARGET_WS)=skip_original_write \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test 2>&1); \
-	 rm -f log_file_*.gz; \
-	 if echo "$$output" | grep -q '::'; then \
-	     echo "FAIL: check-ws-skip (compile lines leaked)"; exit 1; \
-	 else \
-	     echo "PASS: check-ws-skip"; \
-	 fi
-
-# Unknown option → non-zero JVM exit.
-check-ws-unknown-opt: $(TARGET_WS) $(TEST_DIR)/Test.class
-	@java -agentpath:$(CURDIR)/$(TARGET_WS)=badopt \
-	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
-	 [ "$$ret" -ne 0 ] \
-	   && echo "PASS: check-ws-unknown-opt (exit $$ret)" \
-	   || { echo "FAIL: check-ws-unknown-opt (expected non-zero)"; exit 1; }
-
-# gz backup has content.
-check-ws-gz: $(TARGET_WS) $(TEST_DIR)/Test.class
-	@rm -f log_file_*.gz
-	@java -agentpath:$(CURDIR)/$(TARGET_WS) \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test >/dev/null 2>&1 || true
-	@gz=$$(ls -t log_file_*.gz 2>/dev/null | head -1); \
-	 [ -n "$$gz" ] || { echo "FAIL: check-ws-gz (no gz)"; exit 1; }; \
-	 gunzip -t "$$gz" \
-	   && echo "PASS: check-ws-gz (valid gzip backup)" \
-	   || { echo "FAIL: check-ws-gz (corrupt gzip)"; exit 1; }; \
-	 rm -f "$$gz"
-
-# ════════════════════════════════════════════════════════════════════════════════
-# CI checks — tty_jfr ($(TARGET_JFR))
-# ════════════════════════════════════════════════════════════════════════════════
-
-# Basic: JFR recording contains TtyLog events.
-check-jfr: $(TARGET_JFR) $(TEST_DIR)/Test.class
-	@rm -f _check_jfr.jfr
-	@java -agentpath:$(CURDIR)/$(TARGET_JFR) \
-	     -XX:StartFlightRecording=filename=$(CURDIR)/_check_jfr.jfr,dumponexit=true \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test >/dev/null 2>&1 || true
-	@[ -f _check_jfr.jfr ] || { echo "FAIL: check-jfr (no .jfr file)"; exit 1; }
-	@events=$$(jfr print --events me.bechberger.TtyLog _check_jfr.jfr 2>/dev/null \
-	            | grep -c 'me.bechberger.TtyLog' || true); \
-	 rm -f _check_jfr.jfr; \
-	 [ "$$events" -gt 0 ] \
-	   && echo "PASS: check-jfr ($$events TtyLog events)" \
-	   || { echo "FAIL: check-jfr (0 events in recording)"; exit 1; }
-
-# verbose emits [tty-jfr] to stderr.
-check-jfr-verbose: $(TARGET_JFR) $(TEST_DIR)/Test.class
-	@output=$$(java -agentpath:$(CURDIR)/$(TARGET_JFR)=verbose \
-	     -XX:StartFlightRecording=filename=$(CURDIR)/_chk_verbose.jfr,dumponexit=true \
-	     -XX:+PrintCompilation -Xlog:disable \
-	     $(TEST_CP) Test 2>&1); \
-	 rm -f _chk_verbose.jfr; \
-	 echo "$$output" | grep -q '\[tty-jfr\]' \
-	   && echo "PASS: check-jfr-verbose" \
-	   || { echo "FAIL: check-jfr-verbose ([tty-jfr] absent)"; exit 1; }
-
-# Unknown option → non-zero JVM exit.
-check-jfr-unknown-opt: $(TARGET_JFR) $(TEST_DIR)/Test.class
-	@java -agentpath:$(CURDIR)/$(TARGET_JFR)=badopt \
-	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
-	 [ "$$ret" -ne 0 ] \
-	   && echo "PASS: check-jfr-unknown-opt (exit $$ret)" \
-	   || { echo "FAIL: check-jfr-unknown-opt (expected non-zero)"; exit 1; }
-
-# skip_original_write: JFR still records events but tty output suppressed.
-check-jfr-skip: $(TARGET_JFR) $(TEST_DIR)/Test.class
-	@output=$$(java -agentpath:$(CURDIR)/$(TARGET_JFR)=skip_original_write \
-	     -XX:+PrintCompilation -Xlog:disable $(TEST_CP) Test 2>&1); \
-	 if echo "$$output" | grep -v '^\[' | grep -q '::'; then \
-	     echo "FAIL: check-jfr-skip (compile lines leaked to stderr)"; exit 1; \
-	 else \
-	     echo "PASS: check-jfr-skip"; \
-	 fi
-
-# soft_install: agent loads without error even when hooks may fail.
-check-jfr-soft-install: $(TARGET_JFR) $(TEST_DIR)/Test.class
-	@java -agentpath:$(CURDIR)/$(TARGET_JFR)=soft_install \
-	     -XX:StartFlightRecording=filename=$(CURDIR)/_chk_jfr_soft.jfr,dumponexit=true \
-	     $(TEST_CP) Test >/dev/null 2>&1; ret=$$?; \
-	 rm -f _chk_jfr_soft.jfr; \
-	 [ "$$ret" -eq 0 ] \
-	   && echo "PASS: check-jfr-soft-install (exit 0)" \
-	   || { echo "FAIL: check-jfr-soft-install (got exit $$ret)"; exit 1; }
-
-# capture_ul: -Xlog:gc UL output appears as TtyLog events when opt-in.
-check-jfr-ul: $(TARGET_JFR) $(TEST_DIR)/GcLogTest.class
-	@rm -f _chk_jfr_ul.jfr
-	@java -agentpath:$(CURDIR)/$(TARGET_JFR)=capture_ul \
-	     -XX:StartFlightRecording=filename=$(CURDIR)/_chk_jfr_ul.jfr,dumponexit=true \
-	     -Xlog:gc:stdout -Xmx64m \
-	     $(TEST_CP) GcLogTest >/dev/null 2>&1 || true
-	@[ -f _chk_jfr_ul.jfr ] || { echo "FAIL: check-jfr-ul (no .jfr file)"; exit 1; }
-	@events=$$(jfr print --events me.bechberger.TtyLog _chk_jfr_ul.jfr 2>/dev/null \
-	            | grep -ci 'gc\|heap\|pause' || true); \
-	 rm -f _chk_jfr_ul.jfr; \
-	 [ "$$events" -gt 0 ] \
-	   && echo "PASS: check-jfr-ul ($$events GC events captured)" \
-	   || { echo "FAIL: check-jfr-ul (no GC events in recording)"; exit 1; }
-
-# ════════════════════════════════════════════════════════════════════════════════
-# check-all: runs every CI check
-# ════════════════════════════════════════════════════════════════════════════════
-
-check-all: \
-    check check-verbose check-stats check-logdir \
-    check-path-gz check-file-alias check-skip \
-    check-unknown-opt check-empty-path check-empty-logdir \
-    check-pid check-no-flags-empty check-soft-install \
-    check-stress check-gz-content check-gc-tty check-gc-ul-not-captured \
-    check-ws check-ws-verbose check-ws-skip check-ws-unknown-opt check-ws-gz \
-    check-jfr check-jfr-verbose check-jfr-unknown-opt \
-    check-jfr-skip check-jfr-soft-install check-jfr-ul
-	@echo ""
-	@echo "═══════════════════════════════════"
-	@echo "   ALL CHECKS PASSED"
-	@echo "═══════════════════════════════════"
+check-jfr-options: $(TARGET_JFR) $(BUILD_DIR)/Test.class
+	@$(IN_SCRATCH) && \
+	 for opt in badopt logdir=/tmp port=1; do \
+	   out=$$($(JAVA_TEST) -agentpath:$(CURDIR)/$(TARGET_JFR)=$$opt Test 2>&1) \
+	     && { echo "FAIL: $@ ($$opt accepted)"; exit 1; }; \
+	   echo "$$out" | grep -q "'$$opt'" || { echo "$$out"; echo "FAIL: $@ ($$opt not named)"; exit 1; }; \
+	 done; \
+	 echo "PASS: $@"
 
 # ── Benchmarks ────────────────────────────────────────────────────────────────
 
-bench-overhead: $(TARGET) $(TEST_DIR)/OverheadBench.class
+bench-overhead: $(TARGET_COMPRESSOR) $(BUILD_DIR)/OverheadBench.class
 	bash bench/measure_overhead.sh
 
-bench-renaissance: $(TARGET)
+bench-renaissance: $(TARGET_COMPRESSOR)
 	bash bench/run_renaissance.sh
 
-bench-matrix: $(TARGET) $(TARGET_WS) $(TARGET_JFR)
+bench-matrix: $(TARGET_COMPRESSOR) $(BUILD_DIR)/GcLogTest.class
 	bash bench/test_matrix.sh
 
-# ── Clean ─────────────────────────────────────────────────────────────────────
-
 clean:
-	rm -f $(TARGET) $(TARGET_WS) $(TARGET_JFR) $(JFR_EVENT_BYTES) \
-	      agents/jfr/TtyLogEvent.class \
-	      $(TEST_DIR)/*.class \
-	      log_file_*.gz _check_jfr.jfr _chk_verbose.jfr \
-	      tty_jfr_test.jfr hs_err_pid*.log *.jfr
+	rm -rf $(BUILD_DIR)

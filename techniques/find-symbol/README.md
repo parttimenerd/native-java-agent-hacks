@@ -7,7 +7,9 @@ Standalone C++ demo of runtime symbol discovery — the technique behind
 
 Locates a named symbol in a loaded shared library at runtime by walking the
 platform's image list and scanning the library's symbol table directly.  The
-discovered address is then called without any link-time dependency on the symbol.
+discovered address is cross-checked against `dlsym()` and then called without any
+link-time dependency on the symbol. The demo also checks that a missing symbol
+and a missing library both yield `nullptr`.
 
 This is how agents in this repo find private JVM symbols such as
 `Universe::_collectedHeap` and `TemplateInterpreter::_active_table` that are not
@@ -16,15 +18,15 @@ declared in any public header.
 ```
   Process image list
   ┌────────────────────────────────────────────────┐
-  │  libSystem.B.dylib  (macOS) / libc.so (Linux)  │
+  │  libsystem_c.dylib (macOS) / libc.so.6 (Linux) │
   │  LC_SYMTAB / DT_GNU_HASH + DT_SYMTAB           │
-  │  ... strlen → 0x7fff20012345 ...               │
+  │  ... sprintf → 0x7fff20012345 ...              │
   └────────────────────────────────────────────────┘
               │
               ▼
-  void* addr = find_symbol("libSystem", "strlen");
-  strlen_fn fn = (strlen_fn)addr;
-  fn("hello") → 5
+  void* addr = find_symbol("libsystem_c", "sprintf");
+  sprintf_fn fn = (sprintf_fn)addr;
+  fn(buf, "%d + %d = %d", 3, 4, 7) → "3 + 4 = 7"
 ```
 
 ## Platform notes
@@ -41,7 +43,8 @@ index used to bound the scan).  The runtime address is `st_value + load bias`.
 ## Build & run
 
 ```sh
-make check    # compiles and prints PASS: find-symbol
+make run      # builds build/demo and runs it
+make check    # prints PASS: find-symbol
 ```
 
 ## Verified on

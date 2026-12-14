@@ -559,3 +559,72 @@ TEST_CASE("patch_inline revert stays active when make_text_writable fails") {
 }
 
 #endif // !HOTPATCH_TEST_AGENT
+
+// ── x86_64 relocation of PC-relative prologue instructions ──────────────────
+// The bounce page is typically > 2 GiB away from libjvm on Linux, so a
+// `call rel32` in the saved prologue must be rewritten to an absolute call
+// (regression: JfrChunkWriter::close on Linux x86_64 / JDK 25).
+#if defined(__x86_64__) && !defined(HOTPATCH_TEST_AGENT)
+namespace {
+uintptr_t abs_target_of_call_rip(const uint8_t* insn) { // FF 15 02000000 EB 08 <qword>
+    uint64_t t;
+    memcpy(&t, insn + 8, 8);
+    return (uintptr_t)t;
+}
+} // namespace
+
+TEST_CASE("relocate_insns keeps near rel32 when target stays in range") {
+    // push rbp; mov rbp,rsp; call +0x100
+    const uint8_t src[] = {0x55, 0x48, 0x89, 0xE5, 0xE8, 0x00, 0x01, 0x00, 0x00};
+    uint8_t dst[64] = {};
+    uintptr_t src_addr = 0x10000000, dst_addr = 0x10001000;
+    int n = hp::detail::x86::relocate_insns(src, src_addr, dst, dst_addr, sizeof(src), 64);
+    REQUIRE(n == (int)sizeof(src));
+    CHECK(dst[4] == 0xE8);
+    int32_t rel;
+    memcpy(&rel, dst + 5, 4);
+    CHECK(dst_addr + 9 + rel == src_addr + 9 + 0x100);
+}
+
+TEST_CASE("relocate_insns rewrites far call rel32 to an absolute call") {
+    // The JfrChunkWriter::close prologue from JDK 25 libjvm.so.
+    const uint8_t src[] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x54, 0x53, 0x48, 0x89,
+                           0xFB, 0xE8, 0x7F, 0xD7, 0xFF, 0xFF, 0x8B, 0x7B, 0x48};
+    uint8_t dst[64] = {};
+    uintptr_t src_addr = 0x7000a78f20ull, dst_addr = 0x10000ull; // ~448 GiB apart
+    int n = hp::detail::x86::relocate_insns(src, src_addr, dst, dst_addr, sizeof(src), 64);
+    REQUIRE(n == 10 + 16 + 3);
+    CHECK(memcmp(dst, src, 10) == 0); // non-branch prefix copied verbatim
+    CHECK(dst[10] == 0xFF);
+    CHECK(dst[11] == 0x15);
+    CHECK(abs_target_of_call_rip(dst + 10) == src_addr + 15 + (int32_t)0xFFFFD77F);
+    CHECK(memcmp(dst + 26, src + 15, 3) == 0);
+}
+
+TEST_CASE("relocate_insns rewrites far jcc rel8 to inverted jcc over absolute jmp") {
+    const uint8_t src[] = {0x74, 0x10}; // je +0x10
+    uint8_t dst[64] = {};
+    uintptr_t src_addr = 0x7000000000ull, dst_addr = 0x10000ull;
+    int n = hp::detail::x86::relocate_insns(src, src_addr, dst, dst_addr, sizeof(src), 64);
+    REQUIRE(n == 16);
+    CHECK(dst[0] == 0x75); // jne skips the absolute jump
+    CHECK(dst[1] == 14);
+    CHECK(dst[2] == 0xFF);
+    CHECK(dst[3] == 0x25);
+    uint64_t t;
+    memcpy(&t, dst + 8, 8);
+    CHECK(t == src_addr + 2 + 0x10);
+}
+
+TEST_CASE("relocate_insns re-bases RIP-relative operands and rejects unreachable ones") {
+    const uint8_t src[] = {0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00}; // mov rax,[rip+0x10]
+    uint8_t dst[64] = {};
+    int n = hp::detail::x86::relocate_insns(src, 0x20000000, dst, 0x20001000, sizeof(src), 64);
+    REQUIRE(n == 7);
+    int32_t disp;
+    memcpy(&disp, dst + 3, 4);
+    CHECK(0x20001000 + 7 + disp == 0x20000000 + 7 + 0x10);
+    CHECK(hp::detail::x86::relocate_insns(src, 0x7000000000ull, dst, 0x10000, sizeof(src), 64) ==
+          -1);
+}
+#endif

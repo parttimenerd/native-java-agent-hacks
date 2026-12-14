@@ -14,6 +14,12 @@
  * Commands not mentioned in the agent options are left completely untouched
  * (their vtable slots are not even patched).
  *
+ * All DCmd::execute(DCmdSource, JavaThread*) overrides share one C++
+ * signature, so one template replacement per command (instantiated from the
+ * X-macro table) funnels into policy_dispatch().  execute() runs on the
+ * attach-listener / MBean / JFR caller thread with no VM lock held, so
+ * logging from the hook with fprintf is safe there.
+ *
  * Supersedes: heap-dump-policy-guard, thread-dump-to-file-guard,
  * jfr-start-policy-guard and explicit-gc-rate-limiter.
  *
@@ -24,15 +30,15 @@
 #include <jvmti.h>
 #include <jni.h>
 
-#include "hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 #include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 #include <array>
 #include <atomic>
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 using execute_fn_t = void (*)(void* self, int source, void* thread);
@@ -72,8 +78,8 @@ struct CommandState {
 static CommandState g_state[CMD_COUNT];
 static execute_fn_t g_orig[CMD_COUNT] = {};
 static std::atomic<bool> g_cleanup_done{false};
-// Caller-source histogram over all configured commands (attach-api / mbean /
-// internal / other) — the observability attach-audit used to provide.
+// Caller-source histogram over all configured commands, indexed by
+// SourceBucket — the observability attach-audit used to provide.
 static std::array<std::atomic<uint64_t>, 4> g_source = {};
 
 struct CommandBindingSpec {
@@ -85,22 +91,16 @@ struct CommandBindingSpec {
 
 static void policy_dispatch(CommandIndex cmd, void* self, int source, void* thread);
 
+// One distinct function per command (each vtable slot needs its own address
+// so the dispatcher knows which command fired).
 template <CommandIndex Command>
 static void replacement_command(void* self, int source, void* thread) {
     policy_dispatch(Command, self, source, thread);
 }
 
-#define DCMD_POLICY_REPLACEMENT(enum_name, cfg_name, label, slot)                                  \
-    static void replacement_##enum_name(void* self, int source, void* thread) {                    \
-        replacement_command<CMD_##enum_name>(self, source, thread);                                \
-    }
-
-DCMD_POLICY_COMMANDS(DCMD_POLICY_REPLACEMENT)
-#undef DCMD_POLICY_REPLACEMENT
-
 static const CommandBindingSpec kCommandBindings[] = {
 #define DCMD_POLICY_BINDING(enum_name, cfg_name, label, slot)                                      \
-    {cfg_name, label, &slot, replacement_##enum_name},
+    {cfg_name, label, &slot, replacement_command<CMD_##enum_name>},
     DCMD_POLICY_COMMANDS(DCMD_POLICY_BINDING)
 #undef DCMD_POLICY_BINDING
 };
@@ -108,16 +108,34 @@ static const CommandBindingSpec kCommandBindings[] = {
 static_assert(sizeof(kCommandBindings) / sizeof(kCommandBindings[0]) == CMD_COUNT,
               "dcmd-policy command binding table must match CommandIndex enum");
 
+// DCmdSource values (diagnosticFramework.hpp) and the g_source histogram
+// bucket each one is counted in.
+enum DCmdSourceValue { SRC_INTERNAL = 1, SRC_ATTACH_API = 2, SRC_MBEAN = 4 };
+enum SourceBucket { BUCKET_ATTACH, BUCKET_MBEAN, BUCKET_INTERNAL, BUCKET_OTHER };
+
 static const char* source_name(int s) {
     switch (s) {
-    case 1:
+    case SRC_INTERNAL:
         return "Internal";
-    case 2:
+    case SRC_ATTACH_API:
         return "AttachAPI";
-    case 4:
+    case SRC_MBEAN:
         return "MBean";
     default:
         return "Unknown";
+    }
+}
+
+static SourceBucket source_bucket(int s) {
+    switch (s) {
+    case SRC_ATTACH_API:
+        return BUCKET_ATTACH;
+    case SRC_MBEAN:
+        return BUCKET_MBEAN;
+    case SRC_INTERNAL:
+        return BUCKET_INTERNAL;
+    default:
+        return BUCKET_OTHER;
     }
 }
 
@@ -182,9 +200,12 @@ static void parse_one_option(CommandState& state, const char* cfg_name, const ch
                              const char* value) {
     if (!parse_policy(state, spec, value)) return;
     state.configured.store(true, std::memory_order_relaxed);
-    HP_INFO("dcmd-policy: %-20s (%s) policy=%s window_ms=%llu", cfg_name, spec,
-            policy_name(state.policy.load(std::memory_order_relaxed)),
-            (unsigned long long)state.window_ms.load(std::memory_order_relaxed));
+    Policy policy = state.policy.load(std::memory_order_relaxed);
+    if (policy == POLICY_RATE_LIMIT)
+        HP_INFO("dcmd-policy: %-20s (%s) policy=rate-limit window_ms=%llu", cfg_name, spec,
+                (unsigned long long)state.window_ms.load(std::memory_order_relaxed));
+    else
+        HP_INFO("dcmd-policy: %-20s (%s) policy=%s", cfg_name, spec, policy_name(policy));
 }
 
 static void parse_options(const char* options) {
@@ -219,8 +240,7 @@ static void parse_options(const char* options) {
 static void policy_dispatch(CommandIndex cmd, void* self, int source, void* thread) {
     CommandState& st = g_state[cmd];
     execute_fn_t orig = g_orig[cmd];
-    const int src_idx = source == 2 ? 0 : source == 4 ? 1 : source == 1 ? 2 : 3;
-    g_source[src_idx].fetch_add(1, std::memory_order_relaxed);
+    g_source[source_bucket(source)].fetch_add(1, std::memory_order_relaxed);
     switch (st.policy.load(std::memory_order_relaxed)) {
     case POLICY_AUDIT: {
         uint64_t seq = st.allowed.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -315,10 +335,10 @@ static jstring JNICALL n_policy_summary(JNIEnv* env, jclass) {
                       (unsigned long long)total_allowed, (unsigned long long)total_blocked);
     std::snprintf(buf + offset, sizeof(buf) - (size_t)offset,
                   " src_attach=%llu src_mbean=%llu src_internal=%llu src_other=%llu",
-                  (unsigned long long)g_source[0].load(std::memory_order_relaxed),
-                  (unsigned long long)g_source[1].load(std::memory_order_relaxed),
-                  (unsigned long long)g_source[2].load(std::memory_order_relaxed),
-                  (unsigned long long)g_source[3].load(std::memory_order_relaxed));
+                  (unsigned long long)g_source[BUCKET_ATTACH].load(std::memory_order_relaxed),
+                  (unsigned long long)g_source[BUCKET_MBEAN].load(std::memory_order_relaxed),
+                  (unsigned long long)g_source[BUCKET_INTERNAL].load(std::memory_order_relaxed),
+                  (unsigned long long)g_source[BUCKET_OTHER].load(std::memory_order_relaxed));
     return env->NewStringUTF(buf);
 }
 
@@ -343,10 +363,10 @@ static void print_summary_stderr() {
                      (unsigned long long)g_state[i].blocked.load(std::memory_order_relaxed));
     }
     std::fprintf(stderr, " | by-source: attach=%llu mbean=%llu internal=%llu other=%llu\n",
-                 (unsigned long long)g_source[0].load(std::memory_order_relaxed),
-                 (unsigned long long)g_source[1].load(std::memory_order_relaxed),
-                 (unsigned long long)g_source[2].load(std::memory_order_relaxed),
-                 (unsigned long long)g_source[3].load(std::memory_order_relaxed));
+                 (unsigned long long)g_source[BUCKET_ATTACH].load(std::memory_order_relaxed),
+                 (unsigned long long)g_source[BUCKET_MBEAN].load(std::memory_order_relaxed),
+                 (unsigned long long)g_source[BUCKET_INTERNAL].load(std::memory_order_relaxed),
+                 (unsigned long long)g_source[BUCKET_OTHER].load(std::memory_order_relaxed));
 }
 
 static void cleanup_agent(const char* reason) {
@@ -374,8 +394,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     cbs.VMDeath = cb_vm_death;
     cbs.ClassPrepare = cb_class_prepare;
     if (!hp::setup_events(g_jvmti, "dcmd-policy", cbs,
-                          {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
+                          {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE})) {
+        g_ctx.shutdown(); // no VMDeath callback will ever run to undo the patches
         return JNI_ERR;
+    }
 
     return JNI_OK;
 }

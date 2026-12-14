@@ -3,13 +3,18 @@
  *
  * Uses Method* entry surgery (no bytecode changes, no debugger APIs): resolve
  * the two Java methods to Method*, overwrite _i2i_entry and
- * _from_interpreted_entry to point at tiny aarch64 leaf stubs, and restore on
- * VMDeath.
+ * _from_interpreted_entry to point at tiny hand-assembled leaf stubs (aarch64
+ * or x86_64), and restore both entries on VMDeath / Agent_OnUnload.
  *
- * The replacement stubs increment counters and return void immediately. The
- * demo runs with -Xint so interpreter dispatch always uses these entry points.
+ * The replacement stubs atomically increment a per-method counter and return
+ * void immediately — no GC is ever requested. Run with -Xint: JIT-compiled
+ * callers would bypass the patched interpreter entries.
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Patches are installed from VMInit (or the first ClassPrepare of System /
+ * Runtime, whichever comes first) so JNI is fully usable. A class named `Demo`
+ * gets two natives (systemGcCalls / runtimeGcCalls) to read the counters.
+ *
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia, SapMachine 25 x86_64 Linux.
  */
 
 #include "hotpatch/hotpatch.h"
@@ -22,6 +27,7 @@
 #include <jni.h>
 
 #include <atomic>
+#include <cstring>
 
 static jvmtiEnv* g_jvmti = nullptr;
 static hp::MethodEntryOffsets g_offsets;

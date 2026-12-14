@@ -2,51 +2,28 @@
  * jfr-gz-writer — intercepts JFR chunk write cycles and produces a
  * compressed recording without writing uncompressed event bytes to disk.
  *
- * Technique:
- *   Hook JfrSafepointWriteVMOperation::doit (vtable slot 0) via hp::VtablePatch.
- *   Hook JfrSafepointClearVMOperation::doit  (vtable slot 0) via hp::VtablePatch.
+ * Data flow:
+ *   JfrChunkWriter::close            (hp::InlinePatch; primary "chunk done" hook)
+ *   JfrSafepointWriteVMOperation::doit (vtable patch; periodic rotation)
+ *     → enqueue_open_chunk(cw): dup() the chunk fd, record its path, push a
+ *       pre-allocated CompressTask (no malloc at the safepoint)
+ *   JfrSafepointClearVMOperation::doit (vtable patch) → signal the compressor
+ *   compressor thread (started at VMInit): waits on a condvar (50 ms timeout),
+ *     compresses every task whose chunk fd field is -1 (chunk closed) with
+ *     zlib or zstd into output=<path> (or <chunk>.gz/.zst)
+ *   VMDeath / Agent_OnUnload → uninstall(): drain the queue, revert patches,
+ *     fall back to compressing the chunk file found on disk if no hook fired,
+ *     delete the raw filename= output.
  *
- *   Requires disk-mode recording (e.g. -XX:StartFlightRecording=disk=true,...).
- *   Memory-mode recordings bypass both safepoint VM operations entirely.
+ *   Requires disk-mode recording (-XX:StartFlightRecording=disk=true,...);
+ *   memory-mode recordings never write chunk files.
  *
- *   On Write::doit():
- *     1. Call JfrRepository::chunkwriter() to get the JfrChunkWriter* directly.
- *     2. Read the current fd at JfrChunkWriter+72.  If fd is valid (≥0), dup()
- *        it to keep a read reference, record the path, and enqueue a task.
- *     3. Call original doit — JFR writes safepoint checkpoint events.
- *
- *   On Clear::doit():
- *     JfrSafepointClearVMOperation fires after post_safepoint_write has called
- *     JfrChunkWriter::close(), so CW[72] is already -1 and the chunk file is
- *     complete.  Signal the compressor thread via condvar — no polling needed.
- *
- *   Compressor thread (persistent, started at VMInit):
- *     Blocks on pthread_cond_timedwait (50 ms timeout).  On wake: drains the
- *     task queue, compressing each closed chunk in order.
- *
- * Note: JfrChunkWriter::close() is also attempted via InlinePatch as belt-and-
- * suspenders, but this fails on macOS arm64 where PPL blocks __TEXT patching of
- * JDK libraries.  The vtable hooks are the primary (and sufficient) path.
- *
- * JfrChunkWriter layout verified by disassembly on both platforms:
- *   +0:  char*    buf_base
- *   +8:  char*    buf_cur
- *   +72: int      fd          ← set to -1 when chunk is closed
- *   +80: JfrChunk*            ← path() returns const char*
- *
- * JfrChunkWriter* retrieval: JfrRepository::chunkwriter() — a zero-arg static
- * function that returns the global JfrChunkWriter* directly.  This avoids
- * navigating through JfrSafepointWriteVMOperation/JfrRecorderService/JfrStorage
- * structs whose layouts differ between macOS aarch64 and Linux x86_64 (e.g.
- * the chunkwriter field lives at RecorderService+8 on Linux but via Storage+32
- * on macOS).  Using the accessor function is portable and version-stable.
- *
- * CAVEAT: CW_OFFSET_FD (72) and CW_OFFSET_CHUNK_PTR (80) are confirmed by
- * disassembly of JfrChunkWriter::open and ::close on:
- *   - SapMachine 25 aarch64 macOS Sequoia
- *   - SapMachine 25 x86_64 Linux (linux-host)
- * They are NOT in gHotSpotVMStructs, so there is no runtime-discovery path.
- * If a future JDK refactors JfrChunkWriter, these will need to be re-verified.
+ * JfrChunkWriter is not in gHotSpotVMStructs, so the offset of its int fd
+ * field is not hard-coded (AGENTS.md rule 5): find_fd_field() scans the
+ * object's int fields for the one holding an open fd whose path ends in
+ * ".jfr" — the chunk file — and caches that offset.  The JfrChunkWriter* comes
+ * from the zero-arg accessor JfrRepository::chunkwriter() (or `this` in the
+ * close hook), so no other JFR object layout is touched.
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia, SapMachine 25 x86_64 Linux.
  * Category: 🔬 Experimental internals
@@ -81,22 +58,8 @@
 #define MAXPATHLEN 1024
 #endif
 
-// ── JfrChunkWriter field offsets (disassembly-confirmed on both platforms) ───
-// Not in gHotSpotVMStructs — no runtime-discovery path exists.
-// Verified: SapMachine 25 aarch64 macOS (JfrChunkWriter::open disasm) and
-//           SapMachine 25 x86_64 Linux  (JfrChunkWriter::open + close disasm).
-
-static constexpr int CW_OFFSET_FD = 72;        // JfrChunkWriter: int fd
-static constexpr int CW_OFFSET_CHUNK_PTR = 80; // JfrChunkWriter: JfrChunk*
-
-// ── JfrChunk::path() function pointer ────────────────────────────────────────
-
-using chunk_path_fn = const char* (*)(void* chunk);
 using chunkwriter_fn = void* (*)(); // JfrRepository::chunkwriter()
-using repository_fn = void* (*)();  // JfrRepository::instance()
-static chunk_path_fn g_chunk_path = nullptr;
 static chunkwriter_fn g_chunkwriter_fn = nullptr;
-static repository_fn g_repository_fn = nullptr;
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -121,8 +84,39 @@ static bool fd_to_path(int fd, char* buf, size_t buflen) {
         return true;
     }
     return false;
-    (void)buflen;
 #endif
+}
+
+static bool ends_with(const char* s, const char* suffix) {
+    size_t n = strlen(s), k = strlen(suffix);
+    return n >= k && strcmp(s + n - k, suffix) == 0;
+}
+
+// ── JfrChunkWriter fd field discovery ────────────────────────────────────────
+// The chunk writer's fd is the int field that holds an open descriptor of a
+// *.jfr file.  Discovered on the first call that sees an open chunk, then
+// cached; -1 in that field means "chunk closed".
+
+static constexpr int kFdScanEnd = 256; // bytes of JfrChunkWriter scanned
+static std::atomic<int> g_fd_off{-1};
+
+static int* find_fd_field(void* cw, char* path, size_t pathlen) {
+    int off = g_fd_off.load(std::memory_order_acquire);
+    if (off >= 0) {
+        int* p = (int*)((uint8_t*)cw + off);
+        if (*p < 0 || (fd_to_path(*p, path, pathlen) && ends_with(path, ".jfr"))) return p;
+        return nullptr; // cached field no longer looks like the chunk fd
+    }
+    for (off = 8; off + (int)sizeof(int) <= kFdScanEnd; off += sizeof(int)) {
+        int v = *(int*)((uint8_t*)cw + off);
+        if (v < 3 || fcntl(v, F_GETFD) < 0) continue;
+        if (fd_to_path(v, path, pathlen) && ends_with(path, ".jfr")) {
+            g_fd_off.store(off, std::memory_order_release);
+            HP_INFO("jfr-gz-writer: JfrChunkWriter fd field discovered at +%d", off);
+            return (int*)((uint8_t*)cw + off);
+        }
+    }
+    return nullptr;
 }
 
 // ── Parse a value= option (comma or NUL terminated) ──────────────────────────
@@ -398,18 +392,13 @@ static void* compress_thread(void* /*arg*/) {
 
 // ── Hook functions ────────────────────────────────────────────────────────────
 //
-// Two interception points:
-//
-// 1. JfrChunkWriter::close()  [inline patch, non-virtual]
-//    Called on every chunk close: periodic rotation AND rec.close() final flush.
-//    Before calling original: fd is open, so we can dup() it and read the path.
-//    After calling original:  fd is -1, file is complete — signal compressor.
-//    This is the authoritative "chunk done" trigger.
-//
-// 2. JfrSafepointWriteVMOperation::doit()  [vtable patch]
-//    Fires only for periodic safepoint-scheduled rotation (not on rec.close()).
-//    Used as an additional early-enqueue path for long-running recordings,
-//    but close() already covers this case too.  We keep it as belt-and-suspenders.
+// 1. JfrChunkWriter::close()  [InlinePatch, non-virtual] — every chunk close:
+//    periodic rotation AND the final rec.close() flush.  At entry the fd is
+//    still open (dup + path), after the original it is -1 (chunk complete).
+// 2. JfrSafepointWriteVMOperation::doit()  [vtable] — periodic rotation only;
+//    a second enqueue path in case the inline patch could not be installed.
+// 3. JfrSafepointClearVMOperation::doit()  [vtable] — runs after the chunk
+//    was closed; wakes the compressor.
 
 using doit_fn = void (*)(void* self);
 using close_fn = void (*)(void* self);
@@ -500,69 +489,27 @@ static void make_out_path(const char* jfr_path, char* out_path, size_t outlen) {
     snprintf(out_path, outlen, "%s%s", jfr_path, ext);
 }
 
-// Hook: JfrChunkWriter::close() — fires for every chunk close.
-// Called with self = JfrChunkWriter*.  fd is still open at entry.
-static void hooked_cw_close(void* self) {
-    int* fd_ptr = (int*)((uint8_t*)self + CW_OFFSET_FD);
-    int cur_fd = *fd_ptr;
-
+// If `cw` (a JfrChunkWriter*) has an open chunk, queue it for compression.
+static void enqueue_open_chunk(void* cw) {
     char jfr_path[MAXPATHLEN] = {};
-    if (cur_fd >= 0) {
-        if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
-            if (g_chunk_path) {
-                void* chunk = *(void**)((uint8_t*)self + CW_OFFSET_CHUNK_PTR);
-                if (chunk) {
-                    const char* p = g_chunk_path(chunk);
-                    if (p && *p) snprintf(jfr_path, sizeof(jfr_path), "%s", p);
-                }
-            }
-        }
-        if (jfr_path[0]) {
-            char out_path[MAXPATHLEN];
-            make_out_path(jfr_path, out_path, sizeof(out_path));
-            enqueue_chunk(fd_ptr, cur_fd, jfr_path, out_path);
-        } else {
-            HP_ERR("jfr-gz-writer: close(): could not determine chunk path — skipping");
-        }
-    }
+    int* fd_ptr = find_fd_field(cw, jfr_path, sizeof(jfr_path));
+    if (!fd_ptr || *fd_ptr < 0) return;
+    char out_path[MAXPATHLEN];
+    make_out_path(jfr_path, out_path, sizeof(out_path));
+    enqueue_chunk(fd_ptr, *fd_ptr, jfr_path, out_path);
+}
 
-    // Call original — this closes the fd and sets it to -1.
-    if (g_orig_cw_close) g_orig_cw_close(self);
-
-    // fd is now -1 — compressor can process immediately.
+// JfrChunkWriter::close(): self = JfrChunkWriter*, fd still open at entry.
+static void hooked_cw_close(void* self) {
+    enqueue_open_chunk(self);
+    if (g_orig_cw_close) g_orig_cw_close(self); // closes the fd, sets it to -1
     signal_compressor();
 }
 
+// safepoint_write() closes the chunk before returning, so enqueue first.
 static void hooked_write_doit(void* self) {
-    // Capture fd and path BEFORE calling original — safepoint_write() closes
-    // the chunk (fd → -1) before returning, so enqueue must happen first.
-    // Use JfrRepository::chunkwriter() to get the JfrChunkWriter* directly;
-    // navigating through RecorderService/JfrStorage struct fields is avoided
-    // because those layouts differ between macOS aarch64 and Linux x86_64.
-    void* cw = g_chunkwriter_fn ? g_chunkwriter_fn() : nullptr;
-    if (cw) {
-        int* fd_ptr = (int*)((uint8_t*)cw + CW_OFFSET_FD);
-        int cur_fd = *fd_ptr;
-        if (cur_fd >= 0) {
-            char jfr_path[MAXPATHLEN] = {};
-            if (!fd_to_path(cur_fd, jfr_path, sizeof(jfr_path))) {
-                if (g_chunk_path) {
-                    void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
-                    if (chunk) {
-                        const char* p = g_chunk_path(chunk);
-                        if (p && *p) snprintf(jfr_path, sizeof(jfr_path), "%s", p);
-                    }
-                }
-            }
-            if (jfr_path[0]) {
-                char out_path[MAXPATHLEN];
-                make_out_path(jfr_path, out_path, sizeof(out_path));
-                enqueue_chunk(fd_ptr, cur_fd, jfr_path, out_path);
-            }
-        }
-    }
-
-    if (g_orig_write_doit) g_orig_write_doit(self); // closes fd → -1
+    if (void* cw = g_chunkwriter_fn ? g_chunkwriter_fn() : nullptr) enqueue_open_chunk(cw);
+    if (g_orig_write_doit) g_orig_write_doit(self);
     signal_compressor();
 }
 
@@ -573,24 +520,17 @@ static void hooked_clear_doit(void* self) {
 
 // ── Shutdown fallback ─────────────────────────────────────────────────────────
 //
-// If neither JfrChunkWriter::close nor the safepoint VM-ops fired (e.g. on CI
-// where InlinePatch fails due to Apple Silicon PPL and no periodic rotation
-// occurred), find the JFR chunk file at shutdown and compress it.
-//
-// Two strategies:
-//  1. JfrRepository::chunkwriter() → JfrChunk::path().  Fails if JFR called
-//     open_chunk() a second time (JfrChunk::reset() clears the path).
-//  2. Scan $TMPDIR for the JFR-managed temp directory "<base>/*_<PID>/*.jfr".
+// If no hook queued a chunk (e.g. the inline patch failed and no periodic
+// rotation happened), find the chunk file on disk at shutdown:
+//  1. the JFR repository "<tmpdir>/<timestamp>_<PID>/*.jfr" (largest file),
+//  2. the filename= output: output=X.gz → X.
 
-static bool compress_file(const char* jfr_path) {
+// Compress one file synchronously; true if it produced output.
+static bool compress_file(const char* jfr_path, const char* out_path) {
     struct stat st;
     if (stat(jfr_path, &st) != 0 || st.st_size < 4) return false;
-
-    char out_path[MAXPATHLEN];
-    make_out_path(jfr_path, out_path, sizeof(out_path));
     HP_INFO("jfr-gz-writer: fallback: %s -> %s (%lld B)", jfr_path, out_path,
             (long long)st.st_size);
-
     int fd = open(jfr_path, O_RDONLY);
     if (fd < 0) {
         HP_ERR("jfr-gz-writer: fallback: open(%s): %s", jfr_path, strerror(errno));
@@ -601,137 +541,81 @@ static bool compress_file(const char* jfr_path) {
     task.dup_fd = fd;
     snprintf(task.jfr_path, sizeof(task.jfr_path), "%s", jfr_path);
     snprintf(task.out_path, sizeof(task.out_path), "%s", out_path);
+    int before = g_total_chunks;
     compress_chunk(&task);
-    return (g_total_chunks > 0);
+    return g_total_chunks > before;
 }
 
-// Scan a directory for .jfr files; compress the largest one (final chunk is
-// typically the biggest).  Returns true if a file was found and compressed.
+// Compress the largest .jfr file in `dir` (the final chunk is the biggest).
 static bool scan_jfr_dir(const char* dir) {
     DIR* d = opendir(dir);
     if (!d) return false;
-
     char best[MAXPATHLEN] = {};
     off_t best_size = 0;
-
     struct dirent* ent;
     while ((ent = readdir(d)) != nullptr) {
-        size_t n = strlen(ent->d_name);
-        if (n < 4 || strcmp(ent->d_name + n - 4, ".jfr") != 0) continue;
-
-        char full[MAXPATHLEN];
+        if (!ends_with(ent->d_name, ".jfr")) continue;
+        char full[2 * MAXPATHLEN];
         snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-
         struct stat st;
         if (stat(full, &st) != 0 || st.st_size < 4) continue;
-        if (st.st_size > best_size) {
+        if (st.st_size > best_size && strlen(full) < sizeof(best)) {
             best_size = st.st_size;
             snprintf(best, sizeof(best), "%s", full);
         }
     }
     closedir(d);
-
     if (!best[0]) return false;
-    HP_INFO("jfr-gz-writer: fallback scan: %s", best);
-    return compress_file(best);
+    char out_path[MAXPATHLEN];
+    make_out_path(best, out_path, sizeof(out_path));
+    return compress_file(best, out_path);
 }
 
-// Scan candidate temp-dir bases for a JFR directory named "*_<PID>".
+// The default JFR repository is "<tmpdir>/<timestamp>_<PID>".
 static bool scan_tmpdir_for_jfr() {
     char pid_sfx[32];
     snprintf(pid_sfx, sizeof(pid_sfx), "_%d", (int)getpid());
-    HP_INFO("jfr-gz-writer: fallback: scanning for PID suffix '%s'", pid_sfx);
-
-    const char* bases[] = {getenv("TMPDIR"), "/tmp", "/private/tmp", nullptr};
-    for (int i = 0; bases[i]; ++i) {
-        const char* base = bases[i];
+    const char* bases[] = {getenv("TMPDIR"), "/tmp", "/private/tmp"};
+    for (const char* base : bases) {
         if (!base || !base[0]) continue;
-
-        // Strip trailing slash
         char b[MAXPATHLEN];
         snprintf(b, sizeof(b), "%s", base);
         size_t bl = strlen(b);
-        if (bl > 1 && b[bl - 1] == '/') b[--bl] = '\0';
-
-        HP_INFO("jfr-gz-writer: fallback: scanning base: %s", b);
+        if (bl > 1 && b[bl - 1] == '/') b[bl - 1] = '\0';
         DIR* d = opendir(b);
         if (!d) continue;
-
         struct dirent* ent;
-        while ((ent = readdir(d)) != nullptr) {
-            if (!strstr(ent->d_name, pid_sfx)) continue;
-
-            char sub[MAXPATHLEN];
+        bool found = false;
+        while (!found && (ent = readdir(d)) != nullptr) {
+            if (!ends_with(ent->d_name, pid_sfx)) continue;
+            char sub[2 * MAXPATHLEN];
             snprintf(sub, sizeof(sub), "%s/%s", b, ent->d_name);
             struct stat st;
-            if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-
-            HP_INFO("jfr-gz-writer: fallback: JFR tmp dir: %s", sub);
-            if (scan_jfr_dir(sub)) {
-                closedir(d);
-                return true;
-            }
+            if (stat(sub, &st) == 0 && S_ISDIR(st.st_mode)) found = scan_jfr_dir(sub);
         }
         closedir(d);
+        if (found) return true;
+    }
+    return false;
+}
+
+// output=X.gz / X.zst → X (the filename= JFR wrote), or "" if not applicable.
+static bool raw_path_for_output(char* raw, size_t rawlen) {
+    if (!g_output_path[0]) return false;
+    for (const char* sfx : {".gz", ".zst"}) {
+        if (ends_with(g_output_path, sfx)) {
+            snprintf(raw, rawlen, "%s", g_output_path);
+            raw[strlen(raw) - strlen(sfx)] = '\0';
+            return true;
+        }
     }
     return false;
 }
 
 static void fallback_compress() {
-    // Strategy 1: navigate live JFR objects.
-    if (g_chunkwriter_fn) {
-        void* cw = g_chunkwriter_fn();
-        if (cw && g_chunk_path) {
-            void* chunk = *(void**)((uint8_t*)cw + CW_OFFSET_CHUNK_PTR);
-            if (chunk) {
-                const char* p = g_chunk_path(chunk);
-                if (p && p[0] && compress_file(p)) return;
-            }
-        }
-    }
-
-    // Strategy 2: use JfrRepository::instance() to find the recording directory.
-    if (g_repository_fn) {
-        void* repo = g_repository_fn();
-        if (repo) {
-            const char* repo_path = *(const char**)repo; // path at offset 0
-            HP_INFO("jfr-gz-writer: fallback: repository path: %s",
-                    repo_path ? repo_path : "(null)");
-            if (repo_path && repo_path[0] && scan_jfr_dir(repo_path)) return;
-        }
-    }
-
-    // Strategy 3: scan $TMPDIR for the JFR-managed temp directory.
     if (scan_tmpdir_for_jfr()) return;
-
-    // Strategy 4: if output= ends in .gz, strip the suffix to find the raw
-    // .jfr path that JFR may have written as filename= on the command line.
-    if (g_output_path[0]) {
-        size_t n = strlen(g_output_path);
-        if (n > 3 && strcmp(g_output_path + n - 3, ".gz") == 0) {
-            char raw[MAXPATHLEN];
-            snprintf(raw, sizeof(raw), "%s", g_output_path);
-            raw[n - 3] = '\0'; // strip ".gz"
-            struct stat st;
-            if (stat(raw, &st) == 0 && st.st_size >= 4) {
-                HP_INFO("jfr-gz-writer: fallback: compressing JFR output file: %s", raw);
-                int fd = open(raw, O_RDONLY);
-                if (fd >= 0) {
-                    CompressTask task;
-                    task.cw_fd_ptr = nullptr;
-                    task.dup_fd = fd;
-                    snprintf(task.jfr_path, sizeof(task.jfr_path), "%s", raw);
-                    snprintf(task.out_path, sizeof(task.out_path), "%s", g_output_path);
-                    compress_chunk(&task);
-                    if (g_total_chunks > 0) {
-                        unlink(raw); // delete raw .jfr after compressing
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
+    char raw[MAXPATHLEN];
+    if (raw_path_for_output(raw, sizeof(raw)) && compress_file(raw, g_output_path)) return;
     HP_ERR("jfr-gz-writer: fallback: no JFR chunk found — output will be empty");
 }
 
@@ -740,8 +624,6 @@ static void fallback_compress() {
 static void install() {
     g_stop.store(false, std::memory_order_relaxed);
 
-    // JfrChunkWriter::close() — fires for every chunk close (periodic + rec.close()).
-    // This is the primary hook; the safepoint VM-ops below are belt-and-suspenders.
     // JfrChunkWriter::close() — single zero-arg overload, verified in the
     // libjvm symbol table.
     if (g_patch_cw_close._init(HP_FN(JfrChunkWriter, close), hooked_cw_close)) {
@@ -769,14 +651,18 @@ static void install() {
     HP_INFO("jfr-gz-writer: installed");
 }
 
+// VMDeath and Agent_OnUnload both land here; only the first call does work.
+static std::atomic<bool> g_uninstalled{false};
+
 static void uninstall() {
+    if (g_uninstalled.exchange(true)) return;
     g_stop.store(true, std::memory_order_release);
     pthread_mutex_lock(&g_queue_mu);
     g_queue_sig = true;
     pthread_cond_signal(&g_queue_cv);
     pthread_mutex_unlock(&g_queue_mu);
     if (g_compress_tid != 0) {
-        pthread_join(g_compress_tid, nullptr);
+        pthread_join(g_compress_tid, nullptr); // drains the queue first
         g_compress_tid = 0;
     }
     g_patch_cw_close.revert();
@@ -786,52 +672,23 @@ static void uninstall() {
     g_orig_write_doit = nullptr;
     g_orig_clear_doit = nullptr;
 
-    // If no chunks were compressed via hooks (InlinePatch failed on PPL-protected
-    // system or no safepoint rotation occurred), fall back to reading the chunk
-    // path directly from JfrRepository::chunkwriter().
-    if (g_total_chunks == 0) {
-        fallback_compress();
-    }
+    if (g_total_chunks == 0) fallback_compress();
 
     if (g_total_chunks > 0) {
-        double ratio = (g_total_raw_bytes > 0)
+        double ratio = g_total_raw_bytes > 0
                            ? (double)g_total_cmp_bytes / (double)g_total_raw_bytes * 100.0
                            : 0.0;
-        double saving = 100.0 - ratio;
         HP_INFO("jfr-gz-writer: session total — %d chunks, %lld → %lld B, %.1f%% (%.1f%% saved)",
-                g_total_chunks, g_total_raw_bytes, g_total_cmp_bytes, ratio, saving);
-
-        // If output= ends in .gz/.zst, the JFR filename= output file may still
-        // exist alongside our compressed file.  Delete it so only the compressed
-        // output remains on disk.
-        if (g_output_path[0]) {
-            const char* sfx_gz = ".gz";
-            const char* sfx_zst = ".zst";
-            size_t n = strlen(g_output_path);
-            const char* sfx = nullptr;
-            size_t slen = 0;
-            if (n > 3 && strcmp(g_output_path + n - 3, sfx_gz) == 0) {
-                sfx = sfx_gz;
-                slen = 3;
-            }
-            if (n > 4 && strcmp(g_output_path + n - 4, sfx_zst) == 0) {
-                sfx = sfx_zst;
-                slen = 4;
-            }
-            (void)sfx;
-            if (slen > 0) {
-                char raw[MAXPATHLEN];
-                snprintf(raw, sizeof(raw), "%s", g_output_path);
-                raw[n - slen] = '\0';
-                struct stat st;
-                if (stat(raw, &st) == 0) {
-                    HP_INFO("jfr-gz-writer: removing raw JFR output: %s", raw);
-                    unlink(raw);
-                }
-            }
+                g_total_chunks, g_total_raw_bytes, g_total_cmp_bytes, ratio, 100.0 - ratio);
+        // Only the compressed output should remain: drop JFR's own filename=
+        // copy when it is output= minus the .gz/.zst suffix.
+        char raw[MAXPATHLEN];
+        struct stat st;
+        if (raw_path_for_output(raw, sizeof(raw)) && stat(raw, &st) == 0) {
+            HP_INFO("jfr-gz-writer: removing raw JFR output: %s", raw);
+            unlink(raw);
         }
     }
-
     HP_INFO("jfr-gz-writer: uninstalled");
 }
 
@@ -900,26 +757,11 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
         HP_INFO("jfr-gz-writer: compress = %s", cname);
     }
 
-    // path() is a single zero-arg overload (verified: one symbol in libjvm);
-    // the "const" anchor asserts path() is const-qualified:  JfrChunk::path() const
-    const hp::FnSpec chunk_path_spec{"libjvm", "JfrChunk", "path", "const"};
-    g_chunk_path = (chunk_path_fn)hp::find_fn_by_demangled(chunk_path_spec);
-    if (!g_chunk_path) HP_INFO("jfr-gz-writer: JfrChunk::path not found — will use F_GETPATH");
-
-    // JfrRepository::chunkwriter() — used in shutdown fallback.
-    // chunkwriter() is a single zero-arg overload, verified in the libjvm
-    // symbol table — HP_FN is unambiguous here.
+    // JfrRepository::chunkwriter() — single zero-arg overload, verified in
+    // the libjvm symbol table, so HP_FN is unambiguous.
     g_chunkwriter_fn = (chunkwriter_fn)hp::find_fn_by_demangled(HP_FN(JfrRepository, chunkwriter));
     if (!g_chunkwriter_fn)
-        HP_INFO(
-            "jfr-gz-writer: JfrRepository::chunkwriter not found — fallback strategy 1 disabled");
-
-    // JfrRepository::instance() — used to find recording directory in fallback.
-    // instance() is a single zero-arg static, verified in the libjvm symbol
-    // table — HP_FN is unambiguous here.
-    g_repository_fn = (repository_fn)hp::find_fn_by_demangled(HP_FN(JfrRepository, instance));
-    if (!g_repository_fn)
-        HP_INFO("jfr-gz-writer: JfrRepository::instance not found — fallback strategy 2 disabled");
+        HP_INFO("jfr-gz-writer: JfrRepository::chunkwriter not found — relying on the close hook");
 
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {

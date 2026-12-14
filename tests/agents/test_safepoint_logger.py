@@ -1,15 +1,21 @@
 """safepoint-logger."""
 import re
+import signal
+import subprocess
+import time
 
 import pytest
 
-from conftest import REPO, agent, lib_ext, run
+from conftest import _gc_supported, agent, agent_cp, run, stop, write_sleeper
+
+_LIB = agent("safepoint-logger")
+_CP = agent_cp("safepoint-logger")
 
 def test_safepoint_logger_logs_ops():
     out, code = run([
         "java", "-Xmx128m", "-Xms32m",
-        f"-agentpath:{REPO}/safepoint-logger/libsafepoint_logger.{lib_ext()}",
-        "-cp", f"{REPO}/safepoint-logger", "SafepointLoggerDemo",
+        f"-agentpath:{_LIB}",
+        "-cp", _CP, "SafepointLoggerDemo",
     ], timeout=90)
     assert code == 0, f"safepoint-logger exited {code}:\n{out}"
     assert "[safepoint]" in out, f"Expected [safepoint] log lines:\n{out}"
@@ -23,8 +29,8 @@ def test_safepoint_logger_logs_ops():
 def test_safepoint_logger_line_format_and_revert():
     out, code = run([
         "java", "-Xmx128m", "-Xms32m",
-        f"-agentpath:{agent('safepoint-logger')}",
-        "-cp", f"{REPO}/safepoint-logger", "SafepointLoggerDemo",
+        f"-agentpath:{_LIB}",
+        "-cp", _CP, "SafepointLoggerDemo",
     ], timeout=90)
     assert code == 0, f"safepoint-logger exited {code}:\n{out}"
     lines = re.findall(r"^\[safepoint\] \S+ \d+\.\d+ms thread=.*$", out, re.M)
@@ -110,12 +116,15 @@ public class AllocStorm {
     # JDK <= 21 uses VM_ParallelGCSystemGC; JDK 22+ renamed to VM_ParallelGCCollect
     (["-XX:+UseParallelGC"], ["ParallelGCCollect", "ParallelGCSystemGC", "GenParallel"]),
     (["-XX:+UseG1GC"], ["G1CollectFull"]),
+    (["-XX:+UseZGC"], ["ZMarkFlushOperation", "ZMarkStart", "ZMarkEnd", "ZRelocateStart"]),
 ])
 def test_safepoint_logger_collector_matrix_names_ops(gc_flags, want_ops, tmp_path):
     """Every collector must produce NAMED safepoint lines — System.gc()
     dispatches collector-specific op classes (SerialGCCollect, ParallelGCCollect,
     G1CollectFull), so a G1-only hook table silently reports nothing under
     SerialGC/ParallelGC (round-5 probe caught exactly that)."""
+    if not _gc_supported(gc_flags):
+        pytest.skip(f"{gc_flags} not supported by this JVM")
     src = tmp_path / "AllocStorm.java"
     src.write_text(_ALLOC_STORM_SRC)
     lib = agent("safepoint-logger")
@@ -126,3 +135,82 @@ def test_safepoint_logger_collector_matrix_names_ops(gc_flags, want_ops, tmp_pat
     assert any(any(w in n for w in want_ops) for n in named), \
         f"expected a named op line containing one of {want_ops}, got {named[:8]}:\n{out[-2000:]}"
     assert "A fatal error has been detected" not in out, out[-2000:]
+
+
+def test_safepoint_logger_names_signal_triggered_op(tmp_path):
+    """SIGQUIT (thread dump + deadlock check) runs VM operations requested by
+    the Signal Dispatcher thread: a named line with that thread must appear."""
+    log = tmp_path / "jvm.log"
+    with open(log, "w") as f:
+        proc = subprocess.Popen(["java", f"-agentpath:{_LIB}", str(write_sleeper(tmp_path, 30))],
+                                stdout=f, stderr=subprocess.STDOUT, cwd=tmp_path)
+    try:
+        time.sleep(2.5)
+        assert proc.poll() is None, log.read_text()
+        proc.send_signal(signal.SIGQUIT)
+        time.sleep(1.5)
+        assert proc.poll() is None, "JVM died on SIGQUIT"
+    finally:
+        stop(proc)
+    out = log.read_text(errors="replace")
+    assert re.search(r"^\[safepoint\] (?!GC\b)\S+ \d+\.\d+ms thread=.*Signal Dispatch(?:er)?$",
+                     out, re.M), out[-3000:]
+    assert "patches reverted" in out, "SIGTERM shutdown must still revert"
+
+
+def test_safepoint_logger_quiet_hides_agent_messages_only():
+    out, code = run(["java", "-Xmx128m", f"-agentpath:{_LIB}=quiet", "-cp", _CP,
+                     "SafepointLoggerDemo"], timeout=90)
+    assert code == 0, out
+    assert "[hotpatch]" not in out, f"quiet must silence the agent's own log:\n{out}"
+    assert re.search(r"^\[safepoint\] (?!GC\b)\S+ \d+\.\d+ms", out, re.M), out
+    assert "[safepoint-summary]" in out, out
+
+
+def _wait_for(log, pattern, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        out = log.read_text(errors="replace")
+        if re.search(pattern, out, re.M):
+            return out
+        time.sleep(0.25)
+    return log.read_text(errors="replace")
+
+
+def test_safepoint_logger_names_print_threads_on_sigquit(tmp_path):
+    """VM_PrintThreads overrides doit_prologue/doit_epilogue, so its vtable slot
+    does not hold VM_Operation's implementation — the agent must still hook it."""
+    log = tmp_path / "jvm.log"
+    with open(log, "w") as f:
+        proc = subprocess.Popen(["java", "-Xmx64m", f"-agentpath:{_LIB}",
+                                 str(write_sleeper(tmp_path, 40))],
+                                stdout=f, stderr=subprocess.STDOUT, cwd=tmp_path)
+    try:
+        _wait_for(log, r"safepoint-logger: loading", 10)
+        time.sleep(1.5)
+        proc.send_signal(signal.SIGQUIT)
+        out = _wait_for(log, r"^\[safepoint\] PrintThreads \d+\.\d+ms thread=.*Signal Dispatch(?:er)?$")
+    finally:
+        stop(proc)
+    assert re.search(r"^\[safepoint\] PrintThreads \d+\.\d+ms thread=.*Signal Dispatch(?:er)?$",
+                     out, re.M), out[-3000:]
+
+
+def test_safepoint_logger_names_heap_dumper(tmp_path):
+    """jcmd GC.heap_dump runs VM_HeapDumper (overrides doit_prologue only)."""
+    log = tmp_path / "jvm.log"
+    dump = tmp_path / "heap.hprof"
+    with open(log, "w") as f:
+        proc = subprocess.Popen(["java", "-Xmx64m", f"-agentpath:{_LIB}",
+                                 str(write_sleeper(tmp_path, 40))],
+                                stdout=f, stderr=subprocess.STDOUT, cwd=tmp_path)
+    try:
+        _wait_for(log, r"safepoint-logger: loading", 10)
+        time.sleep(1.5)
+        jc, jcode = run(["jcmd", str(proc.pid), "GC.heap_dump", str(dump)], timeout=60)
+        assert jcode == 0, jc
+        out = _wait_for(log, r"^\[safepoint\] HeapDumper \d+\.\d+ms thread=")
+    finally:
+        stop(proc)
+        dump.unlink(missing_ok=True)
+    assert re.search(r"^\[safepoint\] HeapDumper \d+\.\d+ms thread=", out, re.M), out[-3000:]

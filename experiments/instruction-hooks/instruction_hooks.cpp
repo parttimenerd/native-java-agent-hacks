@@ -15,7 +15,7 @@
  * Options:  -agentpath:libinstruction_hooks.{so,dylib}[=quiet|verbose,port=NNNN]
  *           default port 7655, bound to 127.0.0.1 only.
  *
- * Verified on: OpenJDK (Temurin) 25.0.1 Linux x86_64.
+ * Verified on: OpenJDK (Temurin) 25.0.1 Linux x86_64; SapMachine 26 macOS aarch64.
  */
 
 #include "instr_core.h"
@@ -33,10 +33,9 @@
 
 static jvmtiEnv* g_jvmti = nullptr;
 static int g_port = 7655;
-static int g_loglevel = 1;
 
 // ── Java native API (delegates straight to the core) ─────────────────────────
-static std::atomic<bool> g_core_ok{false}; // core_init + server_start outcome gate
+static std::atomic<bool> g_core_ok{false}; // set once core_init succeeded at VMInit
 
 static void log_inert_once() {
     static std::atomic<bool> logged{false};
@@ -107,12 +106,12 @@ static void JNICALL on_class_prepare(jvmtiEnv* jvmti, JNIEnv* jni, jthread, jcla
 static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
     // The dispatch table is only populated once the interpreter is generated,
     // so resolve + start the panel here, not in Agent_OnLoad.
-    if (!ih::core_init(g_loglevel)) {
+    if (!ih::core_init(hp::g_log_level)) {
         HP_ERR("instruction-hooks: core_init failed (unsupported JVM?) — agent is inert");
         return;
     }
     g_core_ok.store(true);
-    if (!ih::server_start(g_port, g_loglevel))
+    if (!ih::server_start(g_port, hp::g_log_level))
         HP_ERR("instruction-hooks: control panel not started (port %d); Java API still works",
                g_port);
 }
@@ -127,15 +126,16 @@ static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
     HP_INFO("VMDeath — interpreter dispatch tables restored");
 }
 
-// Parse comma-separated options; "port=NNNN" must be a full valid port number.
-// Log-level keywords are handled by hp::parse_log_level. False on a bad port.
+// Parse comma-separated options; "port=NNNN" must be a full valid port number
+// (an empty "port=" is invalid too).  Log-level keywords are handled by
+// hp::parse_log_level.  False on a bad port.
 static bool parse_port(const char* options) {
     if (!options) return true;
     const char* p = options;
     while (*p) {
         const char* e = strchr(p, ',');
         size_t len = e ? (size_t)(e - p) : strlen(p);
-        if (len > 5 && strncmp(p, "port=", 5) == 0) {
+        if (len >= 5 && strncmp(p, "port=", 5) == 0) {
             char tmp[16];
             if (len - 5 >= sizeof tmp) return false;
             memcpy(tmp, p + 5, len - 5);
@@ -153,15 +153,14 @@ static bool parse_port(const char* options) {
 }
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
-    g_loglevel = hp::parse_log_level(options);
-    hp::g_log_level = g_loglevel;
+    hp::g_log_level = hp::parse_log_level(options);
     if (!parse_port(options)) {
-        fprintf(stderr, "instruction_hooks: invalid port in options '%s'\n", options);
+        fprintf(stderr, "instruction-hooks: invalid port in options '%s'\n", options);
         return JNI_ERR;
     }
 
     if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK) {
-        fprintf(stderr, "instruction_hooks: GetEnv failed\n");
+        fprintf(stderr, "instruction-hooks: GetEnv failed\n");
         return JNI_ERR;
     }
 
@@ -173,7 +172,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
                           {JVMTI_EVENT_VM_INIT, JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
         return JNI_ERR;
 
-    HP_INFO("instruction_hooks agent loaded (port=%d)", g_port);
+    HP_INFO("instruction-hooks agent loaded (port=%d)", g_port);
     return JNI_OK;
 }
 

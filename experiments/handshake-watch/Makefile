@@ -1,33 +1,32 @@
 include ../../common.mk
 
-TARGET = libhandshake_watch.$(LIB_EXT)
+BUILD_DIR = build
 
-# JFR must not dump a hotspot-pid-*.jfr recording into the repo cwd — route its
-# repository and the recording file into a unique scratch dir per invocation.
-HP_TMP := $(call HP_TMP_ROOT,handshake-watch)
-JFR_REPO := $(HP_TMP).jfrrepo
-JFR_FLAGS = -XX:FlightRecorderOptions=repository=$(JFR_REPO) \
-            -XX:StartFlightRecording=duration=3s,filename=$(JFR_REPO)/rec.jfr
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
-all: $(TARGET) HandshakeDemo.class
+TARGET = $(BUILD_DIR)/libhandshake_watch.$(LIB_EXT)
+DEMO_CLASS = $(BUILD_DIR)/HandshakeDemo.class
 
-$(TARGET): handshake_watch.cpp slots.h $(HOTPATCH_H)
+all: $(TARGET) $(DEMO_CLASS)
+
+$(TARGET): handshake_watch.cpp slots.h $(HOTPATCH_H) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ handshake_watch.cpp
 	@echo "Built: $@"
 
-HandshakeDemo.class: HandshakeDemo.java
-	javac $(JAVAC_FLAGS) HandshakeDemo.java
+$(DEMO_CLASS): HandshakeDemo.java | $(BUILD_DIR)
+	javac $(JAVAC_FLAGS) -d $(BUILD_DIR) HandshakeDemo.java
 
 test: check
 
-check: $(TARGET) HandshakeDemo.class
-	@mkdir -p $(JFR_REPO)
-	@set -o pipefail; out=$$(java $(JFR_FLAGS) \
-	     -agentpath:$(CURDIR)/$(TARGET) \
-	     -cp . HandshakeDemo 2>&1); rc=$$?; \
+# HandshakeDemo forces one deoptimization handshake (class-hierarchy change),
+# so at least one all-threads handshake must be counted — no JFR needed.
+check: $(TARGET) $(DEMO_CLASS)
+	@set -o pipefail; out=$$(java -agentpath:$(CURDIR)/$(TARGET) \
+	     -cp $(BUILD_DIR) HandshakeDemo 2>&1); rc=$$?; \
 	printf '%s\n' "$$out"; \
 	printf '%s\n' "$$out" | grep -q 'handshake-watch: patched VM_HandshakeAllThreads::doit' \
-	  && printf '%s\n' "$$out" | grep -qE '\[handshake-watch\] [0-9]+ all-threads handshakes' \
+	  && printf '%s\n' "$$out" | grep -qE '\[handshake-watch\] [1-9][0-9]* all-threads handshakes' \
 	  && printf '%s\n' "$$out" | grep -q 'handshake-watch: patches reverted' \
 	  && printf '%s\n' "$$out" | grep -q 'HandshakeDemo done' \
 	  && [ $$rc -eq 0 ] \
@@ -35,5 +34,6 @@ check: $(TARGET) HandshakeDemo.class
 	  || { echo "FAIL: handshake-watch"; exit 1; }
 
 clean:
-	rm -f $(TARGET) HandshakeDemo.class
+	rm -rf $(BUILD_DIR)
 
+.PHONY: all test check clean

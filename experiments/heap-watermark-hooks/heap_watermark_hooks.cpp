@@ -7,6 +7,16 @@
  *   • fullGcFirst — whether to run a full GC and re-check before calling back
  *   • cooldown    — minimum seconds between consecutive firings
  *
+ * Data flow:
+ *   VMThread  : GC op ::doit_epilogue (vtable-patched, 28 op classes across
+ *               G1/Serial/Parallel/ZGC/Shenandoah) → read used()/capacity()
+ *               → post_gc_snapshot() into a seq-locked single-slot mailbox
+ *   worker    : worker_main() wakes → dispatch_snapshot() → Java
+ *               HeapWatermark.checkWatermarks → [fullGcFirst: JVM_GC + re-check]
+ *               → HeapWatermark.fire → user callback
+ *   shutdown  : do_cleanup() (VMDeath / Agent_OnUnload) stops the worker
+ *               (bounded wait) and reverts every vtable patch
+ *
  * Hook: VM_GC_Operation::doit_epilogue() — fires on the VMThread after every GC;
  *       heap state is stable and the Heap_lock is still held.  The VMThread
  *       hook does NO Java work (AGENTS.md rule 8): it only reads the heap
@@ -27,8 +37,9 @@
  *   HeapWatermark.onHeapAbove(0.9).doFullGcFirst().cooldown(30)
  *       .call((pct, used, cap) -> log("heap " + pct + "% used"));
  *
- * The agent auto-appends heap-watermark-hooks-api.jar to the boot class path
- * so HeapWatermark is always accessible regardless of application class loader.
+ * The agent auto-appends heap-watermark-hooks-api.jar (looked up next to the
+ * agent library) to the boot class path so HeapWatermark is always accessible
+ * regardless of application class loader.
  *
  * Category: 🛠 Useful
  */
@@ -58,18 +69,21 @@ using heap_size_fn_t = size_t (*)(const void* heap);
 static int g_slot_used = -1;
 static int g_slot_capacity = -1;
 
-// ── VM_GC_Operation object layout ───────────────────────────────────────────
-struct VMGCOpView {
-    void* vtable;
-    void* calling_thread;
-    uint32_t gc_count_before;
-    uint32_t full_gc_count_before;
-    bool full;
-    bool prologue_succeeded;
-    bool is_shutting_down;
-    uint8_t _pad;
-    int32_t gc_cause;
-};
+// ── "was this GC already a full collection?" ─────────────────────────────────
+// fullGcFirst skips its extra JVM_GC when the GC that triggered the check was
+// itself a full collection.  VM_GC_Operation::_full is not in gHotSpotVMStructs
+// (AGENTS.md rule 5 forbids hard-coding its offset), and the ZGC/Shenandoah ops
+// are not VM_GC_Operations at all — so identify full collections by the
+// operation object's vptr instead.  fullGcFirst is G1-only (see
+// dispatch_snapshot), so only G1's full-collection ops matter.
+static void** g_full_gc_op_vptrs[2] = {}; // VM_G1CollectFull, VM_GC_HeapInspection
+
+static bool is_full_gc_op(const void* op) {
+    void** vptr = *(void** const*)op;
+    for (void** full : g_full_gc_op_vptrs)
+        if (full && vptr == full) return true;
+    return false;
+}
 
 // ── orig-group identifiers ────────────────────────────────────────────────────
 // Each group shares one original doit_epilogue implementation.
@@ -137,10 +151,8 @@ static hp::VtablePatch<doit_epilogue_fn_t> g_patches[N_TARGETS];
 static doit_epilogue_fn_t g_orig[N_GROUPS] = {};
 static void** g_heap_ptr = nullptr;
 static JavaVM* g_jvm = nullptr;
-// Vtable pointer of G1CollectedHeap; set at load time.
-// fullGcFirst is only safe under G1 — Serial/Parallel compact synchronously
-// and their compactor crashes if JVM_GC is called from inside doit_epilogue
-// while the allocating thread is still running.
+// vptr of G1CollectedHeap, resolved at load time: fullGcFirst only runs its
+// extra GC when the live heap is a G1 heap (see dispatch_snapshot).
 static void** g_g1_heap_vtable = nullptr;
 
 using system_gc_fn_t = void (*)();
@@ -250,7 +262,9 @@ struct JIntArrayGuard {
         if (elems) env->ReleaseIntArrayElements(arr, elems, JNI_ABORT);
         if (arr) env->DeleteLocalRef(arr);
     }
-    jint len() const { return arr ? env->GetArrayLength(arr) : 0; }
+    JIntArrayGuard(const JIntArrayGuard&) = delete; // owns a local ref + pinned elements
+    JIntArrayGuard& operator=(const JIntArrayGuard&) = delete;
+    jint len() const { return elems ? env->GetArrayLength(arr) : 0; }
     jint operator[](int i) const { return elems[i]; }
     bool valid() const { return elems != nullptr; }
 };
@@ -341,115 +355,125 @@ static void do_hook_logic(void* self) {
     size_t used, cap;
     if (!read_heap_usage(&pct, &used, &cap)) return;
 
-    const VMGCOpView* op = (const VMGCOpView*)self;
+    const bool full = is_full_gc_op(self);
     HP_DBG("heap-watermark-hooks: post-GC %.1f%% used (%zu/%zu MB)%s", pct, used >> 20, cap >> 20,
-           op->full ? " [full GC]" : "");
+           full ? " [full GC]" : "");
 
-    post_gc_snapshot(pct, used, cap, op->full);
+    post_gc_snapshot(pct, used, cap, full);
 }
 
 // ── worker-side dispatch (dedicated attached Java thread) ────────────────────
 // All JNI upcalls happen here — safe to allocate Java objects, call JVM_GC,
 // and run arbitrary user callbacks.
-static void dispatch_snapshot(JNIEnv* env, double pct, size_t used, size_t cap, bool gc_was_full) {
-    if (!ensure_jni(env)) return;
 
-    // Ask Java which hook IDs are above threshold and past their cooldown
-    jintArray triggered_arr =
-        (jintArray)env->CallStaticObjectMethod(g_hw_class, g_check_mid, (jdouble)pct);
+struct HeapUsage {
+    double pct;
+    size_t used;
+    size_t cap;
+};
+
+// HeapWatermark.checkWatermarks(pct): IDs of hooks above threshold and past
+// their cooldown.  Returns an invalid guard if the call threw.
+static JIntArrayGuard check_watermarks(JNIEnv* env, double pct) {
+    jintArray arr = (jintArray)env->CallStaticObjectMethod(g_hw_class, g_check_mid, (jdouble)pct);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        return;
+        return JIntArrayGuard(env, nullptr);
     }
-    JIntArrayGuard triggered(env, triggered_arr);
-    if (!triggered.valid() || triggered.len() == 0) return;
+    return JIntArrayGuard(env, arr);
+}
+
+static bool hook_wants_full_gc(JNIEnv* env, jint hook_id) {
+    bool wants = env->CallStaticBooleanMethod(g_hw_class, g_wants_mid, hook_id);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return wants;
+}
+
+static bool heap_is_g1() {
+    void* heap = g_heap_ptr ? *g_heap_ptr : nullptr;
+    void** heap_vptr = heap ? *(void***)heap : nullptr;
+    return g_g1_heap_vtable && heap_vptr == g_g1_heap_vtable;
+}
+
+// fullGcFirst: run a full GC and re-check whether `hook_id` is still above its
+// threshold.  Returns false if the hook should NOT fire (heap dropped below the
+// threshold, or re-reading the heap failed); on true, *usage holds the numbers
+// to report (refreshed if the extra GC ran).
+//
+// The extra GC is skipped (hook fires with the original numbers) when:
+//   - the triggering GC was already a full collection,
+//   - JVM_GC could not be resolved,
+//   - the heap is >= 92 % full (a second GC is unlikely to help and risks OOM),
+//   - the collector is not G1: Serial/Parallel compact so aggressively that the
+//     re-check would almost always drop below the threshold, silently changing
+//     the documented fire semantics,
+//   - another thread is already driving a fullGcFirst GC.
+static bool confirm_after_full_gc(JNIEnv* env, jint hook_id, bool gc_was_full, HeapUsage* usage) {
+    if (gc_was_full || !g_system_gc || usage->pct >= 92.0) return true;
+    if (!heap_is_g1()) {
+        HP_DBG("heap-watermark-hooks: hook %d: fullGcFirst skipped — not G1", (int)hook_id);
+        return true;
+    }
+    bool expected = false;
+    if (!g_in_full_gc.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
+        HP_DBG("heap-watermark-hooks: hook %d: full GC already in progress, skipping",
+               (int)hook_id);
+        return true;
+    }
+    HP_INFO("heap-watermark-hooks: hook %d: full GC before fire (%.1f%% used)", (int)hook_id,
+            usage->pct);
+    g_system_gc(); // its doit_epilogue sees g_in_full_gc and posts nothing
+    g_in_full_gc.store(false, std::memory_order_seq_cst);
+
+    HeapUsage after;
+    if (!read_heap_usage(&after.pct, &after.used, &after.cap)) return false;
+    HP_INFO("heap-watermark-hooks: hook %d: after full GC %.1f%% used", (int)hook_id, after.pct);
+
+    JIntArrayGuard still_triggered = check_watermarks(env, after.pct);
+    for (jint j = 0; j < still_triggered.len(); j++) {
+        if (still_triggered[j] == hook_id) {
+            *usage = after;
+            return true;
+        }
+    }
+    HP_INFO("heap-watermark-hooks: hook %d: back below threshold after full GC — skipped",
+            (int)hook_id);
+    return false;
+}
+
+static void fire_hook(JNIEnv* env, jint hook_id, const HeapUsage& u) {
+    HP_INFO("heap-watermark-hooks: firing hook %d at %.1f%% used (%zu/%zu MB)", (int)hook_id, u.pct,
+            u.used >> 20, u.cap >> 20);
+    g_fire_count.fetch_add(1, std::memory_order_relaxed);
+    env->CallStaticVoidMethod(g_hw_class, g_fire_mid, hook_id, (jdouble)u.pct, (jlong)u.used,
+                              (jlong)u.cap);
+    if (env->ExceptionCheck()) {
+        // HeapWatermark.fire() already catches listener Throwables; this is the
+        // second containment layer for anything that still escapes.
+        HP_ERR("heap-watermark-hooks: hook %d threw — exception cleared", (int)hook_id);
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+}
+
+// Processes one post-GC snapshot: ask Java which hooks are due, optionally
+// confirm each with a full GC, then fire it.
+static void dispatch_snapshot(JNIEnv* env, const HeapUsage& snapshot, bool gc_was_full) {
+    if (!ensure_jni(env)) return;
+
+    JIntArrayGuard triggered = check_watermarks(env, snapshot.pct);
+    if (!triggered.valid()) return;
 
     for (jint i = 0; i < triggered.len(); i++) {
         jint hook_id = triggered[i];
-
-        double fire_pct = pct;
-        size_t fire_used = used;
-        size_t fire_cap = cap;
-
-        // fullGcFirst: trigger a full GC, then re-check.
-        // Only if heap is not dangerously full (>= 92%) — at that point a
-        // second GC is unlikely to free enough to matter and risks OOM-crash.
-        bool wants_full = env->CallStaticBooleanMethod(g_hw_class, g_wants_mid, hook_id);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            wants_full = false;
-        }
-
-        if (wants_full && !gc_was_full && g_system_gc && fire_pct < 92.0) {
-            // fullGcFirst stays G1-only by design: Serial/Parallel compact the
-            // heap so aggressively that the post-GC re-check would almost
-            // always drop below the threshold, which would silently change the
-            // documented fire semantics of the original agent under those
-            // collectors. Detect active GC via heap vptr.
-            void* heap = g_heap_ptr ? *g_heap_ptr : nullptr;
-            void** heap_vptr = heap ? *(void***)heap : nullptr;
-            bool is_g1 = g_g1_heap_vtable && heap_vptr == g_g1_heap_vtable;
-            if (!is_g1) {
-                HP_DBG("heap-watermark-hooks: hook %d: fullGcFirst skipped — not G1", (int)hook_id);
-                goto fire_hook;
-            }
-            HP_INFO("heap-watermark-hooks: hook %d: full GC before fire (%.1f%% used)",
-                    (int)hook_id, fire_pct);
-
-            bool expected = false;
-            bool did_gc =
-                g_in_full_gc.compare_exchange_strong(expected, true, std::memory_order_seq_cst);
-            if (did_gc) {
-                g_system_gc();
-                g_in_full_gc.store(false, std::memory_order_seq_cst);
-            } else {
-                HP_DBG("heap-watermark-hooks: hook %d: full GC already in progress, skipping",
-                       (int)hook_id);
-            }
-
-            if (did_gc) {
-                double pct2;
-                size_t u2, c2;
-                if (!read_heap_usage(&pct2, &u2, &c2)) continue;
-                HP_INFO("heap-watermark-hooks: hook %d: after full GC %.1f%% used", (int)hook_id,
-                        pct2);
-
-                jintArray re_arr =
-                    (jintArray)env->CallStaticObjectMethod(g_hw_class, g_check_mid, (jdouble)pct2);
-                if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
-                    continue;
-                }
-                JIntArrayGuard re(env, re_arr);
-                bool still = false;
-                for (jint j = 0; j < re.len(); j++) {
-                    if (re[j] == hook_id) {
-                        still = true;
-                        break;
-                    }
-                }
-                if (!still) {
-                    HP_INFO("heap-watermark-hooks: hook %d: back below threshold after full GC — "
-                            "skipped",
-                            (int)hook_id);
-                    continue;
-                }
-                fire_pct = pct2;
-                fire_used = u2;
-                fire_cap = c2;
-            }
-        }
-    fire_hook:
-        HP_INFO("heap-watermark-hooks: firing hook %d at %.1f%% used (%zu/%zu MB)", (int)hook_id,
-                fire_pct, fire_used >> 20, fire_cap >> 20);
-        g_fire_count.fetch_add(1, std::memory_order_relaxed);
-        env->CallStaticVoidMethod(g_hw_class, g_fire_mid, hook_id, (jdouble)fire_pct,
-                                  (jlong)fire_used, (jlong)fire_cap);
-        if (env->ExceptionCheck()) {
-            HP_ERR("heap-watermark-hooks: hook %d threw — exception cleared", (int)hook_id);
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-        }
+        HeapUsage usage = snapshot;
+        if (hook_wants_full_gc(env, hook_id) &&
+            !confirm_after_full_gc(env, hook_id, gc_was_full, &usage))
+            continue;
+        fire_hook(env, hook_id, usage);
     }
 }
 
@@ -478,22 +502,17 @@ static void* worker_main(void* /*arg*/) {
 
         // Read the latest snapshot (seal the payload against torn reads)
         uint64_t s;
-        double pct;
-        size_t used, cap;
-        bool full;
         do {
             s = g_snap_seq.load(std::memory_order_acquire);
         } while (s & 1); // writer mid-publish: spin a few ns
-        pct = g_snap_pct;
-        used = g_snap_used;
-        cap = g_snap_cap;
-        full = g_snap_full;
-        uint64_t s2 = g_snap_seq.load(std::memory_order_acquire);
-        if (s != s2) continue; // torn read — a newer snapshot is on the way anyway
+        HeapUsage snap{g_snap_pct, g_snap_used, g_snap_cap};
+        bool full = g_snap_full;
+        if (s != g_snap_seq.load(std::memory_order_acquire))
+            continue; // torn read — a newer snapshot is on the way anyway
         if (s == seen || s == 0) continue;
         seen = s;
 
-        dispatch_snapshot(env, pct, used, cap, full);
+        dispatch_snapshot(env, snap, full);
     }
 
     g_jvm->DetachCurrentThread();
@@ -584,7 +603,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     hp::g_log_level = hp::parse_log_level(options);
     g_jvm = vm;
 
-    // Add API jar to bootstrap class loader before any Java code runs
+    // Add the API jar (built next to the agent library, in build/) to the
+    // bootstrap class loader before any Java code runs.
     jvmtiEnv* jvmti = nullptr;
     if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) == JNI_OK && jvmti) {
         std::string jar = agent_dir() + "/heap-watermark-hooks-api.jar";
@@ -641,9 +661,13 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return 1;
     }
 
-    // Resolve G1CollectedHeap vtable for runtime GC detection (fullGcFirst safety check)
-    void* g1_vtv = hp::find_symbol("libjvm", hp::syms::g1_collected_heap_vtable);
-    if (g1_vtv) g_g1_heap_vtable = (void**)((uintptr_t)g1_vtv + 16); // skip offset-to-top + RTTI
+    // vptrs used by the fullGcFirst gating (heap_is_g1 / is_full_gc_op).
+    if (void* v = hp::find_symbol("libjvm", hp::syms::g1_collected_heap_vtable))
+        g_g1_heap_vtable = hp::detail::vptr_base_of(v);
+    if (void* v = hp::find_symbol("libjvm", HP_VTABLE(VM_G1CollectFull), true))
+        g_full_gc_op_vptrs[0] = hp::detail::vptr_base_of(v);
+    if (void* v = hp::find_symbol("libjvm", HP_VTABLE(VM_GC_HeapInspection), true))
+        g_full_gc_op_vptrs[1] = hp::detail::vptr_base_of(v);
 
     HP_INFO("heap-watermark-hooks: patched %d/%d vtables; fullGcFirst %s", applied, N_TARGETS,
             g_g1_heap_vtable ? "enabled (G1 detected)" : "disabled (G1 vtable not found)");

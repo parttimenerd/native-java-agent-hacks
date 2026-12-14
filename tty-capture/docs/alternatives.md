@@ -16,7 +16,7 @@ flags all write through `tty`:
 | Flag | What it emits |
 |------|--------------|
 | `-XX:+PrintCompilation` | One line per compiled method (tier, size, name) |
-| `-XX:+PrintDeoptimizationDetails` | Deoptimisation events with reason codes |
+| `-XX:+PrintDeoptimizationDetails` | Deoptimisation details (debug JVM builds only) |
 | `-XX:+PrintInlining` | Inlining decisions inside compiled methods |
 | `-XX:+PrintNMethods` | Compiled-method summaries |
 | `-XX:+PrintTieredEvents` | Tiered-compilation state transitions |
@@ -55,7 +55,7 @@ java \
 | Compression | None | ~4× |
 | Suppress stderr duplicate | `-XX:-DisplayVMOutput` (vendor-specific) | `skip_original_write` option |
 | Dynamic attach (running JVM) | No | Yes (`jcmd JVMTI.agent_load`) |
-| Captures `-Xlog:*::tty` | Yes | Yes |
+| Captures `-Xlog` stdout/stderr output | No | Yes, with `capture_ul` |
 | Available since | JDK 6 | Any version with matching vtable |
 
 > **Bottom line**: if you only need a plain-text file of `tty` output and
@@ -103,9 +103,9 @@ The `jdk.Compilation` event includes method name, compilation level, and
 duration.  It does **not** include free-form diagnostic text (deopt reasons,
 inlining decisions, etc.).
 
-The JFR variant of this project (`libtty_hijack_jfr`) bridges both worlds:
-it captures the raw `tty` text **and** emits each write as a custom JFR event
-(`me.bechberger.TtyLog`), so you can correlate JIT compilation events with
+The JFR variant of this project (`libtty_jfr`) bridges both worlds:
+it captures the raw `tty` text **and** emits it as custom JFR events
+(`me.bechberger.TtyLog`, one per line), so you can correlate JIT compilation events with
 GC events and application traces in a single `.jfr` file.
 
 **Comparison with tty-compressor**
@@ -154,30 +154,22 @@ Useful during development when you know exactly which method you care about.
 
 ---
 
-## Routing Unified Logging output through tty
+## Unified Logging (`-Xlog`) output
 
-`-Xlog` destinations include `stdout`, `stderr`, and `file=<path>` — but also
-**`tty`**, which routes the UL output through the `defaultStream` and is
-therefore captured by tty-compressor:
+`-Xlog` destinations are `stdout`, `stderr` and `file=<path>` — there is **no**
+`tty` destination (`-Xlog:gc::tty` is rejected; `-Xlog:gc:tty` writes a file
+named `tty`). UL output therefore never reaches the tty stream. The
+tty-capture agents can hook the UL stdout/stderr outputs directly:
 
 ```bash
-# GC logs → tty → captured by agent
-java -agentpath:.../libtty_compressor.dylib \
-     -XX:+PrintCompilation \
-     "-Xlog:gc*::tty" \
+# PrintCompilation (tty) + GC log (UL stdout) in one gzip file
+java -agentpath:/path/to/libtty_compressor.so=capture_ul \
+     -XX:+PrintCompilation -Xlog:gc \
      -jar app.jar
 ```
 
-```bash
-# GC logs → stdout → NOT captured by agent
-java -agentpath:.../libtty_compressor.dylib \
-     -XX:+PrintCompilation \
-     "-Xlog:gc::stdout" \
-     -jar app.jar
-```
-
-This makes tty-compressor a general capture mechanism for any JVM diagnostic
-output, not just `-XX:+PrintCompilation`.
+If you only need the GC log in a file, `-Xlog:gc:file=gc.log` (with
+`::filecount=...,filesize=...` rotation) is simpler.
 
 ---
 
@@ -194,7 +186,7 @@ Need compression?
         │   ├── Yes → -XX:+LogVMOutput -XX:LogFile=<path>
         │   └── No → shell redirect:  java ... 2>jit.log
         └── Want structured events (JMC/JFR toolchain)?
-            └── Yes → -XX:StartFlightRecording  (+ tty_hijack_jfr for full text)
+            └── Yes → -XX:StartFlightRecording  (+ tty_jfr for full text)
 ```
 
 ---
@@ -203,8 +195,8 @@ Need compression?
 
 | Approach | tty captured | GC (UL) captured | Compressed | Agent | Diag flags |
 |---|:---:|:---:|:---:|:---:|:---:|
-| **tty-compressor** (this project) | ✓ | via `::tty` | gzip | yes | no |
-| `-XX:+LogVMOutput -XX:LogFile` | ✓ | via `::tty` | no | no | yes |
+| **tty-compressor** (this project) | ✓ | with `capture_ul` | gzip | yes | no |
+| `-XX:+LogVMOutput -XX:LogFile` | ✓ | no | no | no | yes |
 | `-XX:+LogCompilation -XX:LogFile` | partial (XML) | no | no | no | yes |
 | JFR `jdk.Compilation` | no (structured only) | all JFR | binary | no | no |
 | Shell `2>&1 \| gzip` | ✓ | via stderr | gzip | no | no |

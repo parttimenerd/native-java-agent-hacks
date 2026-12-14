@@ -9,8 +9,8 @@ import java.util.List;
  * hidden classes, pushing usage past the (deliberately small) -XX:MetaspaceSize
  * initial threshold so MetaspaceGC::compute_new_size() raises the high-water
  * mark -> GROW decisions. Phase 2 releases the classes and forces GCs, after
- * which compute_new_size() runs again (steady, or shrink if a shrink was
- * externally requested via jcmd GC.class_stats).
+ * which compute_new_size() runs again (steady, or shrink once the JVM's own
+ * _shrink_factor damping has ramped up over repeated over-capacity GCs).
  *
  * Run with a low -XX:MetaspaceSize (e.g. 8m) so growth actually triggers.
  * Prints "MetaspaceGswDemo done" on completion; the agent prints its decision

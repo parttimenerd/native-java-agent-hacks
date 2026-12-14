@@ -5,16 +5,34 @@ on:
     branches: [ main, master ]
   pull_request:
     branches: [ main, master ]
+  workflow_dispatch:
 
+# Every agent is built, `make check`-ed and pytest-ed on both supported
+# platforms and both supported JDKs (25 + latest). The release agents are additionally
+# packaged exactly as the nightly release ships them (and load-tested).
 jobs:
-  # ── macOS aarch64 — primary platform, full suite ──────────────────────────
-  macos-arm64:
-    runs-on: macos-latest
+  # Supported JDKs = 25 (LTS) + the most recent GA feature release, resolved at
+  # run time so CI moves to a new JDK the day it ships.
+  jdks:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - id: resolve
+        run: |
+          latest=$(curl -fsSL https://api.adoptium.net/v3/info/available_releases | jq .most_recent_feature_release)
+          echo "latest GA JDK: $latest"
+          echo "matrix=$(jq -cn --arg l "$latest" '["25", $l] | unique')" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: jdks
     strategy:
       fail-fast: false
       matrix:
-        jdk: ['21', '25']
-    name: macOS aarch64 / JDK ${{ matrix.jdk }}
+        os: [macos-latest, ubuntu-latest]
+        jdk: ${{ fromJSON(needs.jdks.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os == 'macos-latest' && 'macOS aarch64' || 'Linux x86_64' }} / JDK ${{ matrix.jdk }}
 
     steps:
       - uses: actions/checkout@v4
@@ -25,60 +43,54 @@ jobs:
           java-version: ${{ matrix.jdk }}
           distribution: 'sapmachine'
 
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y clang binutils cmake zlib1g-dev libzstd-dev zstd
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install zstd
+
       - name: Build all agents
         run: make -j4 all
 
-      - name: Run make check (all agents)
+      - name: make check (all agents)
         run: make check
 
       - name: Install pytest
         run: pip install pytest pytest-rerunfailures
 
-      - name: Run pytest harness
-        run: pytest tests/agents -v --reruns 2 --reruns-delay 5
+      - name: pytest (all agents)
+        run: python3 -m pytest tests/ -v --reruns 2 --reruns-delay 5
 
-      # clang-format / tidy only on JDK 25 (tool availability, not JDK-specific)
-      - name: Install clang-format / clang-tidy (LLVM 20)
-        if: matrix.jdk == '25'
-        run: pip install "clang-format==20.1.*" "clang-tidy==20.1.*"
+      - name: Package release agents (same as the nightly)
+        run: scripts/package-release.sh dist
+
+      - name: Upload packaged agents
+        uses: actions/upload-artifact@v4
+        with:
+          name: agents-${{ matrix.os }}-jdk${{ matrix.jdk }}
+          path: dist/
+          retention-days: 7
+
+  lint:
+    runs-on: macos-latest
+    name: clang-format / clang-tidy
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'sapmachine'
+
+      - name: Install LLVM 20 tools and zstd
+        run: |
+          pip install "clang-format==20.1.*" "clang-tidy==20.1.*"
+          brew install zstd
 
       - name: clang-format check
-        if: matrix.jdk == '25'
         run: make format-check
 
-      - name: clang-tidy (needs hotpatch built above for doctest headers)
-        if: matrix.jdk == '25'
-        run: make tidy
-
-  # ── Linux amd64 — cross-platform validation ───────────────────────────────
-  linux-x64:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        jdk: ['21', '25']
-    name: Linux x86_64 / JDK ${{ matrix.jdk }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK ${{ matrix.jdk }}
-        uses: actions/setup-java@v4
-        with:
-          java-version: ${{ matrix.jdk }}
-          distribution: 'sapmachine'
-
-      - name: Install g++ and binutils
-        run: sudo apt-get install -y g++ binutils
-
-      - name: Build all agents
-        run: make -j4 all
-
-      - name: Run make check (all agents)
-        run: make check
-
-      - name: Install pytest
-        run: pip install pytest pytest-rerunfailures
-
-      - name: Run pytest harness
-        run: pytest tests/agents -v --reruns 2 --reruns-delay 5
+      - name: clang-tidy (needs hotpatch built for doctest headers)
+        run: make -C hotpatch all && make tidy

@@ -141,8 +141,8 @@ namespace hp {
 // Per-translation-unit log level.  Set via hp::g_log_level = N or parse_log_level().
 static int g_log_level = 1; // 0=errors 1=info 2=debug
 
-// While true, find_symbol() stays silent about not-found misses (probe mode).
-// Set/restored by find_symbol_quiet(); single-threaded use only.
+// While true, find_local_symbol() stays silent about not-found misses.
+// Used by legacy quiet wrappers in single-threaded startup paths.
 static bool g_find_symbol_quiet = false;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -166,10 +166,32 @@ constexpr bool is_itanium_mangled(const char* s) {
 }
 } // namespace detail
 
-/// Name an Itanium-mangled symbol literal, e.g.:
-///   HP_MANGLE(vm_pause_remark_vtable, "__ZTV18VM_G1PauseRemark"); // vtable for VM_G1PauseRemark
+// Typed wrapper for Itanium-mangled symbols.
+// Validation happens when resolving through find_symbol(..., MangledSymbol, ...).
+struct MangledSymbol {
+    const char* literal;
+
+    constexpr operator const char*() const { return literal; }
+};
+
+inline constexpr MangledSymbol mangle(const char* literal) {
+    return MangledSymbol{literal};
+}
+
+// Typed wrapper for class-name-based vtable symbols.
+// Resolved at lookup time via make_vtable_sym("ClassName").
+struct VtableSymbol {
+    const char* class_name;
+};
+
+inline constexpr VtableSymbol vtable_symbol(const char* class_name) {
+    return VtableSymbol{class_name};
+}
+
+// Compatibility macro for existing call sites.
+// New code may use: inline constexpr hp::MangledSymbol sym = hp::mangle("__Z...");
 #define HP_MANGLE(ident, literal)                                                                  \
-    inline constexpr const char* ident = literal;                                                  \
+    inline constexpr hp::MangledSymbol ident = hp::mangle(literal);                                \
     static_assert(hp::detail::is_itanium_mangled(literal),                                         \
                   #ident " must be an Itanium-mangled symbol (_Z.../__Z...)")
 
@@ -438,11 +460,14 @@ inline bool is_readable(const void* addr) {
 // patch; instructions beyond 15 bytes don't exist in real code.
 //
 // Returns the total decoded length, or 0 if decoding fails.
+// If `rip_disp_off` is non-null it receives the byte offset of a RIP-relative
+// disp32 inside the instruction (ModRM mod=00 rm=101), or -1 if there is none.
 
 #if defined(__x86_64__)
 namespace x86 {
 
-inline int insn_len(const uint8_t* p, int remaining) {
+inline int insn_len(const uint8_t* p, int remaining, int* rip_disp_off = nullptr) {
+    if (rip_disp_off) *rip_disp_off = -1;
     if (remaining <= 0) return 0;
     int off = 0;
 
@@ -503,6 +528,7 @@ inline int insn_len(const uint8_t* p, int remaining) {
                 }
             }
             if (mod == 0 && rm == 5) {
+                if (rip_disp_off) *rip_disp_off = off;
                 sz += 4;
                 off += 4; // RIP-relative disp32
             } else if (mod == 1) {
@@ -824,99 +850,99 @@ inline int insn_boundary(const uint8_t* p, int min_bytes, int max_bytes = 32) {
     return pos;
 }
 
-// Copy `len` bytes from `src` (at address `src_addr`) to `dst` (at address
-// `dst_addr`), patching PC-relative offsets so they still reach the same
-// targets.  Handles: near call/jmp (E8/E9 rel32), short jmp (EB rel8 →
-// expanded to E9 rel32), short Jcc (70-7F → 0F 8x rel32), near Jcc (0F 80-8F
-// rel32), and copies all other instructions verbatim.
-// Returns bytes written to dst (may be > len due to expansion).
-// Returns -1 if relocation fails (distance overflow or dst_cap exceeded).
+// Copy the `len` bytes of whole instructions at `src` (originally located at
+// `src_addr`) to `dst` (which will execute at `dst_addr`), rewriting every
+// PC-relative operand so it still reaches the same absolute target.
+//
+// The bounce page is mmap'd wherever the kernel likes, which is usually far
+// more than ±2 GiB from libjvm, so a rel32 that no longer fits is rewritten to
+// an absolute form:
+//   call rel32 → call [rip+2]; jmp +8; .quad target          (16 bytes)
+//   jmp  rel32 / jmp rel8 → jmp [rip+0]; .quad target         (14 bytes)
+//   jcc  rel8/rel32 → j!cc +14; jmp [rip+0]; .quad target     (16 bytes)
+// RIP-relative memory operands (e.g. `mov rax, [rip+x]`) are re-based when the
+// new displacement fits in 32 bits; otherwise relocation fails, because such
+// an instruction cannot be expressed at the new address.
+//
+// Returns bytes written to dst, or -1 on any failure (undecodable
+// instruction, unrelocatable RIP-relative operand, or dst_cap exceeded).
 inline int relocate_insns(const uint8_t* src, uintptr_t src_addr, uint8_t* dst, uintptr_t dst_addr,
                           int len, int dst_cap) {
+    auto fits_rel32 = [](int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; };
+    auto put32 = [](uint8_t* at, int32_t v) { memcpy(at, &v, 4); };
+    auto put64 = [](uint8_t* at, uint64_t v) { memcpy(at, &v, 8); };
+
     int si = 0, di = 0;
     while (si < len) {
-        uint8_t opc = src[si];
-        // skip legacy prefixes (groups 1-4)
-        if (opc == 0xF0 || opc == 0xF2 || opc == 0xF3 || opc == 0x2E || opc == 0x36 ||
-            opc == 0x3E || opc == 0x26 || opc == 0x64 || opc == 0x65 || opc == 0x66 ||
-            opc == 0x67) {
-            if (di >= dst_cap) return -1;
-            dst[di++] = src[si++];
+        const uint8_t* in = src + si;
+        int rip_off = -1;
+        int ilen = insn_len(in, len - si, &rip_off);
+        if (ilen <= 0 || si + ilen > len) return -1;
+        const uintptr_t next_src = src_addr + si + ilen; // RIP after this insn
+
+        // Branches with a PC-relative target.  Only the unprefixed forms occur
+        // in compiler-generated prologues; prefixed variants fall through to
+        // the verbatim copy below only if they are not PC-relative.
+        uint8_t op = in[0];
+        bool is_call = op == 0xE8;
+        bool is_jmp32 = op == 0xE9, is_jmp8 = op == 0xEB;
+        bool is_jcc8 = op >= 0x70 && op <= 0x7F;
+        bool is_jcc32 = op == 0x0F && ilen == 6 && in[1] >= 0x80 && in[1] <= 0x8F;
+        if (is_call || is_jmp32 || is_jmp8 || is_jcc8 || is_jcc32) {
+            int64_t rel = (is_jmp8 || is_jcc8)
+                              ? (int8_t)in[1]
+                              : (int32_t)(in[ilen - 4] | in[ilen - 3] << 8 | in[ilen - 2] << 16 |
+                                          (uint32_t)in[ilen - 1] << 24);
+            uintptr_t target = next_src + rel;
+            uint8_t cc = is_jcc8 ? (op & 0x0F) : is_jcc32 ? (in[1] & 0x0F) : 0;
+
+            // Preferred: the rel32 form, if the target is still in range.
+            int near_len = is_call || is_jmp32 || is_jmp8 ? 5 : 6;
+            int64_t near_rel = (int64_t)target - (int64_t)(dst_addr + di + near_len);
+            if (fits_rel32(near_rel)) {
+                if (di + near_len > dst_cap) return -1;
+                if (is_call || is_jmp32 || is_jmp8) {
+                    dst[di] = is_call ? 0xE8 : 0xE9;
+                } else {
+                    dst[di] = 0x0F;
+                    dst[di + 1] = 0x80 | cc;
+                }
+                put32(dst + di + near_len - 4, (int32_t)near_rel);
+                di += near_len;
+            } else if (is_call) {
+                if (di + 16 > dst_cap) return -1;
+                const uint8_t seq[8] = {0xFF, 0x15, 0x02, 0, 0, 0, 0xEB, 0x08};
+                memcpy(dst + di, seq, 8); // call [rip+2]; jmp over the literal
+                put64(dst + di + 8, target);
+                di += 16;
+            } else if (is_jmp32 || is_jmp8) {
+                if (di + 14 > dst_cap) return -1;
+                const uint8_t seq[6] = {0xFF, 0x25, 0, 0, 0, 0}; // jmp [rip+0]
+                memcpy(dst + di, seq, 6);
+                put64(dst + di + 6, target);
+                di += 14;
+            } else { // conditional: skip the absolute jump when cc is false
+                if (di + 16 > dst_cap) return -1;
+                const uint8_t seq[8] = {(uint8_t)(0x70 | (cc ^ 1)), 14, 0xFF, 0x25, 0, 0, 0, 0};
+                memcpy(dst + di, seq, 8);
+                put64(dst + di + 8, target);
+                di += 16;
+            }
+            si += ilen;
             continue;
         }
-        // skip REX prefix
-        if ((opc & 0xF0) == 0x40) {
-            if (di >= dst_cap) return -1;
-            dst[di++] = src[si++];
-            continue;
+
+        // Everything else is copied verbatim, re-basing a RIP-relative disp32.
+        if (di + ilen > dst_cap) return -1;
+        memcpy(dst + di, in, ilen);
+        if (rip_off >= 0) {
+            int32_t disp;
+            memcpy(&disp, in + rip_off, 4);
+            uintptr_t target = next_src + disp;
+            int64_t new_disp = (int64_t)target - (int64_t)(dst_addr + di + ilen);
+            if (!fits_rel32(new_disp)) return -1;
+            put32(dst + di + rip_off, (int32_t)new_disp);
         }
-        // E8: near call rel32  E9: near jmp rel32
-        if ((opc == 0xE8 || opc == 0xE9) && si + 5 <= len && di + 5 <= dst_cap) {
-            int32_t rel;
-            memcpy(&rel, src + si + 1, 4);
-            uintptr_t target = src_addr + si + 5 + (uint32_t)rel;
-            uintptr_t new_rip = dst_addr + di + 5;
-            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
-            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
-            dst[di++] = opc;
-            int32_t nr = (int32_t)new_rel;
-            memcpy(dst + di, &nr, 4);
-            di += 4;
-            si += 5;
-            continue;
-        }
-        // EB: short jmp rel8 → E9 rel32
-        if (opc == 0xEB && si + 2 <= len && di + 5 <= dst_cap) {
-            int8_t rel8 = (int8_t)src[si + 1];
-            uintptr_t target = src_addr + si + 2 + rel8;
-            uintptr_t new_rip = dst_addr + di + 5;
-            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
-            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
-            dst[di++] = 0xE9;
-            int32_t nr = (int32_t)new_rel;
-            memcpy(dst + di, &nr, 4);
-            di += 4;
-            si += 2;
-            continue;
-        }
-        // 70-7F: short Jcc rel8 → 0F 8x rel32
-        if (opc >= 0x70 && opc <= 0x7F && si + 2 <= len && di + 6 <= dst_cap) {
-            int8_t rel8 = (int8_t)src[si + 1];
-            uintptr_t target = src_addr + si + 2 + rel8;
-            uintptr_t new_rip = dst_addr + di + 6;
-            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
-            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
-            dst[di++] = 0x0F;
-            dst[di++] = 0x80 | (opc & 0x0F);
-            int32_t nr = (int32_t)new_rel;
-            memcpy(dst + di, &nr, 4);
-            di += 4;
-            si += 2;
-            continue;
-        }
-        // 0F 80-8F: near Jcc rel32
-        if (opc == 0x0F && si + 1 < len && src[si + 1] >= 0x80 && src[si + 1] <= 0x8F &&
-            si + 6 <= len && di + 6 <= dst_cap) {
-            int32_t rel;
-            memcpy(&rel, src + si + 2, 4);
-            uintptr_t target = src_addr + si + 6 + (uint32_t)rel;
-            uintptr_t new_rip = dst_addr + di + 6;
-            int64_t new_rel = (int64_t)target - (int64_t)new_rip;
-            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return -1;
-            dst[di++] = 0x0F;
-            dst[di++] = src[si + 1];
-            int32_t nr = (int32_t)new_rel;
-            memcpy(dst + di, &nr, 4);
-            di += 4;
-            si += 6;
-            continue;
-        }
-        // All other instructions: copy verbatim (including RIP-relative memory
-        // refs — in practice function prologues use push/mov-to-frame patterns
-        // that don't reference arbitrary data via RIP, so this is acceptable).
-        int ilen = insn_len(src + si, len - si);
-        if (ilen <= 0 || di + ilen > dst_cap) return -1;
-        memcpy(dst + di, src + si, ilen);
         di += ilen;
         si += ilen;
     }
@@ -951,13 +977,28 @@ inline void clear_symbol_cache() {
  */
 /* find_symbol_quiet — probe for a symbol that may legitimately be absent
  * (e.g. dead-stripped vtables on some JDK builds).  Identical to
- * find_symbol but suppresses the ERR noise on an expected miss; the caller
- * must log the verdict itself.  Delegates by temporarily asking find_symbol
- * to stay quiet through g_find_symbol_quiet (set/restored around the call).
- * Only call from single-threaded contexts (Agent_OnLoad / VMInit). */
+ * find_symbol(..., quiet_not_found=true).
+ * Kept for compatibility with existing call sites. */
 inline void* find_symbol_quiet(const char* lib_substr, const char* sym_name);
+inline void* find_symbol(const char* lib_substr, const char* sym_name,
+                         bool quiet_not_found = false);
+inline void* find_symbol(const char* lib_substr, VtableSymbol sym, bool quiet_not_found = false);
 
-inline void* find_symbol(const char* lib_substr, const char* sym_name) {
+inline void* find_symbol(const char* lib_substr, MangledSymbol sym, bool quiet_not_found = false) {
+    if (!sym.literal) {
+        if (!quiet_not_found) HP_ERR("find_symbol: null MangledSymbol literal");
+        return nullptr;
+    }
+    if (!detail::is_itanium_mangled(sym.literal)) {
+        if (!quiet_not_found)
+            HP_ERR("find_symbol: '%s' is not an Itanium-mangled symbol (_Z.../__Z...)",
+                   sym.literal);
+        return nullptr;
+    }
+    return find_symbol(lib_substr, sym.literal, quiet_not_found);
+}
+
+inline void* find_symbol(const char* lib_substr, const char* sym_name, bool quiet_not_found) {
     if (!lib_substr || !sym_name) {
         HP_ERR("find_symbol: null argument (lib=%s sym=%s)", lib_substr ? lib_substr : "null",
                sym_name ? sym_name : "null");
@@ -1238,7 +1279,7 @@ found:;
     return result;
 
 not_found:
-    if (!g_find_symbol_quiet)
+    if (!quiet_not_found)
         HP_ERR("find_symbol: '%s' not found in images containing '%s'", sym_name, lib_substr);
     // Cache the miss so repeated lookups for an absent symbol are also fast.
     if (slot) {
@@ -1249,10 +1290,7 @@ not_found:
 }
 
 inline void* find_symbol_quiet(const char* lib_substr, const char* sym_name) {
-    g_find_symbol_quiet = true;
-    void* r = find_symbol(lib_substr, sym_name);
-    g_find_symbol_quiet = false;
-    return r;
+    return find_symbol(lib_substr, sym_name, true);
 }
 
 // (find_symbols_batch removed — find_symbol() caches results after first call)
@@ -2213,6 +2251,15 @@ inline std::string make_vtable_sym(const char* class_name) {
     return std::string(syms::vtable_prefix) + std::to_string(strlen(class_name)) + class_name;
 }
 
+inline void* find_symbol(const char* lib_substr, VtableSymbol sym, bool quiet_not_found) {
+    if (!sym.class_name) {
+        if (!quiet_not_found) HP_ERR("find_symbol: null VtableSymbol class_name");
+        return nullptr;
+    }
+    std::string vtable_sym = make_vtable_sym(sym.class_name);
+    return find_symbol(lib_substr, vtable_sym.c_str(), quiet_not_found);
+}
+
 // Forward declaration for the ASan query API — needed at file scope, not inside a function.
 // GCC defines __SANITIZE_ADDRESS__; clang uses __has_feature(address_sanitizer).
 // We cannot write both in a single #if because GCC does not define __has_feature
@@ -2966,10 +3013,12 @@ struct InstanceVtablePatch : detail::PatchBase {
         HP_DBG("InstanceVtablePatch::commit: obj=%p vptr → %p", obj, (void*)fake_vtable);
     }
 
-    void revert() {
+    bool revert() {
+        bool reverted = false;
         if (vptr_loc && orig_vtable) {
             detail::atomic_store_ptr(vptr_loc, orig_vtable);
             HP_DBG("InstanceVtablePatch::revert: vptr restored to %p", (void*)orig_vtable);
+            reverted = true;
         }
         if (vptr_loc_saved_) detail::registry_deactivate_by_slot(vptr_loc_saved_);
         vptr_loc = nullptr;
@@ -2978,6 +3027,7 @@ struct InstanceVtablePatch : detail::PatchBase {
         // orig_vtable intentionally NOT cleared — needed for saved_slot() and re-apply metadata
         // fake_vtable intentionally NOT freed here — freed in destructor, needed for re-apply
         // nslots_ intentionally NOT cleared — paired with preserved orig_vtable/fake_vtable state
+        return reverted;
     }
 
     // abandon() — dispose of this patch WITHOUT restoring the original vptr.
@@ -3249,12 +3299,21 @@ template <typename Fn> struct InlinePatch : detail::PatchBase {
 
         // Compute how many bytes we need to copy and restore.
         // On x86_64 we must cover a complete instruction boundary at >= 16 bytes
-        // (the full trampoline including NOP padding is 16 bytes).
-        // If the decode fails we fall back to 16 bytes and hope for the best.
+        // (the full trampoline including NOP padding is 16 bytes).  If the
+        // prologue cannot be decoded we refuse: overwriting 16 bytes that end
+        // mid-instruction would corrupt the function.
 #if defined(__x86_64__)
         {
             int boundary = detail::x86::insn_boundary((const uint8_t*)fn_, 16, 32);
-            saved_len_ = (boundary > 0 && boundary <= 32) ? boundary : 16;
+            if (boundary <= 0 || boundary > 32) {
+                HP_ERR("InlinePatch: cannot decode the prologue of '%s' @ %p — not patching", label,
+                       fn_);
+                munmap(bounce_, 4096);
+                bounce_ = nullptr;
+                fn_ = nullptr;
+                return false;
+            }
+            saved_len_ = boundary;
         }
         if (!make_text_writable(fn_, saved_len_)) {
             munmap(bounce_, 4096);
@@ -3779,6 +3838,8 @@ inline void log_patch_inventory() {
     hp::SlotSpec {                                                                                 \
         lib, #cls, #method, nullptr                                                                \
     }
+
+#define HP_VTABLE(cls) hp::vtable_symbol(#cls)
 
 // HP_SLOT_INHERITED(cls, method_cls, method) — scan the vtable of `cls` for a
 // slot whose implementation is inherited (not overridden) from `method_cls`.

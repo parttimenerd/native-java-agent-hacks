@@ -52,8 +52,8 @@ JDK 25) rather than assumed.
 ## HTTP control panel
 
 Loading the agent starts a small HTTP server on `127.0.0.1:<port>` (default
-`7655`, set with `=port=NNNN`; an invalid port makes agent load fail with
-`JNI_ERR`). It:
+`7655`, set with `=port=NNNN`; an invalid or empty port makes agent load fail
+with `JNI_ERR`; options combine with commas, e.g. `=quiet,port=8000`). It:
 
 - **lists every bytecode instruction** with its codelet address, live fire
   count, and hook state (`GET /`, HTML, auto-refreshing; `GET /instructions`,
@@ -64,7 +64,8 @@ Loading the agent starts a small HTTP server on `127.0.0.1:<port>` (default
 State-changing requests are `POST` only and must carry the per-process random
 token embedded in the served page (`GET /`); the `Host` header of every request
 must be `127.0.0.1:<port>` or `localhost:<port>` (blocks DNS rebinding). A wrong
-token or `Host` gets `403`, `GET /hook` gets `405`, an unknown `op` gets `404`.
+token or `Host` gets `403`, `GET /hook` gets `405`, an unknown `op` gets `404`,
+a missing `op` or malformed request line gets `400`.
 
 A *print hook* fires on every interpreted execution of that bytecode and emits a
 **rate-limited** line (≤ ~5/sec per bytecode) via `write(2)` — printing
@@ -89,7 +90,7 @@ original dispatch entry and the prints stop.
 ```java
 InstructionHooks.discover();            // print the bytecode -> codelet map
 InstructionHooks.hook("iadd");          // attach the counting hook to a bytecode
-InstructionHooks.count("iadd");         // times that bytecode has fired
+InstructionHooks.count("iadd");         // times it fired while hooked (-1: unknown opcode)
 InstructionHooks.unhookAll();           // revert every hook
 InstructionHooks.port();                // HTTP panel port
 ```
@@ -104,12 +105,12 @@ path.
 ## Build & run
 
 ```sh
-make            # builds libinstruction_hooks.{so,dylib} + InstructionHooks.class
+make            # builds build/libinstruction_hooks.{so,dylib} + build/InstructionHooks.class
 make test       # discovery + hook 'iadd' under -Xint, checks it fires
 make check      # prints PASS: instruction-hooks (the test accepts PASS or SKIP)
 
 # Manually, attach to any bytecode:
-java -Xint -agentpath:$PWD/libinstruction_hooks.so -cp . InstructionHooks invokevirtual
+java -Xint -agentpath:$PWD/build/libinstruction_hooks.so -cp build InstructionHooks invokevirtual
 ```
 
 Example (verified) output:

@@ -4,7 +4,7 @@ import java.util.List;
 public class Demo {
     public static void main(String[] args) throws Exception {
         System.out.println("memory-pool-faker demo");
-        System.out.println("Patches G1EdenPool::get_memory_usage (slot 4)");
+        System.out.println("Patches G1EdenPool::get_memory_usage (vtable slot resolved at load time)");
         System.out.println("JMX memory pool stats for G1 Eden will be deflated 100x.");
         System.out.println();
 

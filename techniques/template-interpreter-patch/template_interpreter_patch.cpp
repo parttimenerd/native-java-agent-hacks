@@ -22,9 +22,9 @@
  *   After patching, running any Java code with -Xint will fire the hook whenever
  *   iconst_0 executes.
  *
- *   Symbol discovery: both tables and Bytecodes::_name are LOCAL (non-exported)
- *   symbols in libjvm.  hp::find_local_symbol() scans libjvm's ELF/Mach-O
- *   section symbol table (SHT_SYMTAB on ELF, LC_SYMTAB on Mach-O) to find them.
+ *   Symbol discovery: both tables are LOCAL (non-exported) symbols in libjvm.
+ * hp::find_local_symbol() scans libjvm's ELF/Mach-O section symbol table (SHT_SYMTAB on ELF,
+ * LC_SYMTAB on Mach-O) to find them.
  *
  * Requires -Xint (the patch intercepts the template interpreter; JIT-compiled
  * code accesses methods directly and bypasses bytecode dispatch).
@@ -33,10 +33,15 @@
  *   java -Xint -agentpath:libtemplate_interpreter_patch.{dylib,so} -cp . Demo
  *
  * Expected output:
- *   [ti-patch] iconst_0 handler original addr: 0x...
- *   [ti-patch] patched iconst_0 in 10 tos-states
- *   [ti-patch] iconst_0 fires: ...  (some positive count)
- *   DEMO-PASS
+ *   [ti-patch] original iconst_0 handler: 0x...
+ *   [ti-patch] patched iconst_0 in 10 TOS states (...)
+ *   sum(0..999) = 499500
+ *   [ti-patch] iconst_0 hook fired N time(s): PASS        (on VMDeath, N > 0)
+ *   [ti-patch] reverted iconst_0 in 10 TOS states
+ *
+ * Revert: VMDeath and Agent_OnUnload put the original handler addresses back
+ * into both tables.  The wrapper page is deliberately leaked — another thread
+ * may still be executing a wrapper or hold a stale table entry.
  */
 
 #include "../../hotpatch/hotpatch.h"
@@ -55,9 +60,13 @@
 #endif
 
 // ── HotSpot table geometry ────────────────────────────────────────────────────
-// These constants are stable across modern HotSpot builds.
-static constexpr int NUM_STATES = 10; // TosState: btos..vtos
-static constexpr int DT_LENGTH = 256; // one entry per bytecode value
+// DispatchTable is `address _table[number_of_states][256]`, indexed by the
+// top-of-stack state (TosState: btos, ztos, ctos, stos, itos, ltos, ftos,
+// dtos, atos, vtos) and the bytecode.  Stable across modern HotSpot builds.
+static constexpr int NUM_STATES = 10;
+static constexpr int VTOS = 9; // "nothing cached in registers" — the common entry
+static constexpr int DT_LENGTH = 256;
+static constexpr int HOOK_BC = 3; // Bytecodes::_iconst_0 — appears in almost every loop
 
 // ── Symbol declarations ───────────────────────────────────────────────────────
 // HP_MANGLE declares an Itanium-mangled name constant with a one-liner comment.
@@ -75,14 +84,19 @@ static std::atomic<uint64_t> g_hook_count{0};
 
 // Exec page for the wrapper codelet.
 static void* g_codelet_page = nullptr;
-static constexpr int WRAPPER_STRIDE = 256; // bytes per wrapper codelet in the exec page
+static constexpr int WRAPPER_STRIDE = 256; // bytes reserved per wrapper (one per TOS state)
 static constexpr int EXEC_PAGE_SIZE = 4096;
 static_assert(NUM_STATES * WRAPPER_STRIDE <= EXEC_PAGE_SIZE, "wrappers must fit in one page");
 
 // ── Wrapper codelet code generator ───────────────────────────────────────────
-// Generates a small wrapper that increments g_hook_count then jumps to orig.
-// Returns the number of bytes written, or -1 on error.
+// build_counting_wrapper(out, orig) emits machine code that saves the
+// caller-saved integer registers, calls ti_hook(), restores them and jumps to
+// the original handler `orig`.  Returns the number of bytes written.
+//
+// Floating-point registers are not saved: ti_hook() is a single atomic
+// increment and does not touch them (the ftos/dtos TOS value lives there).
 
+// Minimal byte emitter.
 struct Emit {
     uint8_t* p;
     uint8_t* start;
@@ -105,7 +119,7 @@ extern "C" void ti_hook() {
 }
 
 #if defined(__x86_64__)
-static int build_nop_wrapper(void* out, void* orig) {
+static int build_counting_wrapper(void* out, void* orig) {
     Emit e(out);
     // push caller-saved registers so the hook call doesn't corrupt the interpreter
     e.b(0x50); // push rax
@@ -158,14 +172,13 @@ static void* alloc_exec_page() {
 }
 
 static void seal_exec_page(void* /*page*/, size_t /*len*/) {
-    // On x86_64 Linux the mmap'd page is already PROT_EXEC.
+    // Nothing to do: the page was mapped RWX and x86 has coherent I-caches.
 }
 
 #elif defined(__aarch64__)
 
-// AArch64 wrapper: saves caller-saved regs, calls ti_hook, restores, then
-// jumps to orig via a literal pool.
-static int build_nop_wrapper(void* out, void* orig) {
+// AArch64 wrapper: jumps via a literal pool (two 8-byte entries after the code).
+static int build_counting_wrapper(void* out, void* orig) {
     Emit e(out);
     auto stp_pre = [](int xa, int xb, int imm) -> uint32_t {
         return 0xA9800000u | (uint32_t)(((imm / 8) & 0x7f) << 15) | (uint32_t)(xb << 10) |
@@ -205,7 +218,7 @@ static int build_nop_wrapper(void* out, void* orig) {
     // Instructions before br: save(10) + ldr(1) + blr(1) + restore(10) + ldr(1) + br(1) = 24 insns
     // ldr_lit is insn 10 (0-indexed), pool starts at insn 24.
     // Distance from ldr[10] to literal[24] = (24-10)*4 = 56 bytes
-    e.u32(ldr_lit(2, 56)); // ldr x2,[pc,#56]  → &ti_nop_hook
+    e.u32(ldr_lit(2, 56)); // ldr x2,[pc,#56]  → &ti_hook
     e.u32(0xD63F0040u);    // blr x2
 
     // Restore
@@ -224,7 +237,7 @@ static int build_nop_wrapper(void* out, void* orig) {
     // Pool layout (each u64 = 8 bytes):
     //   insn 22 = ldr_x16, byte offset 88
     //   insn 23 = br x16
-    //   byte 96 = ti_nop_hook (pool entry 0, 8 bytes)
+    //   byte 96 = ti_hook (pool entry 0, 8 bytes)
     //   byte 104 = orig (pool entry 1, 8 bytes)
     // Distance from insn22 (byte 88) to orig (byte 104) = 16 bytes.
     e.u32(ldr_lit(16, 16)); // ldr x16,[pc,#16] → orig
@@ -258,8 +271,6 @@ static void seal_exec_page(void* page, size_t len) {
     sys_icache_invalidate(page, len);
 #else
     __builtin___clear_cache((char*)page, (char*)page + len);
-    (void)page;
-    (void)len;
 #endif
 }
 
@@ -275,9 +286,7 @@ static inline void** table_row(void** base, int state) {
 
 // ── Patch / revert ────────────────────────────────────────────────────────────
 
-static JavaVM* g_jvm = nullptr;
-static constexpr int HOOK_BC = 3; // bytecode number of 'iconst_0' — appears in every loop
-
+// Build one wrapper per TOS state, then point both tables at the wrappers.
 static bool do_patch() {
     g_codelet_page = alloc_exec_page();
     if (!g_codelet_page) {
@@ -285,7 +294,6 @@ static bool do_patch() {
         return false;
     }
 
-    int total_len = 0;
     int patched_states = 0;
 
     for (int state = 0; state < NUM_STATES; state++) {
@@ -296,15 +304,13 @@ static bool do_patch() {
         }
 
         uint8_t* slot = (uint8_t*)g_codelet_page + state * WRAPPER_STRIDE;
-        int n = build_nop_wrapper(slot, orig);
+        int n = build_counting_wrapper(slot, orig);
         if (n <= 0 || n > WRAPPER_STRIDE) {
             HP_ERR("ti-patch: wrapper for state %d too large (%d bytes)", state, n);
             munmap(g_codelet_page, EXEC_PAGE_SIZE);
             g_codelet_page = nullptr;
             return false;
         }
-        if (n > total_len) total_len = n + state * WRAPPER_STRIDE;
-
         g_orig_entries[state] = orig;
         patched_states++;
     }
@@ -329,22 +335,25 @@ static bool do_patch() {
 
 static void do_revert() {
     if (!g_patched) return;
+    int reverted = 0;
     for (int state = 0; state < NUM_STATES; state++) {
         void* orig = g_orig_entries[state];
         if (!orig) continue;
         table_row(g_active_table, state)[HOOK_BC] = orig;
         table_row(g_normal_table, state)[HOOK_BC] = orig;
+        reverted++;
     }
     HP_FULL_BARRIER();
     g_patched = false;
+    printf("[ti-patch] reverted iconst_0 in %d TOS states\n", reverted);
+    fflush(stdout);
     // Intentionally leak the wrapper page — other threads may still be running
     // wrappers or have read stale table entries.
 }
 
 // ── JVMTI callbacks ──────────────────────────────────────────────────────────
 
-static void JNICALL on_vm_init(jvmtiEnv* jvmti, JNIEnv* /*env*/, jthread /*thread*/) {
-    (void)jvmti;
+static void JNICALL on_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*env*/, jthread /*thread*/) {
     printf("[ti-patch] Goal: replace the iconst_0 dispatch entry in BOTH interpreter tables\n");
     printf("[ti-patch]       with a counting wrapper codelet — all iconst_0 executions are "
            "hooked.\n\n");
@@ -357,9 +366,8 @@ static void JNICALL on_vm_init(jvmtiEnv* jvmti, JNIEnv* /*env*/, jthread /*threa
         return;
     }
 
-    // Show the original iconst_0 handler address (vtos state = 9).
-    void* nop_orig = table_row(g_normal_table, 9)[HOOK_BC];
-    printf("[ti-patch] original iconst_0 handler: %p\n", nop_orig);
+    void* vtos_orig = table_row(g_normal_table, VTOS)[HOOK_BC];
+    printf("[ti-patch] original iconst_0 handler: %p\n", vtos_orig);
 
     if (!do_patch()) {
         HP_ERR("ti-patch: patch failed");
@@ -378,15 +386,11 @@ static void JNICALL on_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*env*/) {
 // ── Agent entry point ────────────────────────────────────────────────────────
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* jvm, char* /*options*/, void* /*reserved*/) {
-    g_jvm = jvm;
     jvmtiEnv* jvmti = nullptr;
     if (jvm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_11) != JNI_OK) {
         fprintf(stderr, "ti-patch: GetEnv(JVMTI) failed\n");
         return JNI_ERR;
     }
-
-    jvmtiCapabilities caps{};
-    if (!hp::add_capabilities(jvmti, "ti-patch", &caps)) return JNI_ERR;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMInit = on_vm_init;

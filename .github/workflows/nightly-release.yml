@@ -6,114 +6,84 @@ on:
     - cron: '30 2 * * *'
   workflow_dispatch:
 
-jobs:
-  # ── Build matrix ─────────────────────────────────────────────────────────────
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: aarch64-apple-darwin
-            jdk: '25'
-          - os: ubuntu-latest
-            platform: x86_64-linux
-            jdk: '25'
+# Never run two nightlies at once (they would race on the `nightly` tag).
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
 
-    name: Build / ${{ matrix.platform }}
+# Binaries are built with JDK 25 (the oldest supported JDK) and tested on 25
+# and on the latest GA release before anything is published.
+env:
+  JDK: '25'
+
+jobs:
+  jdks:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      latest: ${{ steps.resolve.outputs.latest }}
+    steps:
+      - id: resolve
+        run: |
+          latest=$(curl -fsSL https://api.adoptium.net/v3/info/available_releases | jq .most_recent_feature_release)
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -cn --arg l "$latest" '["25", $l] | unique')" >> "$GITHUB_OUTPUT"
+
+  # ── Build, test and package on every platform ────────────────────────────────
+  build:
+    needs: jdks
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        jdk: ${{ fromJSON(needs.jdks.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    name: Build / ${{ matrix.os == 'macos-latest' && 'macOS aarch64' || 'Linux x86_64' }} / JDK ${{ matrix.jdk }}
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up JDK ${{ matrix.jdk }}
+      - name: Set up JDK
         uses: actions/setup-java@v4
         with:
           java-version: ${{ matrix.jdk }}
           distribution: 'sapmachine'
 
-      - name: Install build tools (Linux)
+      - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y g++ binutils
+        run: sudo apt-get update -q && sudo apt-get install -y clang binutils cmake zlib1g-dev libzstd-dev zstd
 
-      - name: Build hotpatch library
-        run: make -C hotpatch all
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install zstd
 
-      - name: Build heap-dumper-sanitizer
-        run: make -C experiments/heap-dumper-sanitizer all
+      # A nightly is only published when the whole suite is green.
+      - name: Build all agents
+        run: make -j4 all
 
-      - name: Build gc-toggle
-        run: make -C gc-toggle all
+      - name: make check (all agents)
+        run: make check
 
-      - name: Build tty-capture
-        run: make -C tty-capture all
-
-      - name: Collect and rename artifacts
-        shell: bash
+      - name: pytest (all agents)
         run: |
-          mkdir -p dist
-          PLAT="${{ matrix.platform }}"
+          pip install pytest pytest-rerunfailures
+          python3 -m pytest tests/ -q --reruns 2 --reruns-delay 5
 
-          # heap-dumper-sanitizer — native library only
-          for ext in dylib so; do
-            f="experiments/heap-dumper-sanitizer/libheap_dumper_sanitizer.${ext}"
-            [ -f "$f" ] && cp "$f" "dist/libheap_dumper_sanitizer-${PLAT}.${ext}"
-          done
+      - name: Package release agents
+        if: matrix.jdk == env.JDK
+        run: scripts/package-release.sh dist ${{ runner.os == 'macOS' && '--java' || '' }}
 
-          # gc-toggle — native library only (GcToggle.java/class uploaded once below)
-          for ext in dylib so; do
-            f="gc-toggle/libgc_toggle.${ext}"
-            [ -f "$f" ] && cp "$f" "dist/libgc_toggle-${PLAT}.${ext}"
-          done
-
-          # tty-capture — three native libraries
-          for agent in libtty_compressor libtty_jfr libtty_ws; do
-            for ext in dylib so; do
-              f="tty-capture/${agent}.${ext}"
-              [ -f "$f" ] && cp "$f" "dist/${agent}-${PLAT}.${ext}"
-            done
-          done
-
-          ls -lh dist/
-
-      - name: Collect platform-independent files (once, on macOS)
-        if: matrix.platform == 'aarch64-apple-darwin'
-        shell: bash
-        run: |
-          mkdir -p dist-java
-
-          # gc-toggle Java API — users need GcToggle.class on the classpath
-          cp gc-toggle/GcToggle.java dist-java/
-          cp gc-toggle/GcToggle.class dist-java/
-          cp gc-toggle/README.md dist-java/gc-toggle-README.md
-
-          # heap-dumper-sanitizer README
-          cp experiments/heap-dumper-sanitizer/README.md dist-java/heap-dumper-sanitizer-README.md
-
-          # tty-capture README
-          cp tty-capture/README.md dist-java/tty-capture-README.md
-
-          ls -lh dist-java/
-
-      - name: Upload Java artifacts (once, on macOS)
-        if: matrix.platform == 'aarch64-apple-darwin'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
+        if: matrix.jdk == env.JDK
         with:
-          name: agents-java
-          path: dist-java/
-          retention-days: 1
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: agents-${{ matrix.platform }}
+          name: agents-${{ matrix.os }}
           path: dist/
           retention-days: 1
 
-  # ── Create / update nightly release ──────────────────────────────────────────
+  # ── Replace the single `nightly` release ─────────────────────────────────────
   release:
     name: Publish nightly release
-    needs: build
+    needs: [jdks, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -121,8 +91,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: dist/
           merge-multiple: true
@@ -130,43 +99,31 @@ jobs:
       - name: Show collected files
         run: ls -lh dist/
 
-      - name: Delete old nightly release (if any)
+      - name: Render release notes
+        run: |
+          SHA="${{ github.sha }}"
+          sed -e "s/@SHA@/${SHA}/g" -e "s/@SHA_SHORT@/${SHA:0:7}/g" \
+              -e "s/@DATE@/$(date -u '+%Y-%m-%d')/g" -e "s/@JDK@/${JDK} and ${{ needs.jdks.outputs.latest }}/g" \
+              .github/nightly-release-notes.md > notes.md
+          cat notes.md
+
+      # Only one nightly is kept: delete the previous release and its tag.
+      - name: Delete previous nightly
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete nightly --yes --repo ${{ github.repository }} 2>/dev/null || true
+          gh release delete nightly --yes --cleanup-tag --repo "${{ github.repository }}" || true
           git push origin :refs/tags/nightly 2>/dev/null || true
 
       - name: Create nightly release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          DATE=$(date -u '+%Y-%m-%d')
-          SHA_SHORT="${{ github.sha }}"
-          SHA_SHORT="${SHA_SHORT:0:7}"
-
+          SHA="${{ github.sha }}"
           gh release create nightly \
             --repo "${{ github.repository }}" \
-            --title "Nightly ${DATE} (${SHA_SHORT})" \
-            --notes "Automated nightly build from \`main\` at commit \`${{ github.sha }}\`.
-
-          Built with SapMachine JDK 25 on macOS aarch64 and Linux x86_64.
-
-          ## Agents
-
-          | Agent | Description |
-          |---|---|
-          | \`libheap_dumper_sanitizer\` | JVMTI agent that zeros primitive array elements in HPROF heap dumps |
-          | \`libgc_toggle\` | JVMTI agent to suppress and re-enable G1GC pauses at runtime |
-          | \`libtty_compressor\` | JVMTI agent that captures JVM tty output to a gzip file |
-          | \`libtty_jfr\` | JVMTI agent that emits JVM tty writes as JFR events |
-          | \`libtty_ws\` | JVMTI agent that streams JVM tty output to a browser over WebSocket |
-
-          ## Platform suffixes
-
-          | Suffix | Platform |
-          |---|---|
-          | \`-aarch64-apple-darwin\` | macOS Apple Silicon |
-          | \`-x86_64-linux\` | Linux x86_64 |" \
+            --target "$SHA" \
+            --title "Nightly $(date -u '+%Y-%m-%d') (${SHA:0:7})" \
+            --notes-file notes.md \
             --prerelease \
             dist/*

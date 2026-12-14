@@ -349,7 +349,7 @@ static void* server_main(void*) {
 namespace ih {
 
 bool server_start(int port, int log_level) {
-    hp::g_log_level = log_level;
+    hp::g_log_level = log_level;   // this TU's copy (see instr_server.h)
     if (g_run.load()) return true; // already running
     if (port > 0 && port < 65536) g_port = port;
     if (!make_token()) {

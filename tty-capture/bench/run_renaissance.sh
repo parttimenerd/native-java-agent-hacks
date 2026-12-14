@@ -16,7 +16,7 @@
 #   --java <path>       java binary to use (default: java on PATH)
 #   --reps <n>          benchmark repetitions per run (default: 3)
 #   --workloads <list>  comma-separated workload names (default: see WORKLOADS)
-#   --agent <path>      path to libtty_compressor.dylib (default: auto-detect)
+#   --agent <path>      path to libtty_compressor.{so,dylib} (default: build/)
 #   --outdir <path>     where to write results (default: bench/results)
 #   --skip-baseline     skip the no-agent run (useful when re-running agent only)
 #
@@ -68,8 +68,8 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 if [[ -z "$AGENT_LIB" ]]; then
     for candidate in \
-        "${PROJECT_DIR}/libtty_compressor.dylib" \
-        "${PROJECT_DIR}/libtty_compressor.so"; do
+        "${PROJECT_DIR}/build/libtty_compressor.dylib" \
+        "${PROJECT_DIR}/build/libtty_compressor.so"; do
         if [[ -f "$candidate" ]]; then
             AGENT_LIB="$candidate"
             break

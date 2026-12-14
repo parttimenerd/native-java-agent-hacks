@@ -74,9 +74,12 @@ Production-paranoid profile:
 ## Design notes
 
 - All DCmd `execute()` implementations share the C++ signature
-  `void execute(DCmdSource, JavaThread*)`, so a single templated replacement
-  dispatches by `CommandIndex`; the X-macro table is the only place that names
-  commands, config keys, dcmd labels and slots.
+  `void execute(DCmdSource, JavaThread*)`, so a single template
+  (`replacement_command<CommandIndex>`) is instantiated once per command and
+  funnels into `policy_dispatch()`; the X-macro table is the only place that
+  names commands, config keys, dcmd labels and slots.
+- If any configured slot fails to patch, the already-applied patches are
+  rolled back and `Agent_OnLoad` fails (VM startup is refused).
 - **Policies also govern internal dcmd callers.** JFR recordings with the
   `default` settings issue `Thread.print` with `DCmdSource=Internal` for the
   periodic `jdk.ThreadDump` event — a `thread_dump=refuse` policy blocks those
@@ -84,7 +87,9 @@ Production-paranoid profile:
   configured dcmd, regardless of source"; audit log lines carry the
   `source=` field for attribution.
 - Counter state is per-command atomics only — no locking; safe from any attach
-  thread (repo rule 8: hot paths use atomics and stack-buffer formatting only).
+  thread. `execute()` runs on the attach-listener / MBean / JFR caller thread
+  with no VM lock held, so the hook's `fprintf` audit lines do not violate
+  rule 8.
 - Final counters are printed on stderr during VMDeath, and all patches are
   reverted on `VMDeath` / `Agent_OnUnload` via the shared `hp::AgentContext`
   cleanup path.

@@ -8,18 +8,19 @@ Java code, via a runtime Java API.
 Exposes five static native methods on `GcToggle`:
 
 ```java
-GcToggle.disable()         // suppress all G1 GC pauses; returns true if already disabled
-GcToggle.enable()          // resume GC; returns true if already enabled
+GcToggle.disable()         // suppress all G1 GC pauses; returns previous disabled-state
+GcToggle.enable()          // resume GC; returns previous disabled-state
 GcToggle.isDisabled()      // returns true when GC is currently suppressed
 GcToggle.suppressedCount() // GC attempts swallowed by the agent so far
 GcToggle.forwardedCount()  // GC attempts forwarded to the real JVM so far
 ```
 
-While disabled, every G1 VM operation that would trigger a stop-the-world pause
-(`young GC`, `remark`, `cleanup`, `full GC`, `System.gc()`) is silently dropped.
-Concurrent phases (`VM_G1TryInitiateConcMark`, `VM_G1PauseConcurrent`) are
-always forwarded — G1 needs them to manage the heap regardless of pause
-suppression; suppressing them causes a G1 spin-loop under allocation pressure.
+While disabled, the stop-the-world collection ops (`young GC`, `full GC`,
+`System.gc()`) are silently dropped. The concurrent-cycle ops
+(`VM_G1TryInitiateConcMark`, `VM_G1PauseConcurrent`, and the `remark`/`cleanup`
+pauses that drive it) are always forwarded — G1 needs the cycle to complete
+regardless of pause suppression; dropping it spins G1 under allocation pressure
+or leaves marking half-done.
 
 Allocation continues until heap regions are exhausted; at that point the next
 allocation attempt surfaces as `OutOfMemoryError`.
@@ -51,11 +52,14 @@ previous value.
 ### Why multiple vtable slots?
 
 Suppressing only the allocation-triggered path is not enough — explicit
-`System.gc()`, full compaction, remark, and cleanup are independent dispatch
-paths. `VM_G1TryInitiateConcMark` and `VM_G1PauseConcurrent` are patched so
-the agent can observe them in `forwardedCount()`, but they are always forwarded
-to the real implementation; G1 needs concurrent marking to manage regions even
-while stop-the-world pauses are suppressed.
+`System.gc()` and full compaction are independent dispatch paths. The
+concurrent-cycle ops (`VM_G1TryInitiateConcMark`, `VM_G1PauseConcurrent`, and
+the remark/cleanup pauses, whose `doit()` is inherited from
+`VM_G1PauseConcurrent` on JDK 26+) are patched only so the agent can observe
+them in `forwardedCount()`; they are **always forwarded** to the real
+implementation. G1 needs the concurrent cycle to complete even while
+stop-the-world GC pauses are suppressed — dropping remark/cleanup leaves a
+marking cycle half-done and trips an internal invariant.
 
 ### What is and is not suppressed
 
@@ -63,12 +67,12 @@ while stop-the-world pauses are suppressed.
 |---|---|
 | `VM_G1CollectForAllocation` (young GC) | suppressed — fallback region alloc attempted |
 | `VM_G1CollectFull` (full GC) | suppressed |
-| `VM_G1PauseRemark` | suppressed |
-| `VM_G1PauseCleanup` | suppressed |
 | `G1CollectedHeap::collect` (`System.gc()`) | suppressed |
 | `G1CollectedHeap::do_full_collection` | suppressed |
 | `VM_G1TryInitiateConcMark` | **always forwarded** |
 | `VM_G1PauseConcurrent` | **always forwarded** |
+| `VM_G1PauseRemark` | **always forwarded** (concurrent-cycle pause) |
+| `VM_G1PauseCleanup` | **always forwarded** (concurrent-cycle pause) |
 
 ## Options
 

@@ -6,8 +6,13 @@ import jdk.jfr.Name;
 import jdk.jfr.StackTrace;
 
 /**
- * JFR event emitted by libtty_hijack_jfr.dylib for each write to the JVM tty stream.
- * Visible in JDK Mission Control and {@code jfr print} under Java Virtual Machine / Diagnostics.
+ * JFR event emitted by the tty_jfr agent (libtty_jfr) for each write to the JVM tty
+ * stream and, with the agent's capture_ul option, for each -Xlog line written to
+ * stdout/stderr. The agent defines this class itself from bytes embedded at build time;
+ * it does not need to be on the application class path.
+ *
+ * Read back with: jfr print --events me.bechberger.TtyLog recording.jfr
+ * (JDK Mission Control: Java Virtual Machine / Diagnostics / JVM TTY Write).
  */
 @Name("me.bechberger.TtyLog")
 @Label("JVM TTY Write")
@@ -17,15 +22,15 @@ import jdk.jfr.StackTrace;
 public class TtyLogEvent extends Event {
 
     @Label("Level")
-    @Description("Log level parsed from -Xlog prefix (info/warning/error/debug/trace), or empty if not present")
+    @Description("Unified Logging level (trace/debug/info/warning/error); empty for tty writes")
     public String level;
 
     @Label("Area")
-    @Description("Log area/tags parsed from -Xlog prefix (e.g. gc, jit, class), or empty if not present")
+    @Description("Unified Logging tag set, e.g. gc or gc,heap; empty for tty writes")
     public String area;
 
     @Label("Message")
-    @Description("The text written to the JVM tty stream (raw write, may include unparsed prefix)")
+    @Description("The written text without trailing newline (truncated to 511 bytes)")
     public String message;
 
     /** Called by the native agent drain loop from a safe Java thread. */

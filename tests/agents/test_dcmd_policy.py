@@ -1,23 +1,100 @@
-"""experiments/dcmd-policy."""
+"""experiments/dcmd-policy — per-command allow/audit/refuse/rate-limit policies
+on DCmd::execute vtable slots.
+
+The two demo scenarios (each drives the agent with real `jcmd` calls against
+its own JVM) run once per module; assertions inspect the captured output.
+"""
 import re
 
 import pytest
 
-from conftest import REPO, agent, run
+from conftest import agent, agent_cp, assert_no_crash, run
 
-def test_dcmd_policy_enforces_all_modes():
-    out, code = run(["make", "-C", f"{REPO}/experiments/dcmd-policy", "test"], timeout=180)
-    assert code == 0, f"dcmd-policy demo failed:\n{out}"
-    assert out.count("DEMO-PASS") == 2, f"Expected both scenarios to pass:\n{out}"
-    # scenario main: rate-limit window expiry proven (allowed,blocked,allowed-again)
-    assert "system_gc=2/1" in out and "allowed=3 blocked=3" in out, \
-        f"Expected scenario-main counters:\n{out}"
-    # scenario jfr: first JFR.start allowed, repeat blocked; the refused
-    # Thread.print policy also blocks JFR's internal periodic thread-dump dcmd —
-    # visible in the per-source histogram folded in from attach-audit
-    assert "jfr_start=1/1" in out, f"Expected scenario-jfr counters:\n{out}"
-    assert re.search(r"src_internal=[1-9]", out), \
-        f"Expected internal-source dcmd calls in by-source histogram:\n{out}"
+_D = "experiments/dcmd-policy"
+_OPTS_MAIN = ("system_gc=rate-limit:2000,heap_dump=refuse,jfr_start=refuse,"
+              "thread_dump_to_file=audit")
+_OPTS_JFR = "thread_dump=refuse,jfr_start=rate-limit:60000"
+
+
+def _run_scenario(opts, scenario):
+    out, code = run(["java", f"-agentpath:{agent(_D)}={opts}", "-cp", agent_cp(_D),
+                     "Demo", scenario], timeout=180)
+    assert_no_crash(out, code, f"dcmd-policy scenario {scenario}")
+    assert code == 0, f"scenario {scenario} exited {code}:\n{out}"
+    assert "DEMO-PASS" in out, f"scenario {scenario} failed:\n{out}"
+    return out
+
+
+@pytest.fixture(scope="module")
+def main_out():
+    return _run_scenario(_OPTS_MAIN, "main")
+
+
+@pytest.fixture(scope="module")
+def jfr_out():
+    return _run_scenario(_OPTS_JFR, "jfr")
+
+
+def test_main_scenario_counters(main_out):
+    """rate-limit: allowed, blocked, allowed again after the 2 s window;
+    refuse: never forwarded; audit: forwarded once."""
+    m = re.search(r"^DCMD-POLICY .*$", main_out, re.M)
+    assert m, main_out
+    summary = m.group(0)
+    for token in ("system_gc=2/1", "heap_dump=0/1", "jfr_start=0/1",
+                  "thread_dump_to_file=1/0", "allowed=3 blocked=3", "src_attach=6"):
+        assert token in summary, f"missing {token!r} in {summary!r}"
+
+
+def test_main_scenario_log_lines(main_out):
+    assert re.search(r"\[dcmd-policy\] rate-limit GC\.run seq=1 source=AttachAPI\(2\) blocked, "
+                     r"window_remaining_ms=\d+", main_out), main_out
+    assert "[dcmd-policy] refused GC.heap_dump seq=1 source=AttachAPI(2)" in main_out, main_out
+    assert "[dcmd-policy] refused JFR.start seq=1 source=AttachAPI(2)" in main_out, main_out
+    # audit brackets the forwarded call: 'before' strictly precedes 'after'
+    before = main_out.find("audit Thread.dump_to_file seq=1 source=AttachAPI(2) phase=before")
+    after = main_out.find("audit Thread.dump_to_file seq=1 source=AttachAPI(2) phase=after")
+    assert 0 <= before < after, f"audit before/after lines missing or misordered:\n{main_out}"
+
+
+def test_main_scenario_reverts_and_prints_final_counters(main_out):
+    assert "dcmd-policy: 4 patches reverted" in main_out, main_out
+    assert ("[dcmd-policy] final counters: system_gc=2/1 heap_dump=0/1 thread_dump_to_file=1/0 "
+            "jfr_start=0/1 | by-source: attach=6") in main_out, main_out
+    assert "dcmd-policy: reverted all patches on VMDeath" in main_out, main_out
+
+
+def test_jfr_scenario_counters(jfr_out):
+    """First JFR.start allowed, repeat blocked; the refused Thread.print policy
+    also blocks JFR's internal periodic thread-dump dcmd (source=Internal)."""
+    assert "jfr_start=1/1" in jfr_out, jfr_out
+    assert re.search(r"src_internal=[1-9]", jfr_out), jfr_out
+    assert "source=Internal(1) — refused by policy" in jfr_out, jfr_out
+    assert "dcmd-policy: 2 patches reverted" in jfr_out, jfr_out
+
+
+def test_only_configured_commands_are_patched():
+    """Commands not named in the options keep their original vtable slot."""
+    out, code = run(["java", f"-agentpath:{agent(_D)}=heap_dump=refuse", "-version"],
+                    timeout=60)
+    assert code == 0, out
+    assert out.count("VtablePatch: applied") == 1, f"expected exactly one patch:\n{out}"
+    assert "HeapDumpDCmd" in out, out
+    assert "dcmd-policy: 1 patches reverted" in out, out
+
+
+def test_no_options_patches_nothing():
+    out, code = run(["java", f"-agentpath:{agent(_D)}", "-version"], timeout=60)
+    assert code == 0, out
+    assert "VtablePatch: applied" not in out, out
+    assert "dcmd-policy: reverted all patches on VMDeath" in out, out
+
+
+def test_rate_limit_default_window():
+    out, code = run(["java", f"-agentpath:{agent(_D)}=system_gc=rate-limit", "-version"],
+                    timeout=60)
+    assert code == 0, out
+    assert "policy=rate-limit window_ms=60000" in out, out
 
 
 # ── option parser robustness: strict, typo-proof, never crashes ─────────────
@@ -69,7 +146,7 @@ def test_dcmd_policy_valid_minimal_config_applies():
     out, code = run(["java", f"-agentpath:{lib}=system_gc=refuse", "-version"],
                     timeout=60)
     assert code == 0, f"rc={code}:\n{out}"
-    assert "system_gc" in out and "policy=refuse" in out, \
+    assert re.search(r"system_gc\s+\(GC\.run\) policy=refuse$", out, re.M), \
         f"missing configured-policy marker:\n{out}"
     assert "dcmd-policy: reverted all patches on VMDeath" in out, \
         f"missing revert marker:\n{out}"

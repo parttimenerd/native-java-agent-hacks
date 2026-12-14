@@ -93,7 +93,9 @@ int main() {
     int r4 = m.invoke(5);
     printf("  result = %d  (expect 10)\n\n", r4);
 
-    bool pass = (g_hook_calls == 2) && (r1 == 10) && (r2 == 14) && (r3 == 6) && (r4 == 10);
+    bool restored = m.entry_fn.load() == original_impl;
+    bool pass = g_hook_calls == 2 && r1 == 10 && r2 == 14 && r3 == 6 && r4 == 10 && restored;
+    printf("entry_fn restored to original_impl: %s\n", restored ? "yes" : "NO");
     printf("Hook fired %d time(s) — expected 2: %s\n\n", g_hook_calls, pass ? "PASS" : "FAIL");
     if (!pass) return 1;
     printf("PASS: method-ptr-surgery\n");

@@ -1,14 +1,17 @@
 """gc-toggle (G1-only GC suppression)."""
 import re
 
-from conftest import REPO, _run_agent_demo, agent, lib_ext, run
+from conftest import REPO, _run_agent_demo, agent, agent_cp, lib_ext, run
+
+GC_TOGGLE_CP = f"{REPO}/gc-toggle/build"
+GC_TOGGLE_LIB = f"{REPO}/gc-toggle/build/libgc_toggle.{lib_ext()}"
 
 def test_gc_toggle_enable_disable():
     out, code = run([
         "java", "-Xmx512m", "-Xms64m",
         "-Xlog:gc*:stdout:time",
-        f"-agentpath:{REPO}/gc-toggle/libgc_toggle.{lib_ext()}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        f"-agentpath:{GC_TOGGLE_LIB}",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=90)
     assert code == 0, f"gc-toggle exited {code}:\n{out}"
     assert "GC re-enabled" in out, f"Expected 'GC re-enabled' in output:\n{out}"
@@ -19,7 +22,7 @@ def test_gc_toggle_blocks_all_gc_while_disabled():
         "java", "-Xmx512m", "-Xms64m",
         "-Xlog:gc*:stdout:level,tags",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 0, f"gc-toggle exited {code}:\n{out}"
     assert out.index("GC disabled: true") < out.index("GC re-enabled"), out
@@ -35,17 +38,23 @@ def test_gc_toggle_blocks_all_gc_while_disabled():
     assert "Done. GC ran successfully." in out, out
 
 
-def test_gc_toggle_overflow_falls_back_to_real_gc():
+def test_gc_toggle_overflow_falls_back_to_real_gc(tmp_path):
     """With GC suppressed and the heap full, the fallback region allocation
     fails — the agent must forward the op to the real collector rather than
     silently returning null (which would OOM the JVM without any GC attempt
-    ever running)."""
+    ever running). The concurrent cycle (remark/cleanup) must keep running
+    throughout: suppressing it trips a G1 invariant and writes an hs_err even
+    though the demo itself still exits 0 — so assert explicitly on no crash.
+    cwd=tmp_path so any hs_err lands outside the repo."""
     out, code = run([
         "java", "-Xmx96m", "-Xms16m",
         f"-agentpath:{agent('gc-toggle')}=quiet",
-        "-cp", f"{REPO}/gc-toggle", "GcToggleOverflow",
-    ], timeout=90)
+        "-cp", GC_TOGGLE_CP, "GcToggleOverflow",
+    ], timeout=90, cwd=tmp_path)
     assert code == 0, f"overflow demo exited {code}:\n{out}"
+    assert "A fatal error has been detected" not in out, \
+        f"JVM crashed (concurrent cycle suppressed?):\n{out}"
+    assert "hs_err" not in out, f"JVM wrote hs_err:\n{out}"
     m = re.search(r"^suppressed=(\d+) forwarded=(\d+) oom=true$", out, re.M)
     assert m, f"missing counter line:\n{out}"
     assert int(m.group(1)) >= 1, f"no ops suppressed — hook inactive:\n{out}"
@@ -64,7 +73,7 @@ def test_gc_toggle_survives_non_g1_collector():
         "java", "-Xmx512m", "-Xms64m", "-XX:+UseSerialGC",
         "-Xlog:gc*:stdout:level,tags",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 1, \
         f"expected honest DEMO-FAIL exit 1 under SerialGC, got {code}:\n{out}"
@@ -82,8 +91,8 @@ public class GcToggleEdge {
         if (GcToggle.disable())       fail("first disable() must report previously enabled");
         if (!GcToggle.disable())      fail("second disable() must report already disabled");
         if (!GcToggle.isDisabled())   fail("double disable must leave GC disabled");
-        if (GcToggle.enable())        fail("first enable() must report previously disabled");
-        if (!GcToggle.enable())       fail("second enable() must report already enabled");
+        if (!GcToggle.enable())       fail("first enable() must report previously disabled");
+        if (GcToggle.enable())        fail("second enable() must report already enabled");
         if (GcToggle.isDisabled())    fail("double enable must leave GC enabled");
 
         long s0 = GcToggle.suppressedCount();
@@ -118,6 +127,34 @@ public class GcToggleEdge {
 }
 """
 
+_GC_SUPPRESS_SRC = r"""
+public class GcToggleSuppressProbe {
+    static void fail(String msg) { System.out.println("GC-SUPPRESS-FAIL: " + msg); System.exit(1); }
+
+    public static void main(String[] args) {
+        long before = GcToggle.suppressedCount();
+        GcToggle.disable();
+        System.gc();
+        long after = GcToggle.suppressedCount();
+        GcToggle.enable();
+        if (after <= before) fail("suppressedCount did not increase while disabled");
+        System.out.println("GC-SUPPRESS-PASS");
+    }
+}
+"""
+
+
+def test_gc_toggle_suppresses_explicit_system_gc(tmp_path):
+    """Explicit System.gc() while disabled must increment suppressedCount."""
+    src = tmp_path / "GcToggleSuppressProbe.java"
+    src.write_text(_GC_SUPPRESS_SRC)
+    out, code = run([
+        "java", f"-agentpath:{agent('gc-toggle')}",
+        "-cp", GC_TOGGLE_CP, str(src),
+    ], timeout=120)
+    assert code == 0, f"GcToggleSuppressProbe exited {code}:\n{out}"
+    assert "GC-SUPPRESS-PASS" in out, f"missing GC-SUPPRESS-PASS:\n{out}"
+
 
 def test_gc_toggle_idempotent_double_toggle_and_storm(tmp_path):
     """gc-toggle edge semantics: disable()/enable() report the previous state,
@@ -127,7 +164,7 @@ def test_gc_toggle_idempotent_double_toggle_and_storm(tmp_path):
     src.write_text(_GC_EDGE_SRC)
     out, code = run(
         ["java", f"-agentpath:{agent('gc-toggle')}",
-         "-cp", f"{REPO}/gc-toggle", str(src)], timeout=120)
+         "-cp", GC_TOGGLE_CP, str(src)], timeout=120)
     assert code == 0, f"GcToggleEdge exited {code}:\n{out}"
     assert "GC-EDGE-PASS" in out, f"missing GC-EDGE-PASS:\n{out}"
     assert "VMDeath — all patches restored" in out, f"missing revert:\n{out}"
@@ -139,12 +176,16 @@ def test_allocation_tracker_with_gc_toggle_both_load_orders():
     G1CollectedHeap vtable. A naive interaction would shadow one agent's hooks
     depending on -agentpath order. Probe both orders: both agents must count
     and both must revert cleanly."""
+    build_out, build_code = run(["make", "-C", f"{REPO}/experiments/allocation-tracker", "all"],
+                                timeout=120)
+    assert build_code == 0, f"allocation-tracker build failed ({build_code}):\n{build_out}"
     alloc = agent("experiments/allocation-tracker")
+    alloc_cp = agent_cp("experiments/allocation-tracker")
     gct = agent("gc-toggle")  # no =quiet: must observe the VMDeath revert line
     for first, second, tag in [(alloc, gct, "alloc,gct"), (gct, alloc, "gct,alloc")]:
         out, code = run(
             ["java", f"-agentpath:{first}", f"-agentpath:{second}", "-XX:+UseG1GC",
-             "-cp", f"{REPO}/experiments/allocation-tracker", "Demo"], timeout=120)
+             "-cp", alloc_cp, "Demo"], timeout=120)
         assert code == 0, f"[{tag}] exit {code}:\n{out}"
         assert "PASS: allocation-tracker demo completed" in out, f"[{tag}]\n{out}"
         assert re.search(r"slow-path \(mem_allocate\) allocations: [1-9]", out), \
@@ -189,7 +230,7 @@ def test_gc_toggle_vmdeath_message():
     out, code = run([
         "java", "-Xmx512m", "-Xms64m",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 0, f"exit {code}:\n{out}"
     assert "VMDeath — all patches restored" in out, \
@@ -201,7 +242,7 @@ def test_gc_toggle_jvm_stable():
     out, code = run([
         "java", "-Xmx512m", "-Xms64m", "-XX:+UseG1GC",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 0, f"exit {code}:\n{out}"
     assert "A fatal error has been detected" not in out, out[-2000:]
@@ -213,7 +254,7 @@ def test_gc_toggle_suppressed_count_nonzero():
     out, code = run([
         "java", "-Xmx512m", "-Xms64m",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 0, f"exit {code}:\n{out}"
     m = re.search(r"GC attempts suppressed while disabled:\s*(\d+)", out)
@@ -228,7 +269,7 @@ def test_gc_toggle_parallel_gc_degrades_honestly():
         "java", "-Xmx512m", "-Xms64m", "-XX:+UseParallelGC",
         "-Xlog:gc*:stdout:level,tags",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 1, \
         f"expected honest DEMO-FAIL exit 1 under ParallelGC, got {code}:\n{out}"
@@ -243,7 +284,7 @@ def test_gc_toggle_load_message():
     out, code = run([
         "java", "-Xmx512m", "-Xms64m",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 0, f"exit {code}:\n{out}"
     assert "agent loaded" in out, f"Missing 'agent loaded' log:\n{out}"
@@ -256,7 +297,7 @@ def test_gc_toggle_native_registration_fires():
     out, code = run([
         "java", "-Xmx512m", "-Xms64m",
         f"-agentpath:{agent('gc-toggle')}",
-        "-cp", f"{REPO}/gc-toggle", "GcToggle",
+        "-cp", GC_TOGGLE_CP, "GcToggle",
     ], timeout=120)
     assert code == 0, f"exit {code}:\n{out}"
     assert "GcToggle class loaded" in out, \

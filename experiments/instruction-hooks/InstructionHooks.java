@@ -17,7 +17,10 @@ public class InstructionHooks {
     /** Attach the counting hook to a bytecode (e.g. "iadd"). Returns success. */
     public static native boolean hook(String opcode);
 
-    /** How many times the hooked bytecode has fired. -1 if never hooked. */
+    /**
+     * How many times the bytecode has fired while hooked (the count survives
+     * unhooking). -1 if the opcode name is unknown or the agent is inert.
+     */
     public static native long count(String opcode);
 
     /** Revert every hook, restoring the interpreter dispatch tables. */
@@ -63,8 +66,8 @@ public class InstructionHooks {
         System.out.println("    hook installed: " + ok);
 
         if (!ok) {
-            // Discovery + dispatch-patch work everywhere; the register-preserving
-            // hook wrapper is currently x86_64-only.
+            // Discovery works everywhere; the register-preserving hook wrapper
+            // exists only for x86_64 and aarch64.
             System.out.println("\n[3] SKIP — hooking not available on this platform "
                 + "(discovery verified above)");
             System.out.println("=== done ===");

@@ -1,48 +1,51 @@
 /*
- * safepoint-logger: logs JVM VM operations to stdout with name, duration, thread.
+ * safepoint-logger: log every HotSpot VM operation (the work the VM thread
+ * runs, usually at a safepoint) with its name, wall-clock duration and
+ * thread, and print a per-operation summary at VM exit.
  *
- * Technique (primary): hp::VtablePatch on the doit_prologue / doit_epilogue
- *   slots of CONCRETE VM op vtables across ALL collectors (G1, Serial,
- *   Parallel, Z phases) plus the thread/heap dump ops in __DATA_CONST.
- *   Patching the abstract VM_Operation base vtable is INERT — dispatch always
- *   goes through the concrete subclass vtable, and every op family overrides
- *   the hooks somewhere in its chain (collections via VM_GC_Operation, the
- *   rest via VM_Operation). Each subclass table is patched individually; the
- *   correct impl-family anchor (VM_GC_Operation vs VM_Operation) is PROBED
- *   per class at load time; a reverse map (vtable → originals) lets the
- *   replacement call the family-correct implementation.
+ *   stdout: [safepoint] G1CollectFull 0.761ms thread=VM Thread
+ *   stderr at exit:
+ *     [safepoint-summary] per-op wall-clock pauses (count, total, max):
+ *     [safepoint-summary] G1CollectFull      count=460 total=1531.588ms max=4.726ms
  *
- * Technique (fallback): JVMTI GarbageCollectionStart + GarbageCollectionFinish
- *   events.   Emits "[safepoint] GC" lines (unnamed, durations approximate)
- *   when no concrete vtable could be patched. On a patched run a GC op may
- *   legitimately be logged twice — once by the vtable hook (named), once by
- *   the JVMTI fallback (unnamed).
+ * Technique — hp::VtablePatch on doit_prologue / doit_epilogue of CONCRETE
+ * VM operation vtables (G1, Serial, Parallel, ZGC phases, thread/heap dumps):
+ *   - Patching the abstract VM_Operation vtable would be inert: dispatch goes
+ *     through the concrete subclass's own vtable copy of the slot.
+ *   - Collection ops inherit the hooks from VM_GC_Operation, the others from
+ *     VM_Operation; which one applies is probed per class at load time.
+ *   - The hooks run in different families, so the replacement looks up the
+ *     right original through a reverse map vtable → originals (g_op_hooks).
+ *   - prologue records the start time and op name in thread-local storage,
+ *     epilogue computes the duration; both run on the requesting thread.
+ *   - VM_Operation::name() is called through the op's own vtable; its slot
+ *     is found with hp::find_vtable_slot (never hard-coded).
  *
- * VM_Operation::name() is read from the op object's vtable; the slot index is
- * resolved at load time via hp::find_vtable_slot (never hardcoded).
+ * Additionally, JVMTI GarbageCollectionStart/Finish events always log an
+ * unnamed "[safepoint] GC <ms>" line — the only output if no vtable could be
+ * patched (unknown JVM build), and a second, unnamed line per GC otherwise.
  *
- * Output: [safepoint] VM_G1CollectForAllocation 4.2ms thread=main
+ * Hot-path rules (AGENTS.md rule 8): the hooks use clock_gettime, snprintf
+ * into stack buffers, write(2), atomics and a fixed table — no malloc, no JVM
+ * calls. All patches are reverted at VMDeath and in Agent_OnUnload.
  *
- * Dashboard: the epilogue hook also aggregates count / total / max pause time
- *   per op name into a fixed, lock-free table keyed by the (process-stable)
- *   VM_Operation::name() pointer, printed as a [safepoint-summary] table at
- *   VMDeath. Aggregation is async-signal-safe: atomics + a single string copy
- *   at bucket-claim time, no malloc, no JVM calls.
+ * Options: quiet / verbose (log level of the agent's own messages).
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia, SapMachine 25 x86_64 Linux.
  */
 
-#include "../hotpatch/hotpatch.h"
+#include "hotpatch/hotpatch.h"
 #include "hotpatch/hotpatch_jni.h"
+
 #include <jvmti.h>
+#include <pthread.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <cstdio>
-#include <cstdlib>
-#include <unistd.h>
-#include <pthread.h>
-#include <stdint.h>
-#include <atomic>
 
 // VM_Operation::name() slot is resolved at runtime by scanning the vtable —
 // never hardcode a slot number (they shift between JDK versions).
@@ -64,13 +67,17 @@ struct OpVtableHooks {
     prologue_fn_t orig_prologue;
     epilogue_fn_t orig_epilogue;
 };
+// Entries are published (release) BEFORE their slots are patched and never
+// removed, so a hook can always find its originals — also for an op that
+// entered the hook just before the VMDeath revert.
 static OpVtableHooks g_op_hooks[48];
-static size_t g_op_hooks_n = 0;
+static std::atomic<size_t> g_op_hooks_n{0};
 
 static const OpVtableHooks* find_hooks(void* op) {
     void** vt = op ? *(void***)op : nullptr;
     if (!vt) return nullptr;
-    for (size_t i = 0; i < g_op_hooks_n; i++) {
+    const size_t n = g_op_hooks_n.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
         if (g_op_hooks[i].vtable == vt) return &g_op_hooks[i];
     }
     return nullptr;
@@ -78,7 +85,7 @@ static const OpVtableHooks* find_hooks(void* op) {
 
 // Per-thread start time and op name for matching prologue→epilogue.
 // thread_local storage, NOT malloc'd TLS from pthread_setspecific: the
-// prologue hook runs on the VMThread inside doit_prologue (JVM locks held —
+// prologue hook runs inside doit_prologue on the requesting thread (JVM locks held —
 // Heap_lock for GC ops), where malloc is a rule-8 violation. A thread_local
 // POD is allocated by the TLS machinery outside our control and the access
 // itself is just a base-pointer load.
@@ -106,8 +113,11 @@ static const char* op_name(void* op) {
 }
 
 static void log_safepoint(const char* name, double ms) {
-    char tname[64] = "unknown";
+    // OS-level thread name: async-signal-safe, no JVM call (rule 8). Linux caps
+    // it at 15 chars, so "Signal Dispatcher" is logged as "Signal Dispatch".
+    char tname[64] = "";
     pthread_getname_np(pthread_self(), tname, sizeof(tname));
+    if (!tname[0]) snprintf(tname, sizeof(tname), "(unnamed)"); // e.g. the launcher's main thread
     char buf[256];
     int n = snprintf(buf, sizeof(buf), "[safepoint] %s %.3fms thread=%s\n", name ? name : "?", ms,
                      tname);
@@ -142,47 +152,41 @@ static OpBucket g_buckets[64];
 static std::atomic<uint64_t> g_unbucketed_ops{0};
 static std::atomic<uint64_t> g_unbucketed_ns{0};
 
+// Bucket for `name`, claiming a free one on first sight; nullptr if the table is full.
+static OpBucket* bucket_for(const char* name) {
+    for (OpBucket& b : g_buckets) {
+        const char* key = b.key.load(std::memory_order_acquire);
+        if (key == nullptr) {
+            const char* expected = nullptr;
+            if (b.key.compare_exchange_strong(expected, name, std::memory_order_acq_rel)) {
+                snprintf(b.name, sizeof(b.name), "%s", name); // copy the text once, at claim
+                return &b;
+            }
+            key = expected; // lost the race: the winner's key
+        }
+        if (key == name) return &b;
+    }
+    return nullptr;
+}
+
 static void record_safepoint(const char* name, uint64_t dur_ns) {
-    if (!name) {
+    OpBucket* b = name ? bucket_for(name) : nullptr;
+    if (!b) { // unnamed, or table full: fold into the overflow counters
         g_unbucketed_ops.fetch_add(1, std::memory_order_relaxed);
         g_unbucketed_ns.fetch_add(dur_ns, std::memory_order_relaxed);
         return;
     }
-    // Find the bucket for this name pointer, claiming a free one if needed.
-    for (size_t i = 0; i < sizeof(g_buckets) / sizeof(g_buckets[0]); i++) {
-        OpBucket& b = g_buckets[i];
-        const char* k = b.key.load(std::memory_order_acquire);
-        if (k == name) goto found;
-        if (k == nullptr) {
-            const char* expected = nullptr;
-            if (b.key.compare_exchange_strong(expected, name, std::memory_order_acq_rel)) {
-                // We claimed it — copy the text once, before counting.
-                snprintf(b.name, sizeof(b.name), "%s", name);
-                goto found;
-            }
-            // Lost the CAS race: expected now holds the winner's key; retry it.
-            if (expected == name) goto found;
-            continue;
-        }
-        continue;
-    found:
-        b.count.fetch_add(1, std::memory_order_relaxed);
-        b.total_ns.fetch_add(dur_ns, std::memory_order_relaxed);
-        uint64_t prev = b.max_ns.load(std::memory_order_relaxed);
-        while (dur_ns > prev &&
-               !b.max_ns.compare_exchange_weak(prev, dur_ns, std::memory_order_relaxed)) {}
-        return;
-    }
-    // Table full — fold into the overflow counters rather than dropping.
-    g_unbucketed_ops.fetch_add(1, std::memory_order_relaxed);
-    g_unbucketed_ns.fetch_add(dur_ns, std::memory_order_relaxed);
+    b->count.fetch_add(1, std::memory_order_relaxed);
+    b->total_ns.fetch_add(dur_ns, std::memory_order_relaxed);
+    uint64_t prev = b->max_ns.load(std::memory_order_relaxed);
+    while (dur_ns > prev &&
+           !b->max_ns.compare_exchange_weak(prev, dur_ns, std::memory_order_relaxed)) {}
 }
 
 static void print_safepoint_summary() {
     fprintf(stderr, "[safepoint-summary] per-op wall-clock pauses (count, total, max):\n");
     int populated = 0;
-    for (size_t i = 0; i < sizeof(g_buckets) / sizeof(g_buckets[0]); i++) {
-        OpBucket& b = g_buckets[i];
+    for (OpBucket& b : g_buckets) {
         if (!b.key.load(std::memory_order_acquire)) continue;
         populated++;
         uint64_t n = b.count.load();
@@ -198,7 +202,7 @@ static void print_safepoint_summary() {
         fprintf(stderr, "[safepoint-summary] no named VM-op pauses recorded\n");
 }
 
-static bool JNICALL replacement_prologue(void* op) {
+static bool replacement_prologue(void* op) {
     OpCtx& ctx = t_ctx;
     ctx.name = op_name(op);
     ctx.start_ns = now_ns();
@@ -206,7 +210,7 @@ static bool JNICALL replacement_prologue(void* op) {
     return h && h->orig_prologue ? h->orig_prologue(op) : true;
 }
 
-static void JNICALL replacement_epilogue(void* op, bool op_succeeded) {
+static void replacement_epilogue(void* op, bool op_succeeded) {
     uint64_t end_ns = now_ns();
     const OpVtableHooks* h = find_hooks(op);
     if (h && h->orig_epilogue) h->orig_epilogue(op, op_succeeded);
@@ -218,7 +222,8 @@ static void JNICALL replacement_epilogue(void* op, bool op_succeeded) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// JVMTI GC event fallback (used when vtable patch cannot cover GC operations)
+// JVMTI GC events: unnamed "[safepoint] GC" lines (the only output when no
+// vtable could be patched). Start and finish both run on the VM thread.
 
 static uint64_t g_gc_start_ns = 0;
 
@@ -300,31 +305,69 @@ static const char* k_anchor_classes[] = {"VM_GC_Operation", "VM_Operation"};
 // The impl anchor is probed: VM_GC_Operation for real collections, plain
 // VM_Operation for concurrent-cycle and dump ops.
 static int try_patch_class(const char* cls) {
-    if (g_op_hooks_n >= sizeof(g_op_hooks) / sizeof(g_op_hooks[0])) return -1;
-    for (const char* impl : k_anchor_classes) {
-        hp::SlotSpec pro_spec{"libjvm", cls, "doit_prologue", nullptr, impl};
-        hp::SlotSpec epi_spec{"libjvm", cls, "doit_epilogue", nullptr, impl};
-        // Probe misses are expected per class (only one anchor family applies),
-        // so mute ERR noise while scanning; success still logs at INFO.
-        int saved_level = hp::g_log_level;
-        hp::g_log_level = -1;
-        int pro_slot = hp::find_vtable_slot(pro_spec);
-        int epi_slot = pro_slot < 0 ? -1 : hp::find_vtable_slot(epi_spec);
-        hp::g_log_level = saved_level;
-        if (pro_slot < 0 || epi_slot < 0) continue; // this anchor is not this class's family
+    const size_t n = g_op_hooks_n.load(std::memory_order_relaxed);
+    if (n >= sizeof(g_op_hooks) / sizeof(g_op_hooks[0])) return -1;
+    // Each hook is probed independently: a class may override only one of the
+    // two (VM_HeapDumper overrides doit_prologue but inherits doit_epilogue).
+    // Anchors: VM_GC_Operation, VM_Operation (inherited implementation), then
+    // the class itself (it overrides the hook, so the vtable slot holds the
+    // class's own doit_prologue/doit_epilogue — VM_PrintThreads, VM_ThreadDump,
+    // VM_HeapDumper). Probe misses are expected, so mute ERR noise.
+    hp::SlotSpec pro_spec{};
+    hp::SlotSpec epi_spec{};
+    int pro_slot = -1;
+    int epi_slot = -1;
+    const char* impl_pro = nullptr;
+    const char* impl_epi = nullptr;
+    const char* anchors[] = {k_anchor_classes[0], k_anchor_classes[1], cls};
+    int saved_level = hp::g_log_level;
+    hp::g_log_level = -1;
+    for (const char* impl : anchors) {
+        if (pro_slot < 0) {
+            hp::SlotSpec sp{"libjvm", cls, "doit_prologue", nullptr, impl};
+            int s = hp::find_vtable_slot(sp);
+            if (s >= 0) {
+                pro_spec = sp;
+                pro_slot = s;
+                impl_pro = impl;
+            }
+        }
+        if (epi_slot < 0) {
+            hp::SlotSpec sp{"libjvm", cls, "doit_epilogue", nullptr, impl};
+            int s = hp::find_vtable_slot(sp);
+            if (s >= 0) {
+                epi_spec = sp;
+                epi_slot = s;
+                impl_epi = impl;
+            }
+        }
+    }
+    hp::g_log_level = saved_level;
+    if (pro_slot < 0 || epi_slot < 0) {
+        HP_DBG("safepoint-logger: no prologue/epilogue anchor matched vtable of %s — skipped", cls);
+        return 0;
+    }
+    {
+        // Publish the originals before the hooks can see this vtable.
+        auto* sym =
+            static_cast<void**>(hp::find_symbol("libjvm", hp::make_vtable_sym(cls).c_str()));
+        if (!sym) return 0;
+        void** vt = sym + 2; // Itanium: offset-to-top, RTTI, then the function slots
+        g_op_hooks[n] = OpVtableHooks{vt, (prologue_fn_t)vt[pro_slot], (epilogue_fn_t)vt[epi_slot]};
+        g_op_hooks_n.store(n + 1, std::memory_order_release);
+
         auto& pro = g_ctx.patch_vtable(pro_spec, (prologue_fn_t)replacement_prologue);
         if (!g_ctx.ok()) return -1;
         auto& epi = g_ctx.patch_vtable(epi_spec, (epilogue_fn_t)replacement_epilogue);
         if (!g_ctx.ok()) return -1;
-        // slot_ptr is &vtable[slot]; step back to the function-pointer base.
-        void** vt = pro.slot_ptr - pro_slot;
-        g_op_hooks[g_op_hooks_n++] = OpVtableHooks{vt, pro.orig, epi.orig};
-        HP_DBG("safepoint-logger: hooked %s via %s anchor (prologue slot %d, epilogue slot %d)",
-               cls, impl, pro_slot, epi_slot);
+        if (pro.orig != g_op_hooks[n].orig_prologue || epi.orig != g_op_hooks[n].orig_epilogue) {
+            HP_ERR("safepoint-logger: %s vtable changed while patching", cls);
+            return -1;
+        }
+        HP_DBG("safepoint-logger: hooked %s (prologue slot %d via %s, epilogue slot %d via %s)",
+               cls, pro_slot, impl_pro, epi_slot, impl_epi);
         return 1;
     }
-    HP_DBG("safepoint-logger: no prologue/epilogue anchor matched vtable of %s — skipped", cls);
-    return 0;
 }
 
 static bool patch_all() {
@@ -367,7 +410,6 @@ static bool patch_all() {
         if (r < 0) {
             HP_ERR("safepoint-logger: vtable patch failed — falling back to JVMTI GC events");
             g_ctx.revert_all();
-            g_op_hooks_n = 0;
             return false;
         }
         n_patched += r;
@@ -393,7 +435,6 @@ static void revert_all() {
     // g_ctx.shutdown() = revert + delete + disarm the static-dtor path; without
     // it the ~AgentContext at CRT teardown logged a spurious "0 patches reverted".
     g_ctx.shutdown();
-    g_op_hooks_n = 0;
     if (was_patched) HP_INFO("safepoint-logger: patches reverted");
 }
 

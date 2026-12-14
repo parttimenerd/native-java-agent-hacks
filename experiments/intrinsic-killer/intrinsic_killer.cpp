@@ -24,7 +24,9 @@
  * Note: to kill only SOME methods, decode the methodHandle and decide per
  * method.  Here we indiscriminately nuke everything for the demo.
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * A class named `Demo` gets the native `deniedIntrinsics()` (veto counter).
+ *
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia, SapMachine 25 x86_64 Linux.
  * Category: 🤔 Research / perf forensics
  */
 
@@ -33,30 +35,27 @@
 #include <atomic>
 #include <string.h>
 
-#include "hotpatch/hotpatch.h"
+#include "../../hotpatch/hotpatch.h"
 #include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 
 using is_intrinsic_fn_t = bool (*)(void* self, const void* methodHandle);
 
 static hp::AgentContext g_ctx("intrinsic-killer");
-static is_intrinsic_fn_t g_orig = nullptr;
 static std::atomic<uint64_t> g_denied{0};
-static jvmtiEnv* g_jvmti = nullptr;
 
 // ── replacement ──────────────────────────────────────────────────────────────
 
-static bool replacement_is_intrinsic_supported(void* self, const void* method) {
-    // No veto filter: deny everything.  To be surgical, compare the
-    // methodHandle here (klass mirror + name via gHotSpotVMStructs offsets).
+// Runs on a C2 CompilerThread (no safepoint, no JVM lock held). The original
+// is never consulted: we veto unconditionally. To be surgical, keep the
+// original from patch_vtable(...).orig, decode the methodHandle here (klass +
+// name via gHotSpotVMStructs offsets) and forward for methods you keep.
+static bool replacement_is_intrinsic_supported(void* /*self*/, const void* /*method*/) {
     uint64_t n = g_denied.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 10 || (n % 1000) == 0) {
         HP_INFO("intrinsic-killer: denied intrinsic #%lu — C2 will compile the plain Java body",
                 (unsigned long)n);
     }
-    (void)g_orig; // never consulted — we veto unconditionally
-    (void)self;
-    (void)method;
     return false; // "no intrinsic available"
 }
 
@@ -104,19 +103,27 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*/) {
     hp::g_log_level = hp::parse_log_level(options);
-    if (vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti) return JNI_ERR;
+    jvmtiEnv* jvmti = nullptr;
+    if (vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        HP_ERR("intrinsic-killer: GetEnv failed");
+        return JNI_ERR;
+    }
 
-    auto& p = g_ctx.patch_vtable<is_intrinsic_fn_t>(C2COMPILER_IS_INTRINSIC_SUPPORTED,
-                                                    replacement_is_intrinsic_supported);
-    if (!g_ctx.ok()) return JNI_ERR;
-    g_orig = p.orig;
+    g_ctx.patch_vtable<is_intrinsic_fn_t>(C2COMPILER_IS_INTRINSIC_SUPPORTED,
+                                          replacement_is_intrinsic_supported);
+    if (!g_ctx.ok()) {
+        HP_ERR("intrinsic-killer: C2Compiler::is_intrinsic_supported patch failed");
+        return JNI_ERR;
+    }
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
     cbs.ClassPrepare = cb_class_prepare;
-    if (!hp::setup_events(g_jvmti, "intrinsic-killer", cbs,
+    if (!hp::setup_events(jvmti, "intrinsic-killer", cbs,
                           {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE}))
         return JNI_ERR;
+    HP_INFO("intrinsic-killer: C2Compiler::is_intrinsic_supported patched — all C2 intrinsics "
+            "vetoed");
     return JNI_OK;
 }
 

@@ -5,20 +5,20 @@ Standalone C++ demo of entry-function pointer surgery — the technique behind
 
 ## What it demonstrates
 
-A struct stores a function pointer (`entry_fn`) that is called by callers
-indirectly through the struct. Atomically swapping that pointer redirects all
-future calls through a hook without modifying any call site or vtable.
+A `Method` struct stores an entry-function pointer (`entry_fn`) through which
+every caller dispatches. Atomically swapping that pointer redirects all future
+calls through a hook without modifying any call site or vtable; the saved
+original pointer lets the hook chain to the original and lets the demo revert.
 
 ```
-Struct layout:
-  struct Worker {
-      entry_fn fn;    // ← swap this pointer
-      int value;
-  };
+struct Method {
+    std::atomic<entry_fn_t> entry_fn;   // ← swap this pointer
+    int invoke(int arg) { return entry_fn.load()(arg); }
+};
 
-Before surgery: fn ──► original_work(worker)
-After surgery:  fn ──► hook_work(worker) → original_work(worker)
-After revert:   fn ──► original_work(worker)
+Before surgery: entry_fn ──► original_impl(arg)                 → arg * 2
+After surgery:  entry_fn ──► hook_entry(arg) → original_impl(arg)
+After revert:   entry_fn ──► original_impl(arg)
 ```
 
 This directly mirrors how the JVM dispatches Java method calls: a `Method*`
@@ -28,7 +28,8 @@ them redirects all interpreter dispatches through a stub.
 ## Build & run
 
 ```sh
-make check    # compiles and prints PASS: method-ptr-surgery
+make run      # builds build/demo and runs it
+make check    # prints PASS: method-ptr-surgery
 ```
 
 ## Verified on

@@ -1,270 +1,269 @@
 # tty-capture
 
-Three JVMTI agents that intercept every string the JVM writes through its
-internal `tty` stream (`defaultStream`) — the same stream used by
-`-XX:+PrintCompilation`, deoptimisation notices, SIGQUIT thread dumps, and any
-`tty->print_cr(...)` call in HotSpot source.
+Three JVMTI agents that capture what HotSpot prints through its internal
+`tty` stream: `-XX:+PrintCompilation`, `-XX:+PrintInlining`, SIGQUIT thread
+dumps, and anything else HotSpot sends to `tty->print(...)`. With the
+`capture_ul` option they also capture `-Xlog` output written to stdout/stderr.
 
-| Agent | Binary | What it does |
+| Agent | Library | Output |
 |---|---|---|
-| **tty_compressor** | `libtty_compressor` | Writes a gzip-compressed log file on VM exit |
-| **tty_ws** | `libtty_ws` | Streams each line live to a browser over WebSocket; also writes a gz backup |
-| **tty_jfr** | `libtty_jfr` | Emits each write as a custom JFR event (`me.bechberger.TtyLog`); add `capture_ul` to also hook UL stdout/stderr outputs |
+| **tty_compressor** | `build/libtty_compressor.{so,dylib}` | gzip file (`log_file_<date>_<time>_<pid>.gz`) |
+| **tty_ws** | `build/libtty_ws.{so,dylib}` | live stream to a browser / WebSocket client, plus the same gzip file |
+| **tty_jfr** | `build/libtty_jfr.{so,dylib}` | JFR events `me.bechberger.TtyLog` in your flight recording |
 
-> **Don't need an agent?** Read [`docs/alternatives.md`](docs/alternatives.md) —
+Libraries end in `.so` on Linux and `.dylib` on macOS; the examples below use
+`.so`. Load the agent at JVM startup with `-agentpath:<absolute path>[=<options>]`.
+
+> **Don't need an agent?** [`docs/alternatives.md`](docs/alternatives.md) —
 > `-XX:+UnlockDiagnosticVMOptions -XX:+LogVMOutput -XX:LogFile=jit.log` may be enough.
 
-## Quick start
+## Build
 
 ```sh
-# Build all three agents
-make -C tty-capture all
-
-# Capture JIT compilation log to a gz file (tty_compressor)
-java -agentpath:/path/to/libtty_compressor.dylib=verbose \
-     -XX:+PrintCompilation -cp . MyApp
-# → writes log_file_YYYYMMDD_HHMMSS_<pid>.gz
-
-# Stream live to browser on :7655 (tty_ws)
-java -agentpath:/path/to/libtty_ws.dylib=port=7655 \
-     -XX:+PrintCompilation -cp . MyApp
-# → open http://localhost:7655
-
-# Emit as JFR events (tty_jfr)
-java -agentpath:/path/to/libtty_jfr.dylib \
-     -XX:StartFlightRecording=filename=out.jfr,dumponexit=true \
-     -XX:+PrintCompilation -cp . MyApp
-jfr print --events me.bechberger.TtyLog out.jfr
-
-# Also capture -Xlog:gc (UL output) with any agent:
-java -agentpath:/path/to/libtty_jfr.dylib=capture_ul \
-     -Xlog:gc -XX:StartFlightRecording=filename=out.jfr,dumponexit=true \
-     -cp . MyApp
+make -C tty-capture        # all three agents + test programs, into tty-capture/build/
+make -C tty-capture check  # end-to-end check of all three agents → "PASS: tty-capture"
 ```
 
----
+Needs clang++ (C++20), a JDK 25+ (`JAVA_HOME` or `java` on `PATH`) and zlib
+(`-lz`; on Debian/Ubuntu `apt install zlib1g-dev`). No other libraries: the
+WebSocket handshake's SHA-1 is built in.
+
+## tty_compressor — gzip file
+
+```sh
+java -agentpath:$PWD/tty-capture/build/libtty_compressor.so \
+     -XX:+PrintCompilation -jar app.jar
+# → ./log_file_20261214_152644_80060.gz   (in the JVM's working directory)
+
+zcat log_file_*.gz | less     # macOS: gunzip -c log_file_*.gz | less
+```
+
+```
+160    1       3       java.lang.Object::<init> (1 bytes)
+160    2       3       java.lang.Byte::toUnsignedInt (6 bytes)
+160    3       3       java.lang.String::hashCode (60 bytes)
+```
+
+The file is written at JVM exit (normal exit, `System.exit`, or SIGTERM/Ctrl-C;
+not on SIGKILL or a crash). If nothing was printed through tty, **no file is
+created**.
+
+Every agent prints exactly one status line at startup and one at exit, so you
+always learn where the output went (`quiet` turns both off):
+
+```
+tty-capture[compressor]: capturing tty → /srv/app/log_file_20261214_152644_80060.gz
+...
+tty-capture[compressor]: captured 1108 lines / 8177 bytes → /srv/app/log_file_20261214_152644_80060.gz
+```
+
+With `verbose` you additionally get the internals:
+
+```
+[tty-compressor] log file: /srv/app/log_file_20261214_152644_80060.gz
+[tty-compressor] hooked defaultStream::write (vtable slot 1)
+[tty-compressor] captured 1108 write(s), 8177 bytes raw
+[tty-compressor] wrote /srv/app/log_file_20261214_152644_80060.gz
+[tty-compressor] patch reverted and log closed
+```
+
+Capture GC logging as well, and keep the console quiet:
+
+```sh
+java -agentpath:$PWD/tty-capture/build/libtty_compressor.so=logdir=/var/log/jvm,capture_ul,skip_original_write \
+     -XX:+PrintCompilation -Xlog:gc -jar app.jar
+```
+
+`-Xlog` lines are stored with their `[uptime][level][tags]` decorations, like
+on the console: `[0.348s][info][gc] GC(0) Pause Full (System.gc()) 3M->1M(16M) 1.788ms`
+(the console additionally pads the columns; decorations are fetched from
+HotSpot's own `LogDecorations::decoration()`, and if that cannot be resolved
+the lines are stored undecorated).
+
+**Attach to a running JVM** (also supported, e.g. to start capturing a thread
+dump). `jcmd` splits `key=value` arguments itself, so wrap the options in an
+extra pair of quotes:
+
+```sh
+jcmd <pid> JVMTI.agent_load /abs/path/libtty_compressor.so '"logdir=/tmp,verbose"'
+kill -3 <pid>      # the thread dump now goes into /tmp/log_file_*.gz as well
+```
+
+## tty_ws — live in the browser
+
+```sh
+java -agentpath:$PWD/tty-capture/build/libtty_ws.so=port=7655 \
+     -XX:+PrintCompilation -jar app.jar
+# stderr: tty-capture[ws]: streaming on http://127.0.0.1:7655 (backup → .../log_file_....gz)
+# open http://127.0.0.1:7655    (dashboard: regex filter, auto-scroll, download)
+```
+
+- `GET /` serves the dashboard; `ws://<host>:<port>/ws` is the WebSocket
+  stream (one text frame per line). Any WebSocket client works, e.g.
+  `websocat ws://localhost:7655/ws`.
+- Clients see lines written **after** they connect; the gzip backup
+  (same name and rules as tty_compressor) has everything.
+- **Security:** the server has no authentication or TLS, so it listens on
+  **127.0.0.1 only** by default. `bind=<ipv4>` changes that (`bind=0.0.0.0`
+  exposes everything the JVM prints — including thread dumps and class/method
+  names — to the whole network). Do that only on trusted networks, or keep the
+  default and use an SSH tunnel (`ssh -L 7655:127.0.0.1:7655 host`).
+- Port already in use: the JVM keeps running, the agent prints
+  `cannot listen on port 7655: Address already in use — live streaming
+  disabled, gz backup still written`. Pick another `port=`.
+
+Try it: `make -C tty-capture demo-ws` (runs until Ctrl-C).
+
+## tty_jfr — JFR events
+
+```sh
+java -agentpath:$PWD/tty-capture/build/libtty_jfr.so \
+     -XX:StartFlightRecording=filename=out.jfr \
+     -XX:+PrintCompilation -jar app.jar
+
+jfr print --events me.bechberger.TtyLog out.jfr        # or --json; or open in JMC
+```
+
+```
+me.bechberger.TtyLog {
+  startTime = 15:18:26.229 (2026-12-14)
+  level = ""
+  area = ""
+  message = "319 1338  s    3       java.io.ByteArrayOutputStream::write (32 bytes)"
+  eventThread = "tty-jfr-drain" (javaThreadId = 26)
+}
+```
+
+- One event per line. tty lines have empty `level`/`area`; `-Xlog` lines
+  (with `capture_ul`) carry their level and tag set, e.g.
+  `level = "info"`, `area = "gc"`, `message = "GC(2) Pause Full (System.gc()) 6M->3M(32M) 5.667ms"`.
+- Events are only recorded while a recording runs. Output printed before
+  `-XX:StartFlightRecording` has started (the first few hundred ms) is not in
+  the file; a recording started later with `jcmd <pid> JFR.start` sees output
+  from then on.
+- The event class is defined by the agent itself; nothing needs to be on the
+  class path. In JMC: *Java Virtual Machine → Diagnostics → JVM TTY Write*.
+
+## Options
+
+Comma-separated after `=`: `-agentpath:/path/libtty_compressor.so=logdir=/tmp,verbose`.
+
+| Option | Default | compressor | ws | jfr | Meaning |
+|---|---|:-:|:-:|:-:|---|
+| `logdir=<dir>` | `.` (JVM cwd) | ✓ | ✓ | | Directory for `log_file_<YYYYMMDD>_<HHMMSS>_<pid>.gz`; must exist |
+| `path=<file.gz>` | — | ✓ | ✓ | | Exact output file (if it ends in `.gz`), otherwise same as `logdir=` |
+| `file=<...>` | — | ✓ | ✓ | | Alias for `path=` |
+| `port=<1-65535>` | `7655` | | ✓ | | HTTP/WebSocket port |
+| `bind=<ipv4>` | `127.0.0.1` | | ✓ | | Listen address; `0.0.0.0` exposes the unauthenticated stream to the network |
+| `capture_ul` | off | ✓ | ✓ | ✓ | Also capture `-Xlog` output that goes to stdout/stderr |
+| `skip_original_write` | off | ✓ | ✓ | ✓ | Capture only; the console no longer shows the captured output |
+| `verbose` | off | ✓ | ✓ | ✓ | Extra lifecycle messages and capture statistics on stderr |
+| `quiet` | off | ✓ | ✓ | ✓ | Suppress the one startup and one exit status line (errors are still printed) |
+| `soft_install` | off | ✓ | ✓ | ✓ | Don't report an error if the tty hook cannot be installed |
+
+Unknown options, options the agent does not support (e.g. `port=` for
+tty_compressor), empty values and invalid ports **stop the JVM at startup**
+with a message naming the option and listing the valid ones:
+
+```
+[tty-compressor] ERROR: unknown option 'logdr=/tmp' (options: logdir=<dir>, path=<file.gz|dir>, ...)
+Error occurred during initialization of VM
+```
+
+A log directory that does not exist also stops startup
+(`could not open '/nope/log_file_....gz' for gzip output: No such file or directory`).
+
+## What is captured
+
+| Output | Captured? |
+|---|---|
+| `-XX:+PrintCompilation` | ✓ |
+| `-XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining` | ✓ |
+| Thread dumps from SIGQUIT / `kill -3` (not `jcmd Thread.print`, which answers jcmd) | ✓ |
+| Other `tty` output, e.g. `-XX:+PrintFlagsFinal`, `-XX:+PrintTieredEvents` | ✓ |
+| `-Xlog:...` to stdout (default) or `:stderr` | with `capture_ul` |
+| `-Xlog:...:file=<path>` | ✗ (already a file) |
+| `System.out` / `System.err` | ✗ (Java streams, not tty) |
+
+Unified Logging has no `tty` output: `-Xlog:gc::tty` is rejected by the JVM,
+and `-Xlog:gc:tty` writes a *file* called `tty`. Use `capture_ul` instead.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| No `log_file_*.gz` | Nothing went through tty (add e.g. `-XX:+PrintCompilation`), the JVM was killed with SIGKILL, or you are looking in the wrong directory — the startup status line (`tty-capture[...]: capturing tty → <path>`) shows the path. |
+| `tty hook not installed: defaultStream::write is already redirected by another agent` | Two tty-capture variants (or another tty agent) in one JVM: only the first one hooks tty. `capture_ul` hooks of the others still work. |
+| `already loaded in this JVM — ignoring the duplicate -agentpath` | The same library was given twice; the second one is ignored. |
+| `missing '=<value>' ... wrap the options in an extra pair of quotes` | `jcmd JVMTI.agent_load` without the extra quotes, see above. |
+| `-Xlog` lines missing | Add `capture_ul`; file outputs (`-Xlog:...:file=`) are never captured. |
+| A few lines still on the console with `skip_original_write` | The hook is removed at JVM shutdown; compiler threads still printing then go to the console as usual. |
+| No `TtyLog` events | No recording was running, or the output happened before it started. |
+| `ws-lines-dropped=N` in the ws stats | The browser could not keep up (512-line queue); the gz backup is complete. |
+
+## How it works
+
+1. Resolve the private `tty` symbol in libjvm (Mach-O/ELF symbol scan) and the
+   vtable slot of `defaultStream::write(const char*, size_t)` (by demangled
+   name, no hard-coded slot).
+2. Give that one `defaultStream` object a private copy of its vtable whose
+   `write` slot points at the agent's hook (`hp::InstanceVtablePatch`); every
+   other stream is untouched. The hook records the bytes and calls the
+   original `write` (unless `skip_original_write`).
+3. `capture_ul` patches `LogStdoutOutput::write` / `LogStderrOutput::write`
+   (`hp::VtablePatch`). tty_jfr gets level and tags from
+   `LogDecorations::decoration()` rather than from struct offsets.
+4. Hooks only copy into fixed buffers (no allocation, no JNI — they can run
+   with JVM locks held). tty_compressor/tty_ws flush a 64 KiB buffer with
+   gzip level 9; tty_ws and tty_jfr reassemble writes into lines and hand them
+   to a background thread (socket I/O / JNI `TtyLogEvent.emit`).
+5. At `VMDeath` (and `Agent_OnUnload`) every patch is reverted and the output
+   is flushed and closed.
+
+Shared code lives in `agents/common/agent_common.h` (options, tty and UL
+hooks, gzip buffer, line assembly); `agents/ws/ws_handshake.h` has the
+self-contained SHA-1/base64 for the WebSocket handshake.
 
 ## Layout
 
 ```
 tty-capture/
-├── agents/
-│   ├── common/agent_common.h       shared: LogBuffer, Stats, path helpers, diagnostics
-│   ├── compressor/tty_compressor.cpp
-│   ├── ws/tty_ws.cpp
-│   └── jfr/tty_jfr.cpp + TtyLogEvent.java
-├── test/          Test.java  StressTtyTest.java  GcLogTest.java
-│                  OverheadBench.java  TtyDemo.java
-├── bench/         run_renaissance.sh  measure_overhead.sh  test_matrix.sh
-├── docs/          alternatives.md
-├── samples/       tty_53348.log.gz  (example capture)
-└── Makefile
+├── agents/common/agent_common.h      shared code (see above)
+├── agents/compressor/tty_compressor.cpp
+├── agents/ws/tty_ws.cpp, ws_handshake.h, ws_handshake_test.cpp
+├── agents/jfr/tty_jfr.cpp, TtyLogEvent.java (embedded into the library)
+├── test/      Test, GcLogTest, StressTtyTest, TtyDemo, OverheadBench (workloads)
+├── bench/     measure_overhead.sh, run_renaissance.sh, test_matrix.sh
+├── docs/      alternatives.md
+└── samples/   tty_hijack_53348.log.gz (example capture)
 ```
 
----
-
-## Build
+## Tests
 
 ```sh
-make                          # all three agents + test/Test.class
-make libtty_compressor.dylib  # gz agent only
-make libtty_ws.dylib          # WebSocket agent only
-make libtty_jfr.dylib         # JFR agent only
+make -C tty-capture check       # compressor, ws (incl. handshake unit test), jfr
+make -C tty-capture check-all   # + option errors, path=/logdir=, skip, capture_ul
+python3 -m pytest tests/agents/test_tty_capture.py   # full behavioural suite
 ```
 
-**Requires:** clang++ with C++20, zlib (`-lz`), JVMTI headers, macOS CommonCrypto (WS only).
+The pytest suite runs the workflows above end to end: capture equals console
+output, gzip validity, every option, bad-option messages, SIGTERM flush,
+`jcmd` attach, a real WebSocket client receiving a thread dump, `jfr print`
+of line-shaped events with UL level/tags, and several variants in one JVM.
+Checks run in scratch directories under `/tmp`, never in the source tree.
 
----
+## Benchmarks
 
-## What is captured
+`make bench-overhead` (per-write hook cost), `make bench-renaissance`
+(Renaissance suite, downloads the JAR), `make bench-matrix` (several JDKs ×
+flag combinations). Measured on SapMachine 25, Apple M3 Pro: about 500 ns per
+captured write, < 0.2% wall-clock overhead on Renaissance, ~4× gzip ratio on
+PrintCompilation output.
 
-Anything written through HotSpot's global `tty` (`defaultStream`):
+## Verified on
 
-| Flag / event | Captured? |
-|---|---|
-| `-XX:+PrintCompilation` | ✓ |
-| `-XX:+PrintDeoptimizationDetails` | ✓ |
-| `-XX:+PrintInlining`, `-XX:+PrintNMethods` | ✓ |
-| `-XX:+PrintTieredEvents` | ✓ |
-| SIGQUIT / `kill -3` thread dumps | ✓ |
-| `-Xlog:*::tty` (any UL tag routed to tty) | ✓ |
-| `-Xlog:gc` (UL to stdout, not tty) | ✗ by default · ✓ with `capture_ul` (compressor/ws/jfr) |
-| `-Xlog:gc::stderr` (UL to stderr) | ✗ by default · ✓ with `capture_ul` (compressor/ws/jfr) |
-| `System.out` / `System.err` | ✗ |
+- SapMachine / OpenJDK 25 · aarch64 · macOS Sequoia (also SapMachine 26)
+- SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 
-Route Unified Logging through `tty` with the third `-Xlog` field for selective capture:
-
-```sh
-# GC + safepoints into the gz (only these tags captured):
-java -agentpath:libtty_compressor.dylib \
-     -XX:+PrintCompilation \
-     -Xlog:gc*,safepoint::tty \
-     -cp . MyApp
-```
-
-Or use `capture_ul` to capture **all** UL stdout/stderr output automatically:
-
-```sh
-# Capture everything including -Xlog:gc (stdout) and -Xlog:gc::stderr:
-java -agentpath:libtty_compressor.dylib=capture_ul \
-     -XX:+PrintCompilation \
-     -Xlog:gc \
-     -cp . MyApp
-```
-
----
-
-## tty_compressor
-
-```sh
-java -agentpath:/path/to/libtty_compressor.dylib=logdir=/var/log/jvm,verbose \
-     -XX:+PrintCompilation -Xlog:gc*::tty \
-     -cp . MyApp
-```
-
-Output: `log_file_20260930_121530_12345.gz` — gzip level 9, ~3.9× compression.
-
-**Options:**
-
-| Option | Default | Description |
-|---|---|---|
-| `logdir=<path>` | `.` | Directory for the timestamped `.gz` file |
-| `path=<path>` | — | Exact `.gz` file path, or directory if no `.gz` suffix |
-| `file=<path>` | — | Alias for `path=` |
-| `verbose` | off | Print lifecycle messages and capture stats to stderr |
-| `skip_original_write` | off | Capture without forwarding (silences JVM tty output) |
-| `soft_install` | off | Load even if the vtable hook fails |
-| `capture_ul` | off | Also capture UL output routed to stdout/stderr (e.g. `-Xlog:gc`) |
-
-Unknown or empty-value options fail startup (`JNI_ERR`).
-
-**Dynamic attach** (agent not loaded at startup):
-
-```sh
-jcmd <pid> JVMTI.agent_load /abs/path/libtty_compressor.dylib logdir=/tmp
-```
-
----
-
-## tty_ws
-
-```sh
-java -agentpath:/path/to/libtty_ws.dylib=port=7655,verbose \
-     -XX:+PrintCompilation -Xlog:gc*::tty \
-     -cp . MyApp
-# then open http://localhost:7655
-```
-
-Streams each tty line live to any number of browser tabs. Also writes a gz
-backup on VM exit (same naming convention as tty_compressor).
-
-**Options:**
-
-| Option | Default | Description |
-|---|---|---|
-| `port=<n>` | `7655` | HTTP/WebSocket listen port (1–65535) |
-| `logdir=<path>` | `.` | Directory for the gz backup |
-| `path=<path>` / `file=<path>` | — | Exact gz file path or directory |
-| `verbose` | off | Lifecycle messages to stderr |
-| `skip_original_write` | off | Capture without forwarding |
-| `soft_install` | off | Load even if the hook fails |
-| `capture_ul` | off | Also capture UL output routed to stdout/stderr |
-
----
-
-## tty_jfr
-
-```sh
-java -agentpath:/path/to/libtty_jfr.dylib \
-     -XX:StartFlightRecording=filename=out.jfr,dumponexit=true \
-     -XX:+PrintCompilation \
-     -cp . MyApp
-jfr print --events me.bechberger.TtyLog out.jfr
-```
-
-Hooks `_tty` (for `PrintCompilation` etc.) by default. Add `capture_ul` to also
-capture `-Xlog:...:stdout` / `:stderr` output via `LogStdoutOutput` /
-`LogStderrOutput`, without needing `::tty` routing.
-
-**Options:**
-
-| Option | Default | Description |
-|---|---|---|
-| `verbose` | off | Lifecycle messages to stderr |
-| `capture_ul` | off | Also capture UL output routed to stdout/stderr (e.g. `-Xlog:gc`) |
-| `skip_original_write` | off | Capture without forwarding (silences JVM tty output) |
-| `soft_install` | off | Load even if a vtable hook fails |
-
----
-
-## Test suite
-
-```sh
-make check-all          # 27 checks across all three agents
-make check              # compressor basics
-make check-ws           # WS agent basics
-make check-jfr          # JFR events present in recording
-make bench-overhead     # per-write hook cost (4-configuration micro-benchmark)
-make bench-renaissance  # Renaissance suite overhead (downloads JAR on first run)
-```
-
-**Check coverage:**
-
-| Area | Checks |
-|---|---|
-| compressor: gz written, bytes, compile lines | `check` |
-| compressor: verbose, stats, logdir, path-gz, file-alias | `check-verbose` `check-stats` `check-logdir` `check-path-gz` `check-file-alias` |
-| compressor: skip, unknown-opt, empty values, PID in name | `check-skip` `check-unknown-opt` `check-empty-path` `check-empty-logdir` `check-pid` |
-| compressor: no-tty → no gz, soft_install, stress, gz integrity | `check-no-flags-empty` `check-soft-install` `check-stress` `check-gz-content` |
-| GC routing: `::tty` captured, `::stdout` not captured | `check-gc-tty` `check-gc-ul-not-captured` |
-| WS: gz backup, verbose, skip, unknown-opt, gz valid | `check-ws` `check-ws-verbose` `check-ws-skip` `check-ws-unknown-opt` `check-ws-gz` |
-| JFR: events present, verbose, unknown-opt, skip, soft_install, capture_ul | `check-jfr` `check-jfr-verbose` `check-jfr-unknown-opt` `check-jfr-skip` `check-jfr-soft-install` `check-jfr-ul` |
-
----
-
-## Overhead (tty_compressor)
-
-Measured on SapMachine 25, aarch64, Apple M3 Pro.
-
-| Run | Mean inner-loop time | Notes |
-|---|---|---|
-| No agent, no PrintCompilation | ~240 ms | baseline |
-| + `-XX:+PrintCompilation` | ~242 ms | JIT logging cost |
-| + agent, no PrintCompilation | ~241 ms | hook inactive |
-| + agent + PrintCompilation | ~243 ms | hook active |
-| **Net hook overhead** | **~1 ms / ~2000 writes** | **≈ 500 ns/write** |
-
-Renaissance suite (4 workloads, 3 reps each): **< 0.20% wall-clock overhead**.
-
-Compression: 2 593 B raw → 667 B gzip = **3.9× ratio, 74% smaller**.
-
-Run `make bench-overhead` and `make bench-renaissance` to reproduce on your machine.
-
----
-
-## Compatibility
-
-Verified on **SapMachine / OpenJDK 11, 17, 21, 25** — aarch64 macOS Sequoia  
-SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
-`defaultStream` vtable slot 1 = `write(const char*, size_t)` across all versions.
-
-Run `make bench-matrix` (or `bash bench/test_matrix.sh`) to validate against
-multiple Java installations.
-
-**Windows:** `HP_SLOT_ARGS` uses `unsigned long` for mangling; on LLP64 Windows
-this diverges from `size_t`. Verify the mangled symbol before claiming Windows
-support. See the note in `agents/compressor/tty_compressor.cpp`.
-
----
-
-## Technique
-
-Per-instance vtable swap on the heap-allocated `defaultStream` object:
-
-1. Resolve `_tty` in `libjvm` via Mach-O `LC_SYMTAB` scanning.
-2. `malloc` a private copy of the vtable, patch slot 1 (`write`), swap the vptr atomically.
-3. `hooked_write` buffers writes into a fixed `LogBuffer`; calls through to the original.
-4. On `VMDeath`, flush + gzip (level 9) + close.
-
-No `vm_protect`, no safepoint, no JVMTI instrumentation APIs. Reverting swaps the vptr back.
-Details: [`hotpatch/README.md`](../hotpatch/README.md).
+`HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long)` assumes
+LP64 (`size_t` == `unsigned long`); Windows is not supported.

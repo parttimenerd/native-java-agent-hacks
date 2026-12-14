@@ -13,7 +13,8 @@ hs_err_pid*.log
 renaissance-*.jar
 hotpatch/hotpatch_test
 hotpatch/Testing/
-hotpatch/build/
+# Every agent builds into <dir>/build/ (libs, demo classes, test binaries).
+build/
 hotpatch/build-local/
 hotpatch/build-j21/
 hotpatch/build-j24/
@@ -26,6 +27,4 @@ __pycache__/
 # hotpatch standalone test harness (built by hotpatch/tests/Makefile)
 hotpatch/tests/hotpatch_standalone_tests
 
-# tty-jfr: build-generated class embedding header (generated from TtyLogEvent.class)
-tty-capture/agents/jfr/tty_log_event_bytes.h
 techniques/*/demo

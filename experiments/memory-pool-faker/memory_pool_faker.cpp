@@ -1,8 +1,12 @@
 /*
  * memory-pool-faker — 🎉 fun vtable hack
  *
- * Patches G1EdenPool::get_memory_usage() (slot 4) — the method JMX calls to
- * report Eden space utilisation via MemoryMXBean and GarbageCollectorMXBean.
+ * Patches G1EdenPool::get_memory_usage() (vtable slot resolved at load time;
+ * slot 4 on SapMachine 25) — the method behind
+ * MemoryPoolMXBean("G1 Eden Space").getUsage(). The replacement calls the
+ * original and divides `used` and `committed` by 100, so monitoring tools see
+ * a nearly empty Eden. The heap itself is untouched. Only G1 has this pool:
+ * under other collectors the patch is installed but never called.
  *
  * Category: 🎉 Fun
  */
@@ -24,8 +28,9 @@ struct MemoryUsage {
 
 // Matches the C++ virtual method signature:
 //   MemoryUsage G1EdenPool::get_memory_usage()
-// On ARM64 the sret buffer is passed in x8; clang handles this automatically
-// when we declare the return type as MemoryUsage.
+// MemoryUsage is returned via a hidden sret buffer (x8 on aarch64, hidden
+// first argument in rdi on x86_64); declaring the real return type lets the
+// compiler follow the same ABI as libjvm.
 using get_memory_usage_fn_t = MemoryUsage (*)(void* self);
 
 // ── globals ───────────────────────────────────────────────────────────────────

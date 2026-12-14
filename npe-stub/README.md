@@ -68,23 +68,32 @@ make sp1   # trigger safepoint mode
 make sp2   # arm/disarm chaos mode
 ```
 
+None of the three is a crash demo: `make check` and the pytest suite run all
+of them and assert sp0 reads a resolved `_state`, sp1's `doit()` runs exactly
+once with `_state == _synchronized`, and sp2 swaps the poll values and restores
+them exactly once (restore is idempotent across VMInit/VMDeath/unload). sp1
+finds the `doit()` slot by vtable scan, because it moved between JDK 25 (own
+`VM_ForceSafepoint::doit`) and JDK 26 (inherited from `VM_EmptyOperation`).
+
 ## Build
 
 ```sh
-make        # builds all 6 .dylib files + TestNPE.class
+make        # builds all 6 .dylib files into build/ + TestNPE/TestNPEEdge classes
 ```
+
+The agents and demo classes are written to `build/`.
 
 ## Run
 
 ```sh
-# Mode 0: NPE becomes ArithmeticException
-java -Xint -agentpath:$PWD/libnpe_hijack_mode0.dylib -cp . TestNPE 0
+# Mode 0: NPE becomes ArithmeticException (interpreter-only — needs -Xint)
+java -Xint -agentpath:$PWD/build/libnpe_hijack_mode0.dylib -cp build TestNPE 0
 
 # Mode 1: NPE becomes IllegalStateException (works without -Xint)
-java -agentpath:$PWD/libnpe_hijack_mode1.dylib -cp . TestNPE 1
+java -agentpath:$PWD/build/libnpe_hijack_mode1.dylib -cp build TestNPE 1
 
 # Mode 2: NPE suppressed (crash demo)
-java -Xint -agentpath:$PWD/libnpe_hijack_mode2.dylib -cp . TestNPE 2
+java -Xint -agentpath:$PWD/build/libnpe_hijack_mode2.dylib -cp build TestNPE 2
 ```
 
 ## Test
@@ -94,12 +103,13 @@ make test    # runs mode 0 + mode 1 (safe modes)
 make test0   # mode 0 only
 make test1   # mode 1 only
 make test2   # mode 2 crash demo (exits non-zero — that's expected)
+make check   # asserts mode 0/1 translation; prints PASS: npe-stub
 ```
 
 Expected output for mode 0:
 
 ```
-npe_hijack: mode 0 — NPE stub → ArithmeticException stub
+npe_hijack: MODE 0 installed — interpreter NPE → ArithmeticException
 TestNPE starting in mode 0
 Caught ArithmeticException: / by zero [NPE was replaced with ArithmeticException!]
 TestNPE finished normally
@@ -118,6 +128,11 @@ TestNPE finished normally
 
 - Mode 0 requires `-Xint` (interpreter-only) to guarantee the stub pointer is
   consulted. The JIT compiles its own NPE dispatch that does not use this pointer.
+- Mode 0 only reaches NPEs raised by a *faulting* null dereference (field
+  load, array access, `athrow` of null). `TestNPEExplicit` documents the
+  negative cases: an explicit `throw new NullPointerException()` never touches
+  the stub, and on JDK 26+ a null-receiver `invokevirtual` is checked
+  explicitly and throws without it — both stay `NullPointerException`.
 - Mode 1 works in both interpreted and compiled modes for exceptions that are
   caught in a *caller* frame: the real handler search runs after the
   `JVMTI_EVENT_EXCEPTION` callback returns, so the re-klassed object matches the
@@ -148,9 +163,12 @@ TestNPE finished normally
   refuses NPE *subclasses*, whose klass bits legitimately differ from exact-NPE
   (`TestNPEEdge subclass`). Check with `jhsdb` or `Unsafe` introspection on
   other JVM versions.
-- With `-XX:-UseCompactObjectHeaders` the markWord carries no klass bits at
-  all: the cached ISE klass bits read as 0 and mode 1 disengages silently
-  (NPEs propagate unchanged, no header is ever written).
+- **Mode 1 needs compact object headers.** They are on by default from JDK 26
+  but opt-in on JDK 25, so run JDK 25 with `-XX:+UseCompactObjectHeaders` (the
+  Makefile targets and tests always pass it). Without them the markWord
+  carries no klass bits: the cached ISE klass bits read as 0 and mode 1
+  disengages with a message telling you to add the flag (NPEs propagate
+  unchanged, no header is ever written).
 
 ## Verified on
 

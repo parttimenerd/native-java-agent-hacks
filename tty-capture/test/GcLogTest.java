@@ -1,52 +1,24 @@
 /**
- * GcLogTest — demonstrates and verifies which JVM diagnostic streams
- * are captured by tty-compressor and which are not.
+ * GcLogTest — workload for checking which JVM diagnostic streams the
+ * tty-capture agents see: JIT compilation, a few System.gc() cycles,
+ * a megamorphic call site and some class loading.
  *
- * Background
- * ----------
- * tty-compressor hooks defaultStream::write, which is the underlying
- * sink for HotSpot's internal `tty` global.  Only output explicitly
- * routed through that stream is captured.
+ * Through tty (defaultStream) — always captured:
+ *   -XX:+PrintCompilation, -XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining,
+ *   SIGQUIT / kill -3 thread dumps
  *
- * CAPTURED (goes through tty / defaultStream):
- *   -XX:+PrintCompilation          — one line per JIT-compiled method
- *   -XX:+PrintDeoptimizationDetails — deoptimisation events
- *   -XX:+PrintInlining              — inlining decisions
- *   -Xlog:<tag>*::tty[:<decorators>] — any Unified-Logging output
- *                                       explicitly routed to the `tty`
- *                                       output destination
- *   SIGQUIT / kill -3               — thread dumps written via tty
+ * Unified Logging (-Xlog) to stdout/stderr — captured only with capture_ul:
+ *   -Xlog:gc, -Xlog:gc:stderr, ...
+ *   (UL has no "tty" output; -Xlog:gc::tty is rejected by the JVM, and
+ *   -Xlog:gc:tty writes a FILE named "tty".)
  *
- * NOT CAPTURED (bypasses defaultStream):
- *   -Xlog:gc                        — UL to stdout (jio_fprintf path)
- *   -Xlog:gc::stderr                — UL to stderr (direct write, not tty)
- *   System.out / System.err         — Java-level streams, bypass tty entirely
- *   -XX:+PrintGCDetails             — deprecated / removed in JDK 14+
+ * Never captured: System.out / System.err (Java streams), -Xlog file outputs.
  *
- * Usage examples (run from the project directory):
- *
- *   # 1. PrintCompilation only — tty output captured
- *   java -agentpath:$PWD/libtty_compressor.dylib=verbose \
- *        -XX:+PrintCompilation -Xlog:disable \
- *        -cp . GcLogTest
- *
- *   # 2. GC UL to tty — GC events also captured
- *   java -agentpath:$PWD/libtty_compressor.dylib=verbose \
- *        -XX:+PrintCompilation \
- *        -Xlog:gc*::tty:uptime,level,tags \
- *        -cp . GcLogTest
- *
- *   # 3. GC UL to stderr — GC events NOT captured (prints to stderr but
- *   #    bypasses tty), only compile events appear in the gz.
- *   java -agentpath:$PWD/libtty_compressor.dylib=verbose \
- *        -XX:+PrintCompilation \
- *        -Xlog:gc::stderr \
- *        -cp . GcLogTest
- *
- *   # 4. All UL to tty (everything captured)
- *   java -agentpath:$PWD/libtty_compressor.dylib=verbose \
- *        -Xlog:all::tty:uptime,level,tags \
- *        -cp . GcLogTest
+ * Examples (build/ holds the agents and this class):
+ *   java -agentpath:$PWD/build/libtty_compressor.so=verbose \
+ *        -XX:+PrintCompilation -cp build GcLogTest            # JIT lines only
+ *   java -agentpath:$PWD/build/libtty_compressor.so=verbose,capture_ul \
+ *        -XX:+PrintCompilation -Xlog:gc -cp build GcLogTest   # JIT + GC lines
  */
 public class GcLogTest {
 
@@ -97,9 +69,7 @@ public class GcLogTest {
         System.out.println("hotCompute sum=" + sum);
         Thread.sleep(150);  // let JIT log flush
 
-        // Phase 2: trigger GC cycles.
-        // Without -Xlog:gc::tty these lines will NOT appear in the gz.
-        // With    -Xlog:gc::tty they WILL appear.
+        // Phase 2: trigger GC cycles (-Xlog:gc lines; captured with capture_ul).
         System.out.println("--- Phase 2: GC pressure ---");
         long waste = 0;
         for (int round = 0; round < 5; round++) {
@@ -121,7 +91,7 @@ public class GcLogTest {
         System.out.println("poly sum=" + polySum);
         Thread.sleep(150);
 
-        // Phase 4: class loading stress (TraceClassLoading also goes through tty)
+        // Phase 4: class loading
         System.out.println("--- Phase 4: class loading ---");
         ClassLoader cl = GcLogTest.class.getClassLoader();
         int loaded = 0;

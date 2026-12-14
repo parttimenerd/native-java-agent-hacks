@@ -9,11 +9,12 @@ threshold itself.
 
 After a GC that may unload classes, the JVM recomputes the Metaspace threshold
 in `MetaspaceGC::compute_new_size()`. That static function reads the committed
-size and the one-shot `_shrink_factor` request flag, then rewrites the static
-`MetaspaceGC::_capacity_until_GC`:
+size and the `_shrink_factor` damping percentage (which it maintains itself:
+reset to 0 by any call that does not shrink, otherwise stepped 0 → 10 → 40 →
+100 on successive shrink attempts), then rewrites the static `MetaspaceGC::_capacity_until_GC`:
 
 - **raise** it → Metaspace may GROW before the next GC-induced collection
-- **lower** it → SHRINK the threshold, triggering an OOM/GC sooner
+- **lower** it → SHRINK the threshold, triggering a GC sooner
 
 Each call is one decision; its outcome is exactly the sign of the delta in
 `_capacity_until_GC` across the call. The agent snapshots
@@ -57,8 +58,9 @@ VMDeath/unload (rule 6). This fix lives in `hotpatch/hotpatch.h` and benefits
 every inline-patching agent.
 
 The hook runs on the VMThread inside a GC epilogue with JVM locks held, so it is
-strictly async-signal-safe (rule 8): atomic loads of the two statics, atomic
-counters, no malloc, no JVM calls.
+strictly async-signal-safe (rule 8): plain loads of the two statics, atomic
+counters, and (verbose only) `snprintf` into a stack buffer + `write(2)` — no
+stdio locks, no malloc, no JVM calls.
 
 ## Build / Test
 
@@ -69,9 +71,11 @@ make test
 
 The demo (`MetaspaceGswDemo`) grows committed Metaspace by retaining many hidden
 classes past a low `-XX:MetaspaceSize`, then releases them and forces GCs, so
-both grow and (after an external `_shrink_factor` request) shrink decisions
-appear. `make check` asserts at least one grow decision, the threshold
-trajectory line, and a clean revert.
+grow decisions always appear (shrink decisions only once the damping has
+ramped up, so they are not guaranteed). `make check` asserts at least one grow
+decision, the threshold trajectory line, and a clean revert.
+
+Options: `quiet` (errors only) | `verbose` (one line per decision).
 
 ## Platform
 

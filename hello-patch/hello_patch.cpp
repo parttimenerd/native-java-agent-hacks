@@ -1,32 +1,34 @@
 /*
- * hello-patch — minimal vtable patch demo
+ * hello-patch — minimal hp::InstanceVtablePatch demo.
  *
- * Patches G1CollectedHeap::name() on the live heap singleton via InstanceVtablePatch
- * to return "[patched] G1" instead of "G1". The patch is visible to Java code
- * through ManagementFactory.getGarbageCollectorMXBeans() (which calls the native
- * through the vtable) and to any diagnostic code that calls heap->name().
+ * Gives the live G1CollectedHeap singleton (Universe::_collectedHeap) a private
+ * vtable copy in which the name() slot points at replacement_name(), so
+ * heap->name() returns "[patched] G1" instead of "G1".  The shared
+ * G1CollectedHeap vtable is never written.
  *
- *     ┌──────────────────────────────────────┐
- *     │  G1CollectedHeap vtable (in __DATA)  │  shared — not patched here
- *     │  slot 0 (RTTI)                       │
- *     │  slot N name() ──────────────────────┼──▶ G1CollectedHeap::name()
- *     │  ...                                 │
- *     └──────────────────────────────────────┘
+ *     heap object                 shared G1CollectedHeap vtable (untouched)
+ *     ┌──────────┐                ┌──────────────────────────────┐
+ *     │ vptr ─┐  │                │ slot N: G1CollectedHeap::name│
+ *     └───────┼──┘                └──────────────────────────────┘
+ *             │                                  ▲
+ *             ▼                                  │ original_name_fn()
+ *     private vtable copy (malloc'd)             │
+ *     ┌──────────────────────────────┐           │
+ *     │ slot N: replacement_name ────┼──► "[patched] " + original → "[patched] G1"
+ *     │ (all other slots copied)     │
+ *     └──────────────────────────────┘
  *
- *     After InstanceVtablePatch:
- *     ┌──────────────────────────────────────┐
- *     │  fake vtable (malloc'd copy)         │  per-object, not shared
- *     │  slot 0 (RTTI, copied)               │
- *     │  slot N name() ──────────────────────┼──▶ replacement_name()
- *     │  ...  (rest copied from original)    │       │
- *     └──────────────────────────────────────┘       └──▶ g_orig(self)
- *                                                         ──▶ G1CollectedHeap::name()
- *                                                              ──▶ "G1"
+ * On VMInit the agent installs the patch and proves it by calling name() the
+ * way HotSpot does — load the object's vptr, index the slot, call — then logs
+ * the result.  On VMDeath (or Agent_OnUnload) it restores the original vptr
+ * and logs how often the replacement ran.
  *
- * Techniques: hp::InstanceVtablePatch (per-object vptr swap), thread_local buffer
- * for the returned string (name() can be called concurrently from diagnostic threads).
+ * Only G1 is supported: with another collector the heap object is not a
+ * G1CollectedHeap, so the agent logs that and installs nothing.
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Options: hotpatch log level — quiet (errors only) | verbose | trace, e.g.
+ *   -agentpath:build/libhello_patch.dylib=quiet
+ * (or HOTPATCH_LOG=error|info|debug|trace in the environment).
  */
 
 #include "../hotpatch/hotpatch.h"
@@ -38,52 +40,77 @@
 using name_fn_t = const char* (*)(void* self);
 
 static hp::InstanceVtablePatch g_patch;
-static name_fn_t g_orig = nullptr;
 static std::atomic<long> g_calls{0};
 
+static name_fn_t original_name_fn() {
+    return reinterpret_cast<name_fn_t>(g_patch.orig);
+}
+
+// Installed in the heap object's private vtable.  name() may be called from
+// several threads concurrently; a thread_local buffer avoids a data race
+// without allocating.
 static const char* replacement_name(void* self) {
-    // name() may be called from diagnostic threads concurrently — thread_local
-    // avoids a data race on a shared buffer without allocating on the heap.
     thread_local char buf[256];
-    const char* real = g_orig(self);
-    snprintf(buf, sizeof buf, "[patched] %s", real);
+    snprintf(buf, sizeof buf, "[patched] %s", original_name_fn()(self));
     g_calls.fetch_add(1, std::memory_order_relaxed);
     return buf;
 }
 
-static std::atomic<bool> g_cleaned{false};
-
-static void JNICALL cb_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*env*/, jthread /*t*/) {
+// Universe::_collectedHeap, or nullptr if it cannot be resolved / is not G1.
+static void* resolve_g1_heap() {
     void* heap_field = hp::find_symbol("libjvm", hp::syms::universe_collected_heap);
     if (!heap_field) {
         HP_ERR("hello-patch: Universe::_collectedHeap symbol not found");
-        return;
+        return nullptr;
     }
     void* heap_obj = *reinterpret_cast<void**>(heap_field);
     if (!heap_obj) {
         HP_ERR("hello-patch: _collectedHeap is null");
-        return;
+        return nullptr;
     }
+    // A G1CollectedHeap's vptr points 2 words (offset-to-top, RTTI) into the
+    // G1CollectedHeap vtable symbol.
+    void* g1_vtable = hp::find_symbol("libjvm", HP_VTABLE(G1CollectedHeap));
+    void** vptr = *reinterpret_cast<void***>(heap_obj);
+    if (!g1_vtable || vptr != static_cast<void**>(g1_vtable) + 2) {
+        HP_ERR("hello-patch: heap is not a G1CollectedHeap (run with -XX:+UseG1GC); "
+               "not patching");
+        return nullptr;
+    }
+    return heap_obj;
+}
+
+// Call heap->name() the way a C++ virtual call does: load the object's vptr
+// and call through the slot — here, the one that now holds our hook.  Returns
+// nullptr if no slot of the live vtable points at replacement_name.
+static const char* name_via_vtable(void* heap_obj) {
+    void** vtable = *reinterpret_cast<void***>(heap_obj);
+    for (int slot = 0; slot < g_patch.nslots_; slot++) {
+        if (vtable[slot] == reinterpret_cast<void*>(replacement_name))
+            return reinterpret_cast<name_fn_t>(vtable[slot])(heap_obj);
+    }
+    return nullptr;
+}
+
+static void JNICALL cb_vm_init(jvmtiEnv* /*jvmti*/, JNIEnv* /*env*/, jthread /*t*/) {
+    void* heap_obj = resolve_g1_heap();
+    if (!heap_obj) return;
 
     // HP_SLOT_ARGS with 'const' anchors the slot search to the const overload,
-    // avoiding accidental match if a non-const overload is added in a future JDK.
+    // avoiding an accidental match if a non-const overload appears in a future JDK.
     if (!g_patch.apply(heap_obj, HP_SLOT_ARGS(G1CollectedHeap, name, const),
                        (void*)replacement_name)) {
         HP_ERR("hello-patch: InstanceVtablePatch for G1CollectedHeap::name() failed");
         return;
     }
-    g_orig = reinterpret_cast<name_fn_t>(g_patch.orig);
 
-    // Self-test: call the replacement directly to prove the hook works and
-    // bump the counter. The result — "[patched] G1" — shows the orig call-through.
-    const char* result = replacement_name(heap_obj);
-    HP_INFO("hello-patch: G1CollectedHeap::name() patched — heap->name() now returns '%s'", result);
+    const char* result = name_via_vtable(heap_obj);
+    HP_INFO("hello-patch: G1CollectedHeap::name() patched — heap->name() now returns '%s'",
+            result ? result : "(hook not found in vtable)");
 }
 
 static void JNICALL cb_vm_death(jvmtiEnv* /*jvmti*/, JNIEnv* /*env*/) {
-    if (g_cleaned.exchange(true)) return;
-    if (g_patch.is_active()) {
-        g_patch.revert();
+    if (g_patch.revert()) {
         HP_INFO("hello-patch: reverted after %ld name() calls", g_calls.load());
     }
 }
@@ -106,6 +133,7 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     return JNI_OK;
 }
 
+// Same cleanup as VMDeath; revert() is a no-op once the vptr is restored.
 JNIEXPORT void JNICALL Agent_OnUnload(JavaVM* /*vm*/) {
     cb_vm_death(nullptr, nullptr);
 }

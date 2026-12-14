@@ -81,7 +81,7 @@ def test_agent_survives_double_load(agent_dir):
     """Loading an agent twice must leave the JVM alive: the second instance
     either chains onto the first (rc 0) or refuses cleanly (rc 1)."""
     lib = agent(agent_dir)
-    out, code = run(["java", f"-agentpath:{lib}", f"-agentpath:{lib}", "-version"],
+    out, code = run(["java", "-XX:+UseG1GC", f"-agentpath:{lib}", f"-agentpath:{lib}", "-version"],
                     timeout=60)
     assert_no_crash(out, code, f"{agent_dir} double-load")
 
@@ -118,6 +118,8 @@ def test_agent_loads_cleanly_on_version(agent_dir, marker):
     """`-version` does no work, so this isolates the load path itself: the
     agent's patch must install cleanly and print its marker."""
     lib = agent(agent_dir)
-    out, code = run(["java", f"-agentpath:{lib}", "-version"], timeout=60)
+    # Several agents hook G1CollectedHeap and refuse cleanly under another
+    # collector; pin G1 so small machines (where ergonomics pick Serial) agree.
+    out, code = run(["java", "-XX:+UseG1GC", f"-agentpath:{lib}", "-version"], timeout=60)
     assert code == 0, f"{agent_dir} -version exited {code}:\n{out}"
     assert marker in out, f"{agent_dir} missing load marker '{marker}':\n{out}"

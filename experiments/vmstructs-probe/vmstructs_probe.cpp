@@ -1,9 +1,32 @@
+/*
+ * vmstructs-probe — print gHotSpotVMStructs entries matching a filter.
+ *
+ * Read-only helper for finding HotSpot struct field offsets at runtime (the
+ * rule-5 way: never hard-code offsets).  Walks the gHotSpotVMStructs table
+ * once in Agent_OnLoad and prints every entry whose type or field name
+ * contains one of the comma-separated filter substrings (case-insensitive):
+ *
+ *   java -agentpath:libvmstructs_probe.dylib=Method,_flags -version
+ *   VMSTRUCT Method::_i2i_entry offset=56
+ *   ...
+ *   [hotpatch] vmstructs-probe: matches=42
+ *
+ * No options (or only a log keyword: quiet/verbose/trace) uses the default
+ * filter "HeapDump,DCmd,file,path,output,name".  At most 16 filter tokens are
+ * used; extra ones are reported and ignored.  Patches nothing, so there is
+ * nothing to revert.
+ *
+ * Note: the offset column of static fields is 0 (their address lives in a
+ * separate column of the table, not printed here).
+ */
+
 #include "hotpatch/hotpatch.h"
 #include "hotpatch/vmstructs.h"
 
 #include <jni.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <unistd.h>
 
@@ -34,15 +57,21 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
         return JNI_ERR;
     }
 
-    const char* filter = options && *options ? options : "HeapDump,DCmd,file,path,output,name";
+    static constexpr int kMaxTokens = 16;
+    const bool use_default = !options || !*options || hp::is_log_keyword(options);
+    const char* filter = use_default ? "HeapDump,DCmd,file,path,output,name" : options;
     HP_INFO("vmstructs-probe: filter=%s", filter);
 
     char filter_copy[256];
     std::snprintf(filter_copy, sizeof(filter_copy), "%s", filter);
-    char* tokens[16]{};
+    char* tokens[kMaxTokens]{};
     int token_count = 0;
-    for (char* tok = std::strtok(filter_copy, ","); tok && token_count < 16;
-         tok = std::strtok(nullptr, ",")) {
+    for (char* tok = std::strtok(filter_copy, ","); tok; tok = std::strtok(nullptr, ",")) {
+        if (token_count == kMaxTokens) {
+            HP_ERR("vmstructs-probe: more than %d filter tokens — ignoring '%s' and later",
+                   kMaxTokens, tok);
+            break;
+        }
         tokens[token_count++] = tok;
     }
 
@@ -61,8 +90,8 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
         if (!type || !field) break;
 
         bool matched = false;
-        for (int i = 0; i < token_count; ++i) {
-            if (contains_ci(type, tokens[i]) || contains_ci(field, tokens[i])) {
+        for (int t = 0; t < token_count; ++t) {
+            if (contains_ci(type, tokens[t]) || contains_ci(field, tokens[t])) {
                 matched = true;
                 break;
             }
@@ -75,7 +104,10 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char* options, void*) {
                                 (unsigned long long)off);
         // snprintf returns the would-be length — clamp to what was written.
         size_t n = len > 0 ? std::min((size_t)len, sizeof(buf) - 1) : 0;
-        if (n > 0) write(STDERR_FILENO, buf, n);
+        if (n > 0) {
+            ssize_t ignored = write(STDERR_FILENO, buf, n);
+            (void)ignored;
+        }
         ++matches;
     }
 

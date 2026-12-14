@@ -37,7 +37,7 @@
 #include <libkern/OSCacheControl.h> // sys_icache_invalidate
 #endif
 
-// ── HotSpot DispatchTable geometry (stable on modern HotSpot lol) ────────────────
+// ── HotSpot DispatchTable geometry (stable across modern HotSpot) ────────────
 // Not readable from gHotSpotVMStructs/IntConstants (TosState and the tables are
 // not exported there), so these are expectations that resolve_symbols() verifies
 // against the ELF symbol sizes of the live tables and refuses to hook on mismatch.
@@ -48,7 +48,7 @@ static_assert(VTOS == NUM_STATES - 1, "vtos is the last TosState");
 // Used only when the symbol size is unavailable (macOS): safe lower bound for _name[].
 static constexpr int FALLBACK_NUM_CODES = 234;
 
-// Resolved by core_init()#
+// ── Resolved by core_init() ──────────────────────────────────────────────────
 
 // clang-format off
 //HotSpot memory                                   agent pointer
@@ -93,11 +93,12 @@ static const char* name_of(int bc) {
 }
 
 // ── The C hook trampoline (called by every wrapper codelet) ──────────────────
-// bc is the opcode (which kind of instruction ran, not which instruction in which method)
-// state tells us whether the top of the operant stack is cached in a register and its type
-// (rax = int/long/ref, xmm0 = float/double, vtos = nothing cached, not an empty stack).
+// bc is the opcode (which kind of instruction ran, not which instruction in
+// which method).  state is the TosState: whether the top of the operand stack
+// is cached in a register and with which type (x86_64: rax = int/long/ref,
+// xmm0 = float/double; vtos = nothing cached, not an empty stack).
 extern "C" void ih_dispatch(uint64_t bc, uint64_t state) {
-    int b = (int)(bc & 0xff); // opcodes including  HotSpot-internal opcodes e.g. fast_igetfield
+    int b = (int)(bc & 0xff); // includes HotSpot-internal opcodes, e.g. fast_igetfield
     g_stat[b].count.fetch_add(1, std::memory_order_relaxed);
     if (ih::hook_fn fn = g_custom_hook.load(std::memory_order_relaxed)) {
         fn(b, (int)state);
@@ -140,38 +141,39 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 // ── Wrapper codelet code generation ──────────────────────────────────────────
 namespace {
 
+// Byte emitter for the wrapper code.  u32/u64 use memcpy because the cursor is
+// generally unaligned (a uint32_t* store would be UB).
 // clang-format off
 struct Emit {
     uint8_t* p; uint8_t* start;
     explicit Emit(void* out) : p((uint8_t*)out), start((uint8_t*)out) {}
-    void b(uint8_t v) { *p++ = v; } //writes 1 byte *p++ means *(p++) and p++ is a post-increment
-    void bytes(std::initializer_list<uint8_t> vs) { for (uint8_t v : vs) b(v); } //writes x bytes
-    void u32(uint32_t v) { memcpy(p, &v, 4); p += 4; } //writes a 4-byte number memcpy is used because p is usually not aligned, a (uint32_t*) cast store would be UB.
-    void u64(uint64_t v) { memcpy(p, &v, 8); p += 8; } //writes a 8-byte number
+    void b(uint8_t v) { *p++ = v; }
+    void bytes(std::initializer_list<uint8_t> vs) { for (uint8_t v : vs) b(v); }
+    void u32(uint32_t v) { memcpy(p, &v, 4); p += 4; }
+    void u64(uint64_t v) { memcpy(p, &v, 8); p += 8; }
     int  len() const { return (int)(p - start); }
 };
 // clang-format on
 
 #if defined(__x86_64__)
-// This generates the trampoline
+// x86_64 wrapper codelet: save everything the interpreter may have live, call
+// ih_dispatch(bc, state) with a 16-byte aligned stack (SysV ABI: rdi, rsi),
+// restore, then jump to the original codelet through an inline literal.
 // clang-format off
 static int build_wrapper(void* out, int bc, int state, void* orig) {
     Emit e(out);
-    e.b(0x9C);                                   // pushfq copies flags to the stack they are poped with popfq again.
-    e.bytes({0x50,0x51,0x52,0x53,0x55,0x56,0x57});          // push rax,rcx,rdx,rbx,rbp,rsi,rdi safe register stuff to the stack
-    for (uint8_t r = 0x50; r <= 0x57; r++) e.bytes({0x41, r}); // push r8..r15 safe register stuff to the stack
-    e.bytes({0x48,0x83,0xEC,0x10});              // sub rsp,16, makes room for xmm0 (there is no push for xmm registers)
-                                                 //0x48-> this is a 64 bit operation,     rsp -> register for the top of the stack pointer
-                                                 //0x83 -> is the opcode, 0xEC is the ModRM 0xEC = 11  101  100        | 11-> a register, 101 -> operation 5 == SUB 100 -> register number 4 == rsp
-                                                 //0x10 -> the number 16
-    e.bytes({0xF3,0x0F,0x7F,0x04,0x24});         // movdqu [rsp],xmm0   xmm0 may be in use and need to be safed the preivews instruction made space for it now we move it
-    e.bytes({0x48,0x89,0xE3});                   // mov rbx,rsp    rbx was already pushed and is callee saved so we can store rsp, rsp needs to be changed see next
-    e.bytes({0x48,0x83,0xE4,0xF0});              // and rsp,-16 round down to the nearest multiple of 16  C code requires the stack pointer to be a multiple of 16 when it's called, or some of its instructions crash
-    e.b(0xBF); e.u32((uint32_t)bc);              // mov edi, bc   This writes bc into the register edi -> Linux C convention says the first argument goes in rdi
-    e.b(0xBE); e.u32((uint32_t)state);           // mov esi, state  This writes state into esi for the second arg
+    e.b(0x9C);                                   // pushfq
+    e.bytes({0x50,0x51,0x52,0x53,0x55,0x56,0x57});          // push rax,rcx,rdx,rbx,rbp,rsi,rdi
+    for (uint8_t r = 0x50; r <= 0x57; r++) e.bytes({0x41, r}); // push r8..r15
+    e.bytes({0x48,0x83,0xEC,0x10});              // sub rsp,16          (room for xmm0; no push for xmm)
+    e.bytes({0xF3,0x0F,0x7F,0x04,0x24});         // movdqu [rsp],xmm0   (cached float/double tos)
+    e.bytes({0x48,0x89,0xE3});                   // mov rbx,rsp         (rbx is saved above and callee-saved)
+    e.bytes({0x48,0x83,0xE4,0xF0});              // and rsp,-16         (ABI: 16-byte aligned at call)
+    e.b(0xBF); e.u32((uint32_t)bc);              // mov edi, bc         (arg 1)
+    e.b(0xBE); e.u32((uint32_t)state);           // mov esi, state      (arg 2)
     e.bytes({0x48,0xB8}); e.u64((uint64_t)(void*)&ih_dispatch); // movabs rax,&ih_dispatch
     e.bytes({0xFF,0xD0});                        // call rax
-    e.bytes({0x48,0x89,0xDC});                   // mov rsp,rbx start cleanup and move everything back
+    e.bytes({0x48,0x89,0xDC});                   // mov rsp,rbx
     e.bytes({0xF3,0x0F,0x6F,0x04,0x24});         // movdqu xmm0,[rsp]
     e.bytes({0x48,0x83,0xC4,0x10});              // add rsp,16
     for (int r = 0x5F; r >= 0x58; r--) e.bytes({0x41,(uint8_t)r}); // pop r15..r8
@@ -326,8 +328,7 @@ static void ih_exec_page_free(void* page, size_t len) {
 // the live tables, so a failure here needs no unwinding beyond releasing the page.
 static bool generate_wrappers(int bc, uint8_t* page, BcHook& h) {
     h.nstates = 0;
-    for (int state = 0; state < NUM_STATES;
-         state++) { // Go over all 10 states, states with an empty cell are skipped
+    for (int state = 0; state < NUM_STATES; state++) { // states with an empty cell are skipped
         void* orig_n = read_entry(g_normal_table, state, bc);
         if (!orig_n) continue;
         void* wrapper = page + h.nstates * WRAPPER_MAX;
@@ -374,11 +375,10 @@ static bool install_dispatch(int bc) {
     BcHook& h = g_bc[bc];
     if (h.patched) return true;
 
-    if (!h.page) { // first hook of this bytecode; a re-hook after unhook reuses the retained RX
-                   // page as-is
-        // Memory for the tampoline writtin in build_wrapper
-        void* page =
-            ih_exec_page_alloc(IH_PAGE_SIZE); // RW; flipped to RX once all wrappers are written
+    // First hook of this bytecode: generate the wrappers into a fresh page (RW,
+    // flipped to RX once written).  A re-hook after unhook reuses that page as-is.
+    if (!h.page) {
+        void* page = ih_exec_page_alloc(IH_PAGE_SIZE);
         if (!page) {
             HP_ERR("exec page alloc failed");
             return false;
@@ -471,7 +471,7 @@ static bool resolve_symbols() {
 namespace ih {
 
 bool core_init(int log_level) {
-    hp::g_log_level = log_level;
+    hp::g_log_level = log_level; // this TU's copy (see instr_core.h)
     for (int i = 0; i < DT_LENGTH; i++) {
         g_stat[i].count.store(0);
         g_stat[i].print.store(0);
@@ -505,9 +505,6 @@ int name_to_bc(const char* name) {
 void* codelet(int bc) {
     if (!g_normal_table || bc < 0 || bc >= DT_LENGTH) return nullptr;
     return read_entry(g_normal_table, VTOS, bc);
-}
-bool has_bytecode(int bc) {
-    return codelet(bc) != nullptr;
 }
 bool is_hooked(int bc) {
     return bc >= 0 && bc < DT_LENGTH && g_bc[bc].patched;

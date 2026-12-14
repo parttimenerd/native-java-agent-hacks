@@ -1,26 +1,32 @@
 include ../../common.mk
 
-TARGET = libjit_cost.$(LIB_EXT)
+BUILD_DIR = build
 
-all: $(TARGET) JitCostDemo.class
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
-$(TARGET): jit_cost.cpp slots.h $(HOTPATCH_H)
+TARGET = $(BUILD_DIR)/libjit_cost.$(LIB_EXT)
+DEMO_CLASS = $(BUILD_DIR)/JitCostDemo.class
+
+all: $(TARGET) $(DEMO_CLASS)
+
+$(TARGET): jit_cost.cpp slots.h $(HOTPATCH_H) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ jit_cost.cpp
 	@echo "Built: $@"
 
-JitCostDemo.class: JitCostDemo.java
-	javac $(JAVAC_FLAGS) JitCostDemo.java
+$(DEMO_CLASS): JitCostDemo.java | $(BUILD_DIR)
+	javac $(JAVAC_FLAGS) -d $(BUILD_DIR) JitCostDemo.java
 
-test: $(TARGET) JitCostDemo.class
+test: $(TARGET) $(DEMO_CLASS)
 	@echo "=== jit-cost smoke test ==="
 	java -XX:+TieredCompilation -XX:CompileThreshold=200 \
 	     -agentpath:$(CURDIR)/$(TARGET) \
-	     -cp . JitCostDemo 2>&1
+	     -cp $(BUILD_DIR) JitCostDemo 2>&1
 
-check: $(TARGET) JitCostDemo.class
+check: $(TARGET) $(DEMO_CLASS)
 	@set -o pipefail; out=$$(java -XX:+TieredCompilation -XX:CompileThreshold=200 \
 	     -agentpath:$(CURDIR)/$(TARGET) \
-	     -cp . JitCostDemo 2>&1); rc=$$?; \
+	     -cp $(BUILD_DIR) JitCostDemo 2>&1); rc=$$?; \
 	printf '%s\n' "$$out" | grep -q 'jit-cost: patched Compiler::compile_method (C1)' \
 	  && printf '%s\n' "$$out" | grep -q 'jit-cost: patched C2Compiler::compile_method (C2)' \
 	  && printf '%s\n' "$$out" | grep -qE '\[jit-cost\] [0-9]+ compilations, [0-9.]+ ms total' \
@@ -33,4 +39,4 @@ check: $(TARGET) JitCostDemo.class
 	  || { printf '%s\n' "$$out"; echo "FAIL: jit-cost"; exit 1; }
 
 clean:
-	rm -f $(TARGET) JitCostDemo.class
+	rm -rf $(BUILD_DIR)

@@ -81,11 +81,11 @@ static void* g_orig_npe_entry = nullptr;
 #if NPE_MODE == 0 || NPE_MODE == 2
 
 // TemplateInterpreter::_throw_NullPointerException_entry:
-HP_MANGLE(interp_npe_entry, "_ZN19TemplateInterpreter33_throw_NullPointerException_entryE");
+HP_MANGLE(interp_npe_entry, "__ZN19TemplateInterpreter33_throw_NullPointerException_entryE");
 // TemplateInterpreter::_throw_ArithmeticException_entry:
-HP_MANGLE(interp_arith_entry, "_ZN19TemplateInterpreter32_throw_ArithmeticException_entryE");
+HP_MANGLE(interp_arith_entry, "__ZN19TemplateInterpreter32_throw_ArithmeticException_entryE");
 // TemplateInterpreter::_remove_activation_entry:
-HP_MANGLE(interp_remove_activation_entry, "_ZN19TemplateInterpreter24_remove_activation_entryE");
+HP_MANGLE(interp_remove_activation_entry, "__ZN19TemplateInterpreter24_remove_activation_entryE");
 
 static bool install_stub_swap() {
     // All three symbols are in __DATA,__common — plain writable memory.
@@ -281,6 +281,10 @@ static void JNICALL cb_vm_init(jvmtiEnv* jvmti, JNIEnv* env, jthread) {
 
     fprintf(stderr, "npe_hijack: cached NPE=%p ise_klass_bits=0x%016llx\n", g_npe_class,
             (unsigned long long)g_ise_klass_bits);
+    if (!g_npe_klass_bits || !g_ise_klass_bits) {
+        fprintf(stderr, "npe_hijack: mode 1 disengaged — the markWord carries no klass bits. "
+                        "Run with -XX:+UseCompactObjectHeaders (default on JDK 26+).\n");
+    }
 #endif
 }
 

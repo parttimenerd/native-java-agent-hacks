@@ -1,10 +1,21 @@
-"""npe-stub (mode 0 + mode 1 klass surgery). Mode 2 is a deliberate crash
-demo and is never exercised by the test suite."""
+"""npe-stub: NPE hijack modes 0 (interpreter stub swap) and 1 (klass surgery),
+plus the safepoint_hijack companion (sp0 observe, sp1 trigger, sp2 poll swap).
+NPE mode 2 is a deliberate crash demo and is never exercised by the suite."""
 import os
+import re
 
 import pytest
 
-from conftest import REPO, _gc_supported, jdk_major_version, lib_ext, run
+from conftest import agent, agent_cp, jdk_major_version, _gc_supported, run
+
+# Agents build into npe-stub/build/; agent(..., lib=...) selects the per-mode
+# library, agent_cp resolves the compiled-demo classpath.
+_CP = agent_cp("npe-stub")
+MODE0 = agent("npe-stub", lib="npe_hijack_mode0")
+MODE1 = agent("npe-stub", lib="npe_hijack_mode1")
+# Mode 1 rewrites the narrowKlass bits that only exist in the markWord with
+# compact object headers (JEP 450): default-on from JDK 26, opt-in on JDK 25.
+COH = "-XX:+UseCompactObjectHeaders"
 
 # Mode 1 uses JEP 450 compact object headers (klass in markWord bits [63:42]),
 # which were introduced in JDK 25.  On JDK < 25 the klass is in a separate
@@ -17,28 +28,125 @@ _needs_compact_headers = pytest.mark.skipif(
 
 def test_npe_mode0_builds():
     """npe-stub mode 0 builds; runtime behavior is JVM-version-specific."""
-    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode0.{lib_ext()}"), \
-        "libnpe_hijack_mode0.dylib not found — run make -C npe-stub all"
+    assert os.path.exists(MODE0), \
+        "mode-0 library not found — run make -C npe-stub all"
 
 
 def test_npe_mode1_builds():
     """npe-stub mode 1 builds; runtime behavior is JVM-version-specific."""
-    assert os.path.exists(f"{REPO}/npe-stub/libnpe_hijack_mode1.{lib_ext()}"), \
-        "libnpe_hijack_mode1.dylib not found — run make -C npe-stub all"
+    assert os.path.exists(MODE1), \
+        "mode-1 library not found — run make -C npe-stub all"
 
 
-def test_npe_stub_mode0_loads_gracefully():
-    """Mode 0 either rewrites the NPE stub (JVM-version dependent) or disables
-    itself gracefully; either way the JVM must survive and the app must run."""
+def test_npe_stub_mode0_translates_under_interpreter():
+    """Mode 0 (interpreter stub-pointer swap): under -Xint a null-receiver
+    field access must resurface as ArithmeticException. The stub pointer is in
+    libjvm's data segment, so this exercises the symbol scan + raw-pointer swap
+    end to end. (Without -Xint a JIT-compiled call site would bypass the stub.)"""
     out, code = run([
-        "java", f"-agentpath:{REPO}/npe-stub/libnpe_hijack_mode0.{lib_ext()}",
-        "-cp", f"{REPO}/npe-stub", "TestNPE", "0",
+        "java", "-Xint", f"-agentpath:{MODE0}", "-cp", _CP, "TestNPE", "0",
     ], timeout=60)
     assert code == 0, f"mode 0 run exited {code}:\n{out}"
-    patched = "MODE 0:" in out or "stub patched" in out
-    disabled = "not found" in out or "disabling" in out
-    assert patched or disabled, f"Agent neither patched nor cleanly disabled:\n{out}"
-    assert "Caught" in out, f"App did not run to its catch block:\n{out}"
+    assert "MODE 0 installed" in out, \
+        f"mode 0 did not install its stub swap:\n{out}"
+    assert "Caught ArithmeticException" in out, \
+        f"interpreted NPE was not translated to ArithmeticException:\n{out}"
+    assert "A fatal error has been detected" not in out, out
+
+
+def test_npe_stub_mode0_reverts_on_vmdeath():
+    """On VMDeath mode 0 must restore the original NPE stub pointer."""
+    out, code = run([
+        "java", "-Xint", f"-agentpath:{MODE0}", "-cp", _CP, "TestNPE", "0",
+    ], timeout=60)
+    assert code == 0, f"mode 0 run exited {code}:\n{out}"
+    assert "NPE entry restored" in out, \
+        f"mode 0 did not log the VMDeath revert:\n{out}"
+
+
+def test_npe_stub_mode0_scope_only_faulting_npes(tmp_path):
+    """Mode 0 only reaches NPEs the interpreter raises from a *faulting* null
+    dereference (they resume at _throw_NullPointerException_entry). Documented
+    negative cases (TestNPEExplicit.java): an explicit `throw new
+    NullPointerException()` is a real NPE object that never touches the stub,
+    and a genuine `/ by zero` is ArithmeticException regardless."""
+    out, code = run([
+        "java", "-Xint", f"-agentpath:{MODE0}", "-cp", _CP, "TestNPEExplicit",
+    ], timeout=60, cwd=tmp_path)
+    assert code == 0, f"TestNPEExplicit exited {code}:\n{out}"
+    assert "getfield: java.lang.ArithmeticException" in out, \
+        f"faulting field-load NPE was not translated:\n{out}"
+    assert "explicit: java.lang.NullPointerException" in out, \
+        f"explicit throw must stay an NPE (never reaches the stub):\n{out}"
+    assert "divzero: java.lang.ArithmeticException" in out, out
+    assert "TestNPEExplicit done" in out, out
+    if jdk_major_version() >= 26:
+        # JDK 26+ null-checks the invokevirtual receiver explicitly and throws
+        # without the stub; older JVMs may route it through the stub instead.
+        assert "invoke: java.lang.NullPointerException" in out, \
+            f"invokevirtual-on-null path changed — update TestNPEExplicit docs:\n{out}"
+
+
+def test_npe_stub_explicit_probe_without_agent_is_all_npe(tmp_path):
+    """Baseline for the scope probe: with no agent every null case is a plain
+    NullPointerException — so the getfield translation above is the agent's."""
+    out, code = run(["java", "-Xint", "-cp", _CP, "TestNPEExplicit"],
+                    timeout=60, cwd=tmp_path)
+    assert code == 0, out
+    for case in ("getfield", "explicit", "invoke"):
+        assert f"{case}: java.lang.NullPointerException" in out, out
+
+
+# ── safepoint_hijack companion (libsp_hijack_mode{0,1,2}) ────────────────────
+
+def _run_sp(mode, tmp_path):
+    lib = agent("npe-stub", lib=f"sp_hijack_mode{mode}")
+    return run(["java", f"-agentpath:{lib}", "-cp", _CP, "TestNPE", "0"],
+               timeout=60, cwd=tmp_path)
+
+
+def _assert_app_survived(out, code, what):
+    assert code == 0, f"{what} exited {code}:\n{out}"
+    assert "TestNPE finished normally" in out, f"{what}: app did not complete:\n{out}"
+    assert "A fatal error has been detected" not in out, out
+    assert "ERR  find_symbol" not in out, f"{what}: a safepoint symbol did not resolve:\n{out}"
+
+
+def test_safepoint_hijack_mode0_observes_state(tmp_path):
+    """sp0 is read-only: every SafepointMechanism / SafepointSynchronize symbol
+    resolves and _state reads as _not_synchronized at VMInit."""
+    out, code = _run_sp(0, tmp_path)
+    _assert_app_survived(out, code, "sp0")
+    assert "MODE 0 — observation only" in out, out
+    assert "= 0 (_not_synchronized)" in out, f"_state not readable:\n{out}"
+    assert "VMThread::execute  @ 0x0" not in out, out
+
+
+def test_safepoint_hijack_mode1_runs_doit_at_safepoint(tmp_path):
+    """sp1 hands VMThread::execute a VM_ForceSafepoint copy whose doit() slot
+    (found by vtable scan, not a hard-coded index) logs from the VMThread. It
+    must run exactly once, while _state == _synchronized, and the VM must be
+    back to _not_synchronized afterwards."""
+    out, code = _run_sp(1, tmp_path)
+    _assert_app_survived(out, code, "sp1")
+    assert re.search(r"VM_Operation built — doit\(\) at slot \d+", out), out
+    assert out.count("doit() running on VMThread!") == 1, \
+        f"doit() must run exactly once (a wrong slot runs it as another method):\n{out}"
+    assert "SafepointSynchronize::_state = 2 (_synchronized)" in out, \
+        f"doit() did not run inside a safepoint:\n{out}"
+    assert "_state after safepoint = 0 (_not_synchronized)" in out, out
+
+
+def test_safepoint_hijack_mode2_swaps_then_restores(tmp_path):
+    """sp2 swaps the armed/disarmed poll-page values for ~3s, then restores
+    them. The restore must happen exactly once (VMDeath/Agent_OnUnload are
+    idempotent no-ops afterwards) and the app must run normally."""
+    out, code = _run_sp(2, tmp_path)
+    _assert_app_survived(out, code, "sp2")
+    m = re.search(r"armed\s+was (0x[0-9a-f]+) → now (0x[0-9a-f]+)", out)
+    assert m and m.group(1) != m.group(2), f"poll values were not swapped:\n{out}"
+    assert out.count("MODE 2 — poll values restored") == 1, \
+        f"poll values must be restored exactly once:\n{out}"
 
 
 @_needs_compact_headers
@@ -55,8 +163,7 @@ def test_npe_stub_mode1_klass_surgery_translates_npe(tmp_path):
     bits [63:42] (22 bits, klass_shift = 42). cwd is tmp_path so a hypothetical
     future crash writes its hs_err outside the repo."""
     out, code = run([
-        "java", f"-agentpath:{REPO}/npe-stub/libnpe_hijack_mode1.{lib_ext()}",
-        "-cp", f"{REPO}/npe-stub", "TestNPE", "1",
+        "java", COH, f"-agentpath:{MODE1}", "-cp", _CP, "TestNPE", "1",
     ], timeout=60, cwd=tmp_path)
     assert code == 0, f"mode 1 run crashed (exit {code}):\n{out}"
     assert "mutating klass to ISE" in out, \
@@ -71,9 +178,8 @@ def _run_mode1_edge(case, tmp_path, extra_vm_args=()):
     """Run TestNPEEdge <case> under the mode-1 klass-surgery agent. cwd is
     tmp_path so a hypothetical crash writes hs_err outside the repo."""
     return run([
-        "java", *extra_vm_args,
-        f"-agentpath:{REPO}/npe-stub/libnpe_hijack_mode1.{lib_ext()}",
-        "-cp", f"{REPO}/npe-stub", "TestNPEEdge", case,
+        "java", COH, *extra_vm_args, f"-agentpath:{MODE1}",
+        "-cp", _CP, "TestNPEEdge", case,
     ], timeout=120, cwd=tmp_path)
 
 
@@ -193,13 +299,14 @@ def test_npe_stub_mode1_explicit_throw_sameframe_quirk(tmp_path):
 @_needs_compact_headers
 def test_npe_stub_mode1_legacy_headers_disengage(tmp_path):
     """-XX:-UseCompactObjectHeaders leaves no klass bits in the markWord. The
-    agent must detect this (ISE klass bits read as 0) and silently disengage:
-    no translation, no header writes, JVM healthy."""
+    agent must detect this (ISE klass bits read as 0) and disengage with an
+    actionable message: no translation, no header writes, JVM healthy."""
     out, code = _run_mode1_edge("subclass", tmp_path,
                                 extra_vm_args=("-XX:-UseCompactObjectHeaders",))
     assert code == 0, f"legacy-headers run crashed (exit {code}):\n{out}"
     assert "ise_klass_bits=0x0000000000000000" in out, \
         f"expected disengaged klass-bits cache under legacy headers:\n{out}"
+    assert "Run with -XX:+UseCompactObjectHeaders" in out, out
     assert "mutating klass to ISE" not in out, \
         f"agent wrote klass bits under legacy headers — corruption risk:\n{out}"
     assert "A fatal error has been detected" not in out, out
@@ -256,15 +363,15 @@ def test_npe_stub_mode1_double_agent_load(tmp_path):
     object whose klass bits are already ISE, so the fail-closed guard must
     refuse it — and both agents must revert cleanly."""
     probe, _code = run([
-        "java", f"-agentpath:{REPO}/npe-stub/libnpe_hijack_mode1.{lib_ext()}",
-        "-cp", f"{REPO}/npe-stub", "TestNPE", "1"], timeout=60, cwd=tmp_path)
+        "java", COH, f"-agentpath:{MODE1}",
+        "-cp", _CP, "TestNPE", "1"], timeout=60, cwd=tmp_path)
     if "Caught IllegalStateException" not in probe:
         pytest.skip("JVM lacks compact object headers")
     out, code = run([
-        "java",
-        f"-agentpath:{REPO}/npe-stub/libnpe_hijack_mode1.{lib_ext()}",
-        f"-agentpath:{REPO}/npe-stub/libnpe_hijack_mode1.{lib_ext()}",
-        "-cp", f"{REPO}/npe-stub", "TestNPE", "1",
+        "java", COH,
+        f"-agentpath:{MODE1}",
+        f"-agentpath:{MODE1}",
+        "-cp", _CP, "TestNPE", "1",
     ], timeout=60, cwd=tmp_path)
     assert code == 0, f"double-loaded mode-1 agent crashed (exit {code}):\n{out}"
     assert "Caught IllegalStateException" in out, \

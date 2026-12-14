@@ -8,9 +8,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * which counter kept advancing while "suspended".
  *
  * Expected:
- *   - suspend() returns JVMTI_ERROR_NONE for BOTH threads
- *   - the immune thread's counter keeps advancing (it never stopped)
- *   - the normal thread's counter is frozen
+ *   - suspend(normal) returns JVMTI_ERROR_NONE and its counter freezes
+ *   - suspend(immune) is silently dropped by the agent: the immune thread's
+ *     counter keeps advancing.  The JVM reports the no-op to the caller as
+ *     JVMTI_ERROR_THREAD_SUSPENDED (see README "Limitations").
  */
 public class Demo {
     static native void makeImmune(Thread t);
@@ -42,7 +43,7 @@ public class Demo {
         int e1 = suspendOther(immune);
         int e2 = suspendOther(normal);
         System.out.println("SuspendThread(immune) -> " + errName(e1)
-            + "  — JVM is already confused about this thread's state");
+            + "  — handshake dropped; the thread was never suspended");
         System.out.println("SuspendThread(normal) -> " + errName(e2));
 
         // Let any post-handshake in-flight increments settle, then snapshot.

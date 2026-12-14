@@ -11,20 +11,21 @@ only that object's `vptr` to the copy. Other instances continue to use the origi
 shared table.
 
 ```
-Shared Dog vtable           fido's private vtable copy
-slot 0: &Dog::speak ─────► (unchanged) Dog::speak
-                      ↗
-                   fido's vptr now points here
-                      │
-                      └── slot 0 patched to &hook_speak ◄──── only fido is hooked
-
-rex's vptr still points at the shared vtable → rex.speak() is unaffected
+rex  ── vptr ──► shared Dog vtable     [speak → Dog::speak]
+fido ── vptr ──► fido's private copy   [speak → hook_speak ─► Dog::speak]
 ```
+
+The copy includes the two Itanium-ABI words that precede slot 0
+(offset-to-top and the RTTI pointer), so `typeid` / `dynamic_cast` still work on
+the patched object — the demo checks `typeid(fido) == typeid(Dog)` while
+patched. Reverting stores the shared vtable back into fido's vptr and frees
+the copy. No page protections change: the shared vtable is only read.
 
 ## Build & run
 
 ```sh
-make check    # compiles and prints PASS: vtable-instance-patch
+make run      # builds build/demo and runs it
+make check    # prints PASS: vtable-instance-patch
 ```
 
 ## Verified on

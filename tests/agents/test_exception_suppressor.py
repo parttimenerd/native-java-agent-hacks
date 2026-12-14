@@ -1,105 +1,94 @@
-"""experiments/exception-suppressor — comprehensive tests."""
+"""experiments/exception-suppressor — AsyncExceptionHandshake::do_thread drop.
+
+The suppressor + injector demo (~3.5 s) runs once per module; each behavioural
+assertion inspects the shared output.
+"""
 import re
-import subprocess
 
 import pytest
 
-from conftest import REPO, lib_ext, agent, run
+from conftest import agent, agent_cp, assert_no_crash, run, write_sleeper
 
 _D = "experiments/exception-suppressor"
-_LIB = f"{REPO}/{_D}/libexception_suppressor.{lib_ext()}"
-_INJ = f"{REPO}/{_D}/libinjector.{lib_ext()}"
-_CP = f"{REPO}/{_D}"
+_LIB = agent(_D)
+_INJ = agent(_D, lib="injector")
+_INJECTED = ["RuntimeException", "IllegalStateException", "NullPointerException",
+             "OutOfMemoryError", "StackOverflowError"]
 
 
-def test_exception_suppressor_suppresses_async_exception():
-    """Injector throws 5 async exceptions; suppressor must swallow all."""
-    out, code = run(
-        ["java", f"-agentpath:{_LIB}", f"-agentpath:{_INJ}", "-cp", _CP, "Demo"],
-        timeout=90)
+def _run_demo(*agent_specs):
+    cmd = ["java", *(f"-agentpath:{s}" for s in agent_specs), "-cp", agent_cp(_D), "Demo"]
+    return run(cmd, timeout=90)
+
+
+@pytest.fixture(scope="module")
+def demo():
+    out, code = _run_demo(_LIB, _INJ)
+    assert_no_crash(out, code, "exception-suppressor demo")
     assert code == 0, f"demo exited {code}:\n{out}"
-    assert "DEMO-PASS" in out, f"Suppression failed:\n{out}"
+    return out
 
 
-def test_exception_suppressor_counter_exact():
-    """The revert log must report exactly 5 suppressions — one per injection type."""
-    out, code = run(
-        ["java", f"-agentpath:{_LIB}", f"-agentpath:{_INJ}", "-cp", _CP, "Demo"],
-        timeout=90)
-    assert code == 0, f"demo exited {code}:\n{out}"
-    m = re.search(r"(\d+) exception\(s\) suppressed; patch reverted", out)
-    assert m, f"expected counter line not found:\n{out}"
-    count = int(m.group(1))
-    assert count == 5, f"expected 5 suppressions, got {count}:\n{out}"
+def test_victim_survives_all_injections(demo):
+    assert "[victim] survived all injections" in demo, demo
+    assert "DEMO-PASS" in demo, f"Suppression failed:\n{demo}"
+    assert "DEMO-FAIL" not in demo, demo
 
 
-def test_exception_suppressor_patch_load_message():
-    """Agent must log that the patch was applied."""
-    out, code = run(
-        ["java", f"-agentpath:{_LIB}", f"-agentpath:{_INJ}", "-cp", _CP, "Demo"],
-        timeout=90)
-    assert code == 0, f"exit {code}:\n{out}"
-    assert "AsyncExceptionHandshake::do_thread patched" in out, \
-        f"Missing patch-applied message:\n{out}"
+def test_injector_fired_every_exception_type(demo):
+    """Each StopThread must have been accepted by JVMTI (otherwise the
+    suppressor would be tested against nothing)."""
+    for exc in _INJECTED:
+        assert f"[injector] StopThread(java/lang/{exc}): OK" in demo, \
+            f"{exc} was not injected:\n{demo}"
 
 
-def test_exception_suppressor_reverts_on_vmdeath():
-    """The VMDeath handler must revert the patch and log it."""
-    out, code = run(
-        ["java", f"-agentpath:{_LIB}", f"-agentpath:{_INJ}", "-cp", _CP, "Demo"],
-        timeout=90)
-    assert code == 0, f"exit {code}:\n{out}"
-    assert "patch reverted" in out, f"Expected revert message:\n{out}"
+def test_counter_exact(demo):
+    """The revert log must report exactly 5 suppressions — one per injection."""
+    m = re.search(r"(\d+) exception\(s\) suppressed; patch reverted", demo)
+    assert m, f"expected counter line not found:\n{demo}"
+    assert int(m.group(1)) == len(_INJECTED), f"expected 5 suppressions:\n{demo}"
 
 
-def test_exception_suppressor_jvm_stable():
-    """No fatal error or hs_err after suppressor runs."""
-    out, code = run(
-        ["java", f"-agentpath:{_LIB}", f"-agentpath:{_INJ}", "-cp", _CP, "Demo"],
-        timeout=90)
-    assert "A fatal error has been detected" not in out, out[-2000:]
-    assert "hs_err" not in out, out[-2000:]
+def test_patch_applied_and_reverted(demo):
+    assert "AsyncExceptionHandshake::do_thread patched" in demo, demo
+    assert "exception-suppressor: 1 patches reverted" in demo, demo
 
 
-def test_exception_suppressor_injector_only_fails():
+def test_injector_only_fails():
     """Without the suppressor the victim receives the async exception and fails."""
-    out, code = run(
-        ["java", f"-agentpath:{_INJ}", "-cp", _CP, "Demo"],
-        timeout=90)
+    out, code = _run_demo(_INJ)
+    assert_no_crash(out, code, "injector only")
     assert code != 0, f"injector-only run unexpectedly succeeded:\n{out}"
     assert not re.search(r"^DEMO-PASS$", out, re.M), out
-    assert "DEMO-FAIL" in out, f"Expected DEMO-FAIL:\n{out}"
+    assert "DEMO-FAIL: victim caught java.lang.RuntimeException" in out, out
 
 
-def test_exception_suppressor_suppressor_only_no_crash():
-    """Suppressor loaded without the injector must not crash on a benign JVM run."""
-    out, code = run(
-        ["java", f"-agentpath:{_LIB}", "-cp", _CP, "Demo"],
-        timeout=90)
-    # Without the injector the victim completes normally (no exceptions to suppress,
-    # so no DEMO-PASS either — the demo just times out successfully).
-    assert code == 0, f"suppressor-only run crashed (exit {code}):\n{out}"
-    assert "A fatal error has been detected" not in out, out[-2000:]
-    # Revert must still fire
-    assert "patch reverted" in out, f"Expected revert even with no suppressions:\n{out}"
+def test_suppressor_only_counts_zero_and_reverts():
+    """No injector → nothing to suppress: the demo passes, the counter is 0 and
+    the patch is still reverted on VMDeath."""
+    out, code = _run_demo(_LIB)
+    assert_no_crash(out, code, "suppressor only")
+    assert code == 0, f"suppressor-only run failed (exit {code}):\n{out}"
+    assert "DEMO-PASS" in out, out
+    assert "0 exception(s) suppressed; patch reverted" in out, out
 
 
-def test_exception_suppressor_double_load_stable(tmp_path):
-    """Loading the suppressor twice causes the second instance to fail Agent_OnLoad
-    (the first replaced the slot so the vtable scan finds no matching symbol).
-    The JVM must report the failure cleanly and exit non-zero — it must NOT crash."""
-    sleeper = tmp_path / "Sleeper.java"
-    sleeper.write_text("public class Sleeper { public static void main(String[] a) throws Exception { Thread.sleep(500); System.out.println(\"SLEEPER-DONE\"); } }")
-    out, code = run(["javac", "-d", str(tmp_path), str(sleeper)])
-    assert code == 0, f"javac failed:\n{out}"
-    out, code = run(
-        ["java", f"-agentpath:{_LIB}", f"-agentpath:{_LIB}", "-cp", str(tmp_path), "Sleeper"],
-        cwd=str(tmp_path), timeout=60)
-    # The JVM refuses to load because the second Agent_OnLoad returns JNI_ERR.
-    # This must be a clean refusal (non-zero exit), NOT a crash.
-    assert "A fatal error has been detected" not in out, \
-        f"Double-load caused a crash instead of a clean refusal:\n{out[-2000:]}"
-    assert "hs_err" not in out, out[-2000:]
-    # Second instance must log the failure
-    assert "vtable patch failed" in out or "agent library failed Agent_OnLoad" in out, \
-        f"Expected clean failure message for second load:\n{out}"
+def test_quiet_mode_silences_agent():
+    out, code = _run_demo(f"{_LIB}=quiet", _INJ)
+    assert code == 0, f"exit {code}:\n{out}"
+    assert "DEMO-PASS" in out, out
+    assert "[hotpatch]" not in out, f"quiet leaked agent output:\n{out}"
+
+
+def test_double_load_refused_cleanly(tmp_path):
+    """Loading the suppressor twice: the second Agent_OnLoad finds its own
+    replacement in the slot, so the verified scan fails and the JVM refuses
+    to start — cleanly, without a crash."""
+    write_sleeper(tmp_path, settle_s=0)
+    out, code = run(["java", f"-agentpath:{_LIB}", f"-agentpath:{_LIB}",
+                     str(tmp_path / "Sleeper.java")], cwd=str(tmp_path), timeout=60)
+    assert_no_crash(out, code, "double load")
+    assert code == 1, f"double load should fail VM init:\n{out}"
+    assert "vtable patch failed" in out, out
+    assert "agent library failed Agent_OnLoad" in out, out

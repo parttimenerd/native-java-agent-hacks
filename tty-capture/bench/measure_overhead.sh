@@ -5,9 +5,7 @@
 # configurations and comparing results.
 #
 # Usage:
-#   cd <project-root>
-#   make OverheadBench.class        # or: javac OverheadBench.java
-#   bash bench/measure_overhead.sh
+#   make -C tty-capture bench-overhead     # builds the agent + OverheadBench first
 #
 # Output: a four-column table showing mean inner-loop time per run,
 # from which per-write hook cost is derived.
@@ -17,21 +15,21 @@ set -euo pipefail
 JAVA="${JAVA:-java}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-AGENT="${PROJECT_DIR}/libtty_compressor.dylib"
+BUILD_DIR="${PROJECT_DIR}/build"
+AGENT="${BUILD_DIR}/libtty_compressor.$([[ "$(uname -s)" == Darwin ]] && echo dylib || echo so)"
 
-if [[ ! -f "$AGENT" ]]; then
-    echo "ERROR: $AGENT not found. Run 'make' first." >&2
+if [[ ! -f "$AGENT" || ! -f "${BUILD_DIR}/OverheadBench.class" ]]; then
+    echo "ERROR: $AGENT or OverheadBench.class missing. Run 'make -C tty-capture all' first." >&2
     exit 1
 fi
 
-if [[ ! -f "${PROJECT_DIR}/OverheadBench.class" ]]; then
-    echo "Compiling OverheadBench.java ..."
-    "$JAVA"c -d "$PROJECT_DIR" "${PROJECT_DIR}/OverheadBench.java"
-fi
+# Capture files go to a scratch dir, never into the source tree.
+SCRATCH="$(mktemp -d /tmp/tty-capture-bench.XXXXXX)"
+trap 'rm -rf "$SCRATCH"' EXIT
 
-BASE_FLAGS=(-Xlog:disable -cp "$PROJECT_DIR")
+BASE_FLAGS=(-Xlog:disable -cp "$BUILD_DIR")
+AGENT_FLAG=("-agentpath:${AGENT}=logdir=${SCRATCH}")
 PC_FLAGS=(-XX:+PrintCompilation)
-AGENT_FLAG=("-agentpath:${AGENT}")
 
 echo "========================================"
 echo "tty-compressor hook overhead measurement"
@@ -39,7 +37,9 @@ echo "$("$JAVA" -version 2>&1 | head -1)"
 echo "========================================"
 echo ""
 
-declare -A results
+# run_config stores its result in LAST_MEAN (no associative arrays: macOS
+# still ships bash 3.2).
+LAST_MEAN=""
 
 run_config() {
     local label="$1"
@@ -49,24 +49,18 @@ run_config() {
     out=$("$JAVA" "$@" "${BASE_FLAGS[@]}" OverheadBench 2>/dev/null)
     local mean
     mean=$(echo "$out" | grep 'mean=' | grep -o 'mean=[0-9,]* ns' | head -1 | tr -d ',' | awk -F= '{print $2}' | awk '{print $1}')
-    results["$label"]="$mean"
+    LAST_MEAN="$mean"
     echo "mean=${mean} ns"
-    # Move any created gz files out of the way
-    rm -f "${PROJECT_DIR}"/log_file_*.gz 2>/dev/null || true
+    rm -f "${SCRATCH}"/log_file_*.gz
 }
 
-run_config "baseline (no agent, no PrintCompilation)"
-run_config "baseline + PrintCompilation"            "${PC_FLAGS[@]}"
-run_config "agent loaded, no PrintCompilation"      "${AGENT_FLAG[@]}"
-run_config "agent + PrintCompilation (captures tty)" "${AGENT_FLAG[@]}" "${PC_FLAGS[@]}"
+run_config "baseline (no agent, no PrintCompilation)";  b0="$LAST_MEAN"
+run_config "baseline + PrintCompilation" "${PC_FLAGS[@]}"; b1="$LAST_MEAN"
+run_config "agent loaded, no PrintCompilation" "${AGENT_FLAG[@]}"; a0="$LAST_MEAN"
+run_config "agent + PrintCompilation (captures tty)" "${AGENT_FLAG[@]}" "${PC_FLAGS[@]}"; a1="$LAST_MEAN"
 
 echo ""
 echo "--------------------------------------------------------------------"
-
-b0="${results["baseline (no agent, no PrintCompilation)"]}"
-b1="${results["baseline + PrintCompilation"]}"
-a0="${results["agent loaded, no PrintCompilation"]}"
-a1="${results["agent + PrintCompilation (captures tty)"]}"
 
 if [[ -n "$b0" && -n "$b1" && -n "$a0" && -n "$a1" ]]; then
     echo ""

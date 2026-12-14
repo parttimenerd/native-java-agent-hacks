@@ -13,25 +13,26 @@
  *             DT_SYMTAB (the dynamic symbol table) and DT_GNU_HASH (bucket-and-
  *             chain index).  The runtime address is st_value + load bias.
  *
- * This demo finds the C standard library symbol "strlen" at runtime and calls
- * it through the discovered pointer — no link-time dependency on the symbol.
+ * This demo finds the C library's "sprintf" at runtime, checks the address
+ * against dlsym(), and calls it through the discovered pointer.  It also
+ * checks that lookups of a missing symbol or library return nullptr.
  *
  * The same approach (hp::find_symbol in hotpatch.h) is used by all agents in
  * this repository to locate private JVM symbols like Universe::_collectedHeap
  * and TemplateInterpreter::_active_table that are not exported in any header.
  */
 
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
-#ifdef __APPLE__
 #include <dlfcn.h>
+
+#ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #else
-#include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
 #endif
@@ -211,23 +212,33 @@ static void* find_symbol(const char* lib_substr, const char* sym_name) {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+using sprintf_fn = int (*)(char*, const char*, ...);
+
+// Format through the discovered pointer and compare with the expected string.
+template <typename... Args>
+static bool check_call(sprintf_fn fn, const char* expect, const char* fmt, Args... args) {
+    char buf[64] = {};
+    int n = fn(buf, fmt, args...);
+    bool ok = n == (int)strlen(expect) && strcmp(buf, expect) == 0;
+    printf("  fn(buf, \"%s\", ...)  →  \"%s\": %s\n", fmt, buf, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     printf("=== find-symbol demo ===\n");
     printf("Goal: locate 'sprintf' by scanning the in-memory symbol table — no link-time dep.\n\n");
 
-    // Target: sprintf from the C library — a function with easily verifiable output.
-    // On macOS it lives in libsystem_c.dylib (sub-library of libSystem);
-    // on Linux in libc.so.
+    // sprintf lives in libsystem_c.dylib on macOS (a sub-library of libSystem)
+    // and in libc.so.6 on Linux.  The Mach-O symbol is "_sprintf"; the scanner
+    // strips the leading '_' so the same C name works on both platforms.
 #ifdef __APPLE__
     const char* lib = "libsystem_c";
-    const char* sym = "sprintf"; // our scanner strips the leading '_' automatically
 #else
     const char* lib = "libc.so";
-    const char* sym = "sprintf";
 #endif
+    const char* sym = "sprintf";
 
     printf("Scanning '%s' for symbol '%s'...\n", lib, sym);
-
     void* addr = find_symbol(lib, sym);
     if (!addr) {
         fprintf(stderr, "FAIL: symbol not found\n");
@@ -235,48 +246,30 @@ int main() {
     }
     printf("  discovered address: %p\n", addr);
 
-    // Compare against the linker's resolution of the same symbol.
-    void* expected = dlsym(RTLD_DEFAULT, "sprintf");
+    // Compare against the dynamic linker's answer.  They can legitimately
+    // differ (e.g. an interposed or IFUNC-resolved symbol), so calling through
+    // the pointer below is the authoritative check.
+    void* expected = dlsym(RTLD_DEFAULT, sym);
     printf("  dlsym reference:    %p  (%s)\n\n", expected,
-           addr == expected ? "match" : "differ — verifying by calling through discovered addr");
-
-    if (addr != expected) {
-        // On some configurations the addresses may differ (e.g. PLT stub vs
-        // resolved address on Linux).  Accept both: the important check is that our
-        // discovered pointer returns the right result when called.
-        printf("Note: addresses differ — verifying by calling through discovered address...\n");
-    }
-
-    // Call sprintf through the discovered address without a link-time declaration.
-    // NOLINTNEXTLINE(cert-dcl50-cpp)
-    using sprintf_fn = int (*)(char*, const char*, ...);
-    sprintf_fn fn = reinterpret_cast<sprintf_fn>(addr);
-
-    char buf[64] = {};
-    int n = fn(buf, "%d + %d = %d", 3, 4, 7);
-    const char* expect_str = "3 + 4 = 7";
-    bool ok = (n == (int)__builtin_strlen(expect_str)) && strcmp(buf, expect_str) == 0;
+           addr == expected ? "match" : "differ — verifying by calling through it");
 
     printf("Calling through the discovered pointer (no link-time declaration):\n");
-    printf("  fn(buf, \"%%d + %%d = %%d\", 3, 4, 7)  →  \"%s\": %s\n\n", buf, ok ? "PASS" : "FAIL");
+    auto fn = reinterpret_cast<sprintf_fn>(addr);
+    bool ok = check_call(fn, "3 + 4 = 7", "%d + %d = %d", 3, 4, 7) &&
+              check_call(fn, "hello-world", "hello-%s", "world");
+    printf("\n");
 
-    if (!ok) {
-        fprintf(stderr, "FAIL: sprintf result wrong\n");
+    // Negative lookups must fail cleanly rather than return a bogus address.
+    printf("Negative lookups:\n");
+    bool no_sym = find_symbol(lib, "hp_no_such_symbol_xyz") == nullptr;
+    bool no_lib = find_symbol("hp-no-such-library", sym) == nullptr;
+    printf("  missing symbol  → nullptr: %s\n", no_sym ? "PASS" : "FAIL");
+    printf("  missing library → nullptr: %s\n\n", no_lib ? "PASS" : "FAIL");
+
+    if (!ok || !no_sym || !no_lib) {
+        fprintf(stderr, "FAIL: find-symbol\n");
         return 1;
     }
-
-    // Second call to confirm it's not a one-off fluke.
-    char buf2[64] = {};
-    int n2 = fn(buf2, "hello-%s", "world");
-    const char* expect2 = "hello-world";
-    bool ok2 = (n2 == (int)__builtin_strlen(expect2)) && strcmp(buf2, expect2) == 0;
-    printf("  fn(buf, \"hello-%%s\", \"world\")          →  \"%s\": %s\n\n", buf2,
-           ok2 ? "PASS" : "FAIL");
-    if (!ok2) {
-        fprintf(stderr, "FAIL: sprintf result wrong on second call\n");
-        return 1;
-    }
-
     printf("PASS: find-symbol\n");
     return 0;
 }

@@ -1,22 +1,32 @@
-CXX      ?= c++
-CXXFLAGS  = -std=c++17 -O1 -Wall
+# method-ptr-surgery — standalone C++ demo (no JVM): builds and runs build/demo.
+# The demo exits non-zero and does not print "PASS: method-ptr-surgery" if any check fails.
+include ../../common.mk
 
-all: demo
+NAME          = method-ptr-surgery
+BUILD_DIR     = build
+DEMO          = $(BUILD_DIR)/demo
+DEMO_CXXFLAGS = -std=c++17 -O1 -Wall
 
-demo: demo.cpp
-	$(CXX) $(CXXFLAGS) -o demo demo.cpp
-	@echo "Built: demo"
+.PHONY: all run test check clean
 
-run: demo
-	./demo
+all: $(DEMO)
 
-test:
-	$(CXX) $(CXXFLAGS) -o demo demo.cpp
-	@./demo | grep -q 'PASS: method-ptr-surgery' \
-	  && echo "PASS: method-ptr-surgery" \
-	  || { ./demo; echo "FAIL: method-ptr-surgery"; exit 1; }
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
-check: test
+$(DEMO): demo.cpp | $(BUILD_DIR)
+	$(CXX) $(DEMO_CXXFLAGS) -o $@ demo.cpp $(DEMO_LDLIBS)
+	@echo "Built: $@"
+
+# Full demo output; fails if the demo exits non-zero.
+run test: $(DEMO)
+	./$(DEMO)
+
+# Quiet: prints only PASS/FAIL (full output on failure).
+check: $(DEMO)
+	@out=$$(./$(DEMO) 2>&1) && printf '%s\n' "$$out" | grep -qx 'PASS: $(NAME)' \
+	  && echo "PASS: $(NAME)" \
+	  || { printf '%s\n' "$$out"; echo "FAIL: $(NAME)"; exit 1; }
 
 clean:
-	rm -f demo
+	rm -rf $(BUILD_DIR)

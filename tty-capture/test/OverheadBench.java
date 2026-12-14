@@ -12,17 +12,17 @@
  * Usage (four separate runs, compare the printed "inner loop" times):
  *
  *   # 1. Baseline: no agent, no PrintCompilation
- *   java -Xlog:disable -cp . OverheadBench
+ *   java -Xlog:disable -cp build OverheadBench
  *
  *   # 2. Baseline: no agent, PrintCompilation on
- *   java -XX:+PrintCompilation -Xlog:disable -cp . OverheadBench
+ *   java -XX:+PrintCompilation -Xlog:disable -cp build OverheadBench
  *
  *   # 3. Agent, no PrintCompilation (agent loaded, nothing to capture)
- *   java -agentpath:$PWD/libtty_compressor.dylib -Xlog:disable -cp . OverheadBench
+ *   java -agentpath:$PWD/build/libtty_compressor.so -Xlog:disable -cp build OverheadBench
  *
  *   # 4. Agent, PrintCompilation on (agent capturing tty output)
- *   java -agentpath:$PWD/libtty_compressor.dylib \
- *        -XX:+PrintCompilation -Xlog:disable -cp . OverheadBench
+ *   java -agentpath:$PWD/build/libtty_compressor.so \
+ *        -XX:+PrintCompilation -Xlog:disable -cp build OverheadBench
  *
  * The difference between runs 2 and 4 is the hook overhead per compiled
  * method.  Divide by the number of "compilation events seen" (run 2 stderr

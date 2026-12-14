@@ -1,28 +1,29 @@
-JAVA_HOME ?= $(shell java -XshowSettings:all -version 2>&1 | grep 'java.home' | awk '{print $$3}')
-JDK_INCLUDE          = $(JAVA_HOME)/include
+# Builds the math-live JVMTI agent into build/. Driven by ../Makefile, which
+# owns the test/check targets (they need the REPL jar too).
+include ../../common.mk
 
-UNAME_S := $(shell uname -s)
-ifeq ($(UNAME_S),Darwin)
-    JDK_INCLUDE_PLATFORM = $(JDK_INCLUDE)/darwin
-    LIB_FLAGS            = -shared -undefined dynamic_lookup
-    TARGET               = libmath_live.dylib
+BUILD_DIR = build
+TARGET    = $(BUILD_DIR)/libmath_live.$(LIB_EXT)
+# Machine-code stub generator: one source per target architecture.
+ARCH     := $(shell uname -m)
+ifeq ($(filter $(ARCH),arm64 aarch64),)
+STUB     = x86_64_stubs
 else
-    JDK_INCLUDE_PLATFORM = $(JDK_INCLUDE)/linux
-    LIB_FLAGS            = -shared -fPIC
-    TARGET               = libmath_live.so
+STUB     = aarch64_stubs
 endif
+SRCS      = math_live_agent.cpp $(STUB).cpp http_server.cpp
+HDRS      = math_live.h aarch64_stubs.h x86_64_stubs.h http_server.h ui_html.h
 
-CXX      = clang++
-CXXFLAGS = -std=c++17 -O1 -fPIC -Wall \
-           -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) \
-           -I../..
-LDFLAGS  = $(LIB_FLAGS)
+.PHONY: all clean
 
 all: $(TARGET)
 
-$(TARGET): math_live_agent.cpp ../../hotpatch/hotpatch.h
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ math_live_agent.cpp
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(TARGET): $(SRCS) $(HDRS) $(HOTPATCH_H) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(SRCS)
 	@echo "Built: $@"
 
 clean:
-	rm -f $(TARGET)
+	rm -rf $(BUILD_DIR)

@@ -1,20 +1,22 @@
 /**
- * TestNPE: exercises NullPointerException in different ways.
- * Usage: java TestNPE <mode>
- *   mode 0: NPE from field access on null
- *   mode 1: NPE from method call on null (same, but different bytecode path)
- *   mode 2: NPE suppression demo
+ * TestNPE: throws a NullPointerException from a callee frame and reports what
+ * the caller's catch blocks actually see, so each npe-stub mode is observable:
+ *   mode 0 → "Caught ArithmeticException"      (interpreter stub swap, -Xint)
+ *   mode 1 → "Caught IllegalStateException"    (markWord narrowKlass surgery)
+ *   no agent / unaffected path → "Caught NullPointerException"
+ *
+ * Usage: java TestNPE <mode>   (<mode> is printed for context only)
+ *
+ * The NPE is a null-receiver field access: that path faults with SIGSEGV and
+ * resumes at TemplateInterpreter::_throw_NullPointerException_entry, the slot
+ * mode 0 swaps. A null-receiver invokevirtual uses a separate explicit-check
+ * path on recent JVMs and would not exercise the stub.
  */
 public class TestNPE {
-    static String field = null;
 
     public static void main(String[] args) throws Exception {
         int mode = args.length > 0 ? Integer.parseInt(args[0]) : 0;
         System.out.println("TestNPE starting in mode " + mode);
-
-        // Give VMInit time to install the hook
-        // (VMInit fires before main, but this ensures the output is readable)
-        System.err.flush();
 
         try {
             triggerNPE();
@@ -38,9 +40,12 @@ public class TestNPE {
         System.out.println("TestNPE finished normally");
     }
 
+    int value;
+
+    // Null-receiver field access: the interpreter faults and resumes at the
+    // _throw_NullPointerException_entry stub that mode 0 redirects.
     static int triggerNPE() {
-        String s = null;
-        // This will cause a NullPointerException (null.length() via interpreter)
-        return s.length();
+        TestNPE self = null;
+        return self.value;
     }
 }

@@ -1,20 +1,20 @@
 /*
  * exception-suppressor — vtable patch on AsyncExceptionHandshake
  *
- * Patches AsyncExceptionHandshake::do_thread() (slot 0) — the method
- * the JVM calls to deliver asynchronous exceptions to a thread.
- * Async exceptions include: ThreadDeath (Thread.stop()), OutOfMemoryError
- * delivered during GC, and exceptions injected via JVMTI AsyncException.
+ * Patches AsyncExceptionHandshake::do_thread() (slot 0; renamed
+ * AsyncExceptionHandshakeClosure in JDK 26) — the method the JVM runs on the
+ * target thread to deliver an asynchronous exception.  On JDK 21+ the only
+ * producer left is JVMTI StopThread (Thread.stop() throws
+ * UnsupportedOperationException since JDK 20), which is what debuggers use
+ * to "throw exception in thread".
  *
- * Our replacement logs the delivery attempt and silently drops it.
- * The target thread never sees the exception.  This demonstrates that
- * the async exception delivery mechanism is a single vtable call, and
- * that any agent with this patch can make threads immune to Thread.stop(),
- * OOM injection, and JVMTI-injected exceptions.
+ * Our replacement counts the delivery and does NOT call the original: the
+ * exception is silently dropped and the target thread never sees it.  The
+ * companion injector agent (injector.cpp) fires five StopThread exceptions at
+ * the demo's "victim" thread to prove it.
  *
- * WARNING: suppressing OOM exceptions means threads running out of memory
- * will hang instead of crashing.  Suppressing ThreadDeath makes threads
- * un-stoppable.  This is intentionally dangerous — for educational purposes.
+ * WARNING: this makes threads immune to JVMTI-injected exceptions — the
+ * debugger's request is acknowledged but has no effect.  Educational only.
  *
  * Category: Dangerous demo
  */
@@ -25,25 +25,19 @@
 #include "slots.h"
 
 #include <atomic>
+#include <string>
 
 struct Thread;
 using do_thread_fn_t = void (*)(void* self, Thread* thread);
 
 static hp::AgentContext g_ctx("exception-suppressor");
-static do_thread_fn_t g_orig = nullptr;
 static std::atomic<int> g_suppressed{0};
 
-// JDK 26+ renamed AsyncExceptionHandshake → AsyncExceptionHandshakeClosure
-HP_MANGLE(k_async_v2_vtable, "__ZTV30AsyncExceptionHandshakeClosure"); // vtable, JDK 26+
-
-// Count of threads we've decided to suppress for (demo: suppress all)
-// In a real agent you'd check the thread name or exception type.
-
+// Runs inside a handshake on the target thread — no logging, no JVMTI, just
+// the atomic bump (AGENTS.md rule 8).  The original is never called, so the
+// exception is dropped.  (A selective agent would filter on thread/exception.)
 static void replacement_do_thread(void* /*self*/, Thread* /*thread*/) {
-    // Runs inside a handshake on an arbitrary Java thread — no logging,
-    // no JVMTI, just the atomic bump (AGENTS.md rule 8).
     g_suppressed.fetch_add(1);
-    // NOT calling g_orig — exception is silently dropped
 }
 
 static std::atomic<bool> g_cleaned{false};
@@ -65,27 +59,25 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
         return JNI_ERR;
     }
 
-    // JDK 25: AsyncExceptionHandshake::do_thread
-    // JDK 26: AsyncExceptionHandshakeClosure::do_thread (class renamed)
-    // Try JDK 26+ name first (probe via symbol query), fall back to ≤25 form.
-    const bool have_v2 = hp::find_symbol_quiet("libjvm", k_async_v2_vtable) != nullptr;
+    // Probe (quietly) which class name this libjvm has, then patch that one.
+    const std::string v2_vtable = hp::make_vtable_sym(ASYNC_EXCEPTION_DO_THREAD_V2.class_name);
+    const bool have_v2 = hp::find_symbol_quiet("libjvm", v2_vtable.c_str()) != nullptr;
     const hp::SlotSpec& slot = have_v2 ? ASYNC_EXCEPTION_DO_THREAD_V2 : ASYNC_EXCEPTION_DO_THREAD;
-    auto& p = g_ctx.patch_vtable(slot, (do_thread_fn_t)replacement_do_thread);
+    g_ctx.patch_vtable(slot, (do_thread_fn_t)replacement_do_thread);
     if (!g_ctx.ok()) {
-        HP_ERR("exception-suppressor: vtable patch failed");
+        HP_ERR("exception-suppressor: vtable patch failed (%s::do_thread)", slot.class_name);
         return JNI_ERR;
     }
-    g_orig = p.orig;
-    (void)g_orig; // never forwarded — the exception is dropped by design
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
-    if (!hp::setup_events(jvmti, "exception-suppressor", cbs, {JVMTI_EVENT_VM_DEATH}))
+    if (!hp::setup_events(jvmti, "exception-suppressor", cbs, {JVMTI_EVENT_VM_DEATH})) {
+        g_ctx.shutdown(); // no VMDeath callback will ever run to undo it
         return JNI_ERR;
+    }
 
     HP_INFO("exception-suppressor: AsyncExceptionHandshake::do_thread patched (runtime-resolved)");
-    HP_INFO("exception-suppressor: all async exceptions (ThreadDeath, OOM, JVMTI inject) will be "
-            "suppressed");
+    HP_INFO("exception-suppressor: all async exceptions (JVMTI StopThread) will be suppressed");
     return JNI_OK;
 }
 

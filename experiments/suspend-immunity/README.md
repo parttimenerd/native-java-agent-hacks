@@ -42,6 +42,7 @@ make -C experiments/suspend-immunity check   # PASS: suspend-immunity
 - 🐧 SapMachine 25 · x86_64 · Linux (Ubuntu 22.04)
 - 🍎 SapMachine 24, aarch64 macOS Sequoia (same slot layout — auto-verify passes)
 - 🍎 SapMachine 21, aarch64 macOS Sequoia (same slot layout — auto-verify passes)
+- 🍎 OpenJDK 26, aarch64 macOS (renamed `SuspendThreadHandshakeClosure`)
 
 ## Limitations
 
@@ -63,9 +64,9 @@ make -C experiments/suspend-immunity check   # PASS: suspend-immunity
   thread's JavaThread is still alive then) — without this, `g_immune` went
   stale and any later thread whose JavaThread recycled the freed address was
   spuriously immune (measured ~0.4-0.5% of churned threads pre-fix).
-- **JDK ≥ 26 port needed (source-verified against jdk-28+13):** the class was
-  renamed to `SuspendThreadHandshakeClosure`
-  (`__ZTV29SuspendThreadHandshakeClosure`) and `do_thread()` now delegates to
-  `SuspendResumeManager::suspend_with_handshake()`. The current descriptor's
-  symbol will not resolve on those builds — add a version-aware descriptor
-  to port.
+- **JDK ≥ 26:** the class was renamed to `SuspendThreadHandshakeClosure`;
+  the agent probes which vtable symbol the running libjvm exports and patches
+  that one (`slots.h` holds both descriptors). On JDK 28+ `do_thread()` is
+  defined inline (no method symbol to verify the slot against), so the agent
+  falls back to patching slot 0 of the `SuspendThreadHandshakeClosure` vtable
+  without verification — untested on a real JDK 28 build.

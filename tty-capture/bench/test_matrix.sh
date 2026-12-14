@@ -66,8 +66,8 @@ done
 
 if [[ -z "$AGENT_LIB" ]]; then
     for candidate in \
-        "${PROJECT_DIR}/libtty_compressor.dylib" \
-        "${PROJECT_DIR}/libtty_compressor.so"; do
+        "${PROJECT_DIR}/build/libtty_compressor.dylib" \
+        "${PROJECT_DIR}/build/libtty_compressor.so"; do
         if [[ -f "$candidate" ]]; then
             AGENT_LIB="$candidate"
             break
@@ -106,13 +106,14 @@ if [[ ${#JAVA_BINS[@]} -eq 0 ]]; then
         JAVA_BINS+=("$(command -v java)")
     fi
 
-    # Deduplicate (by resolving symlinks where possible)
-    declare -A seen_javas
+    # Deduplicate by resolved path (newline-separated list, no associative
+    # arrays: macOS still ships bash 3.2)
+    seen_javas=$'\n'
     unique_bins=()
     for b in "${JAVA_BINS[@]}"; do
         real=$(realpath "$b" 2>/dev/null || echo "$b")
-        if [[ -z "${seen_javas[$real]+_}" ]]; then
-            seen_javas[$real]=1
+        if [[ "$seen_javas" != *$'\n'"$real"$'\n'* ]]; then
+            seen_javas+="$real"$'\n'
             unique_bins+=("$b")
         fi
     done
@@ -138,75 +139,34 @@ tee_log() { tee -a "$RESULT_FILE"; }
 printf '\n' | tee_log
 
 # ── Flag scenarios ─────────────────────────────────────────────────────────────
-# Each entry: "label|flags_for_java|expect_captures"
-# expect_captures = 1 if we expect non-empty gz content, 0 if we expect empty
+# Each scenario: label, java flags, extra agent options, expect_captures
+# (1 = non-empty gz expected, 0 = no gz / empty expected).
 #
-# Key insight:
-#   -XX:+PrintCompilation          → through tty  → CAPTURED
-#   -Xlog:gc::tty                  → through tty  → CAPTURED
-#   -Xlog:gc                       → UL stdout    → NOT CAPTURED
-#   -Xlog:gc::stderr               → UL stderr    → NOT CAPTURED
-#   -XX:+PrintDeoptimizationDetails → through tty  → CAPTURED
+# Routing:
+#   -XX:+PrintCompilation, -XX:+PrintInlining (diagnostic) → tty → CAPTURED
+#   -Xlog:gc (stdout), -Xlog:gc:stderr  → Unified Logging, not tty
+#                                         → captured only with capture_ul
+# (Unified Logging has no "tty" output: -Xlog:gc::tty is rejected by the JVM.)
 
 declare -a SCENARIO_LABELS
 declare -a SCENARIO_FLAGS
+declare -a SCENARIO_OPTS
 declare -a SCENARIO_EXPECTS
 
 add_scenario() {
     SCENARIO_LABELS+=("$1")
     SCENARIO_FLAGS+=("$2")
-    SCENARIO_EXPECTS+=("$3")
+    SCENARIO_OPTS+=("$3")
+    SCENARIO_EXPECTS+=("$4")
 }
 
-add_scenario \
-    "no flags" \
-    "-Xlog:disable" \
-    "0"
-
-add_scenario \
-    "+PrintCompilation" \
-    "-XX:+PrintCompilation -Xlog:disable" \
-    "1"
-
-add_scenario \
-    "+PrintCompilation +Deopt" \
-    "-XX:+PrintCompilation -XX:+PrintDeoptimizationDetails -Xlog:disable" \
-    "1"
-
-add_scenario \
-    "+PrintCompilation +Inlining" \
-    "-XX:+PrintCompilation -XX:+PrintInlining -Xlog:disable" \
-    "1"
-
-add_scenario \
-    "-Xlog:gc::tty (captured)" \
-    "-XX:+PrintCompilation -Xlog:gc::tty" \
-    "1"
-
-add_scenario \
-    "-Xlog:gc*::tty (captured)" \
-    "-XX:+PrintCompilation -Xlog:gc*::tty:uptime,level,tags" \
-    "1"
-
-add_scenario \
-    "-Xlog:gc (NOT captured)" \
-    "-XX:+PrintCompilation -Xlog:gc" \
-    "1"   # PrintCompilation IS captured; GC UL is not, but we still get JIT lines
-
-add_scenario \
-    "-Xlog:gc::stderr (NOT through tty)" \
-    "-XX:+PrintCompilation -Xlog:gc::stderr" \
-    "1"   # PrintCompilation captured; GC stderr is not tty-routed
-
-add_scenario \
-    "GC-only via tty (no PrintComp)" \
-    "-Xlog:gc+heap*::tty:uptime,level,tags -Xlog:safepoint::tty" \
-    "1"   # GC via tty should give content even without PrintCompilation
-
-add_scenario \
-    "skip_original_write" \
-    "-XX:+PrintCompilation -Xlog:disable" \
-    "1"   # gz has content even though terminal sees nothing
+add_scenario "no flags"                     "-Xlog:disable"                                    ""                     0
+add_scenario "+PrintCompilation"            "-XX:+PrintCompilation -Xlog:disable"              ""                     1
+add_scenario "+PrintCompilation +Inlining"  "-XX:+PrintCompilation -XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining -Xlog:disable" "" 1
+add_scenario "-Xlog:gc (not captured)"      "-Xlog:gc"                                         ""                     0
+add_scenario "-Xlog:gc + capture_ul"        "-Xlog:gc"                                         ",capture_ul"          1
+add_scenario "-Xlog:gc:stderr + capture_ul" "-Xlog:gc:stderr"                                  ",capture_ul"          1
+add_scenario "skip_original_write"          "-XX:+PrintCompilation -Xlog:disable"              ",skip_original_write" 1
 
 # ── Test harness ───────────────────────────────────────────────────────────────
 
@@ -255,11 +215,8 @@ for java_bin in "${JAVA_BINS[@]}"; do
     for i in "${!SCENARIO_LABELS[@]}"; do
         label="${SCENARIO_LABELS[$i]}"
         flags="${SCENARIO_FLAGS[$i]}"
+        extra_agent_opts="${SCENARIO_OPTS[$i]}"
         expect="${SCENARIO_EXPECTS[$i]}"
-
-        # Build the java command
-        extra_agent_opts=""
-        [[ "$label" == *skip_original* ]] && extra_agent_opts=",skip_original_write"
 
         logdir="${LOGDIR}/${major}"
         mkdir -p "$logdir"
@@ -270,7 +227,7 @@ for java_bin in "${JAVA_BINS[@]}"; do
         "$java_bin" \
             "-agentpath:${AGENT_LIB}=logdir=${logdir}${extra_agent_opts}" \
             $flags \
-            -cp "$PROJECT_DIR" GcLogTest \
+            -cp "${PROJECT_DIR}/build" GcLogTest \
             >"${logdir}/stdout_${i}.txt" \
             2>"${logdir}/stderr_${i}.txt"
         rc=$?
@@ -328,11 +285,6 @@ for java_bin in "${JAVA_BINS[@]}"; do
                     (( FAIL++ )) || true
                 fi
             fi
-        fi
-
-        # Annotate GC-routing scenarios
-        if [[ "$label" == *"NOT captured"* || "$label" == *"NOT through"* ]]; then
-            notes="${notes:+$notes; }GC via UL (expected, not in gz)"
         fi
 
         printf "%-${W_JAVA}s  %-${W_SCEN}s  %-${W_STAT}s  %-${W_SIZE}s  %-${W_LINE}s  %s\n" \

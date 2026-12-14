@@ -1,7 +1,7 @@
 include ../common.mk
 
 JAR   = target/math-live-1.0-jar-with-dependencies.jar
-AGENT = agent/libmath_live.$(LIB_EXT)
+AGENT = agent/build/libmath_live.$(LIB_EXT)
 
 .PHONY: all run run-xint test check clean
 
@@ -10,7 +10,7 @@ all: $(JAR) $(AGENT)
 $(JAR): pom.xml src/main/java/MathCalc.java
 	mvn package -q
 
-$(AGENT): agent/math_live_agent.cpp $(HOTPATCH_H)
+$(AGENT): $(wildcard agent/*.cpp agent/*.h) $(HOTPATCH_H)
 	$(MAKE) -C agent JAVA_HOME=$(JAVA_HOME)
 
 # Normal run: interpreter-only patches work in the REPL;
@@ -31,7 +31,7 @@ test: all
 # Self-contained check: REPL smoke without the agent, then a headless
 # interception proof (HTTP control API overrides Math.random with a fixed
 # value and the REPL must print "= 0.420000"). No browser or second terminal
-# needed. Math.random is used because JLine itself calls Math.min/max/abs for
+# needed; the agent listens on a free port so parallel runs do not collide. Math.random is used because JLine itself calls Math.min/max/abs for
 # terminal geometry — a "return 0" patch would break the REPL's rendering mid-
 # test.
 check: all

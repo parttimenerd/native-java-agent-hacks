@@ -1,11 +1,19 @@
 /*
  * structured-jvm-log-bridge — intercept JVM diagnostic writes flowing through
  * the global `tty` defaultStream object, parse simple `-Xlog` decorations when
- * present, and bridge structured records to Java via RegisterNatives.
+ * present, and bridge structured records to Java.
  *
- * Scope is intentionally observation-only: the original write always runs.
- * A dedicated daemon drain thread performs JNI work so the hot-path hook avoids
- * re-entrant JVM calls.
+ * Data flow:
+ *   defaultStream::write (any JVM thread, possibly holding the tty lock)
+ *     -> hooked_write: copy into a fixed-size ring buffer, call the original
+ *   drain thread (attached daemon, every 10 ms)
+ *     -> Demo.recordLog(level, area, message) via JNI
+ *
+ * Scope is observation-only: the original write always runs. Only the drain
+ * thread touches JNI, so the hot-path hook makes no re-entrant JVM calls.
+ * The hook is an hp::InstanceVtablePatch on the `tty` object only (installed at
+ * VMInit, reverted on VMDeath / Agent_OnUnload). A class named `Demo` gets the
+ * counter natives and must declare static recordLog(String,String,String).
  */
 
 #include <jvmti.h>
@@ -22,6 +30,10 @@
 #include <unistd.h>
 
 using write_fn_t = void (*)(void* self, const char* str, size_t len);
+
+// defaultStream::write(const char*, size_t) — the virtual every tty print funnels into.
+static const hp::SlotSpec kDefaultStreamWrite =
+    HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long);
 
 // hooked_write runs from within defaultStream::write — while the caller may
 // hold the tty lock (JVM-internal). AGENTS.md rule 8: no heap allocation on
@@ -45,7 +57,6 @@ static JavaVM* g_vm = nullptr;
 static jvmtiEnv* g_jvmti = nullptr;
 static hp::InstanceVtablePatch g_patch;
 static write_fn_t g_orig_write = nullptr;
-static std::atomic<bool> g_installed{false};
 static std::atomic<bool> g_stop_drain{false};
 static pthread_t g_drain_thread = 0;
 static pthread_mutex_t g_buffer_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -109,8 +120,6 @@ static void hooked_write(void* self, const char* str, size_t len) {
         g_structured.fetch_add(1, std::memory_order_relaxed);
     } else {
         g_unstructured.fetch_add(1, std::memory_order_relaxed);
-        // Guard: string(const char*, len) would read past the "" literal when
-        // str is null — a literal isn't len bytes wide.
         if (str && len > 0) copy_field(entry.message, sizeof(entry.message), str, len);
     }
     push_entry(entry); // plain struct copy under lock; no heap traffic
@@ -197,19 +206,19 @@ static bool install_patch() {
         HP_ERR("structured-jvm-log-bridge: _tty stream is null");
         return false;
     }
-    if (!g_patch.prepare(stream, HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long)))
-        return false;
-    int slot = hp::find_vtable_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long));
+    int slot = hp::find_vtable_slot(kDefaultStreamWrite);
     if (slot < 0) {
         HP_ERR("structured-jvm-log-bridge: failed to resolve defaultStream::write slot");
         return false;
     }
-    void** orig_vptr = *(void***)stream;
-    g_orig_write = (write_fn_t)orig_vptr[slot];
-    g_patch.patch_slot(HP_SLOT_ARGS(defaultStream, write, char const*, unsigned long),
-                       (void*)hooked_write);
+    if (!g_patch.prepare(stream, kDefaultStreamWrite)) return false;
+    // g_orig_write must be valid before commit() makes the hook reachable.
+    g_orig_write = (write_fn_t)g_patch.saved_slot(slot);
+    if (!g_orig_write || !g_patch.patch_slot(slot, (void*)hooked_write)) {
+        HP_ERR("structured-jvm-log-bridge: failed to patch defaultStream::write slot %d", slot);
+        return false;
+    }
     g_patch.commit(stream);
-    g_installed.store(true, std::memory_order_release);
     HP_INFO("structured-jvm-log-bridge: installed on _tty slot=%d orig=%p", slot,
             (void*)g_orig_write);
     return true;
@@ -224,9 +233,10 @@ static void uninstall_patch() {
     // shutdown(), not revert(): g_patch is a file-scope static, so its
     // destructor fires during CRT teardown after the hotpatch registry may be
     // destroyed.  shutdown() reverts AND disarms the destructor.
+    // g_orig_write is deliberately left set: another thread may still be
+    // inside hooked_write (it loaded the fake vtable just before the revert)
+    // and must be able to forward to the original.
     if (g_patch.is_active()) g_patch.shutdown();
-    g_orig_write = nullptr;
-    g_installed.store(false, std::memory_order_release);
 }
 
 static void JNICALL on_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
@@ -245,19 +255,32 @@ static void JNICALL on_class_prepare(jvmtiEnv*, JNIEnv* env, jthread, jclass kla
     g_jvmti->Deallocate((unsigned char*)sig);
     if (!match) return;
 
-    env->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0])));
-    g_demo_class = (jclass)env->NewGlobalRef(klass);
-    g_emit_method = env->GetStaticMethodID(
-        klass, "recordLog", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
-    if (!g_emit_method) {
+    // A foreign class named Demo may lack our natives / recordLog: never let
+    // the pending exception escape the JVMTI callback.
+    if (env->RegisterNatives(klass, kNatives, (jint)(sizeof(kNatives) / sizeof(kNatives[0]))) !=
+        JNI_OK) {
         if (env->ExceptionCheck()) env->ExceptionClear();
-        HP_ERR("structured-jvm-log-bridge: Demo.recordLog not found");
+        HP_ERR("structured-jvm-log-bridge: RegisterNatives on Demo failed — counters unavailable");
     }
+    jmethodID emit = env->GetStaticMethodID(
+        klass, "recordLog", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+    if (!emit) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        HP_ERR("structured-jvm-log-bridge: Demo.recordLog not found — records stay buffered");
+        return;
+    }
+    // Publish the method before the class: drain_buffer() checks both.
+    g_emit_method = emit;
+    g_demo_class = (jclass)env->NewGlobalRef(klass);
 }
 
+static std::atomic<bool> g_cleaned{false};
+
 static void JNICALL on_vm_death(jvmtiEnv*, JNIEnv* env) {
+    // Runs from VMDeath and again from Agent_OnUnload — do the work once.
+    if (g_cleaned.exchange(true)) return;
     uninstall_patch();
-    if (g_demo_class) {
+    if (g_demo_class && env) {
         env->DeleteGlobalRef(g_demo_class);
         g_demo_class = nullptr;
     }
@@ -287,6 +310,6 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
     return JNI_OK;
 }
 
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
-    uninstall_patch();
+extern "C" JNIEXPORT void JNICALL Agent_OnUnload(JavaVM*) {
+    on_vm_death(nullptr, nullptr); // same cleanup path as VMDeath
 }

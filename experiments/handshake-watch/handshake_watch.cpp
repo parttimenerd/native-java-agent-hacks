@@ -1,21 +1,22 @@
 /*
  * handshake-watch — times and counts all-threads JVM handshakes.
  *
- * A "handshake all threads" operation stops every Java thread at a safepoint to
- * run a closure on each (used by JVMTI stack sampling, JFR, biased-locking-era
- * revocation, deferred nmethod flushing, …).  Each one is a global pause source
+ * A "handshake all threads" operation runs a closure on every Java thread,
+ * coordinated by the VMThread (used by deoptimization after a class-hierarchy
+ * change, JFR, JVMTI, monitor deflation, …).  Each one is a global pause source
  * under observability load.  This agent patches VM_HandshakeAllThreads::doit
  * (a concrete VM_Operation) to count how many occur and how long they take, and
  * prints a summary at VMDeath — useful for diagnosing mysterious latency spikes
  * when JFR/JVMTI sampling is active.
  *
- * The doit runs on the VMThread at a safepoint, so the replacement is strictly
- * async-signal-safe (rule 8): atomics + clock_gettime only, no allocation, no
- * JVM calls.  All patches revert on VMDeath/Agent_OnUnload.
+ * The doit runs on the VMThread inside a VM operation, so the replacement is
+ * strictly async-signal-safe (rule 8): atomics + clock_gettime, and (verbose
+ * only) snprintf into a stack buffer + write(2) — no stdio locks, no
+ * allocation, no JVM calls.  All patches revert on VMDeath/Agent_OnUnload.
  *
  * Options: quiet | verbose (verbose logs each handshake's duration as it happens).
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia, SapMachine 25 x86_64 Linux.
  */
 
 #include "../../hotpatch/hotpatch.h"
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <unistd.h>
 
 using doit_fn_t = void (*)(void*);
 
@@ -43,7 +45,7 @@ static uint64_t now_ns() {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-// Runs on the VMThread at a safepoint — async-signal-safe only.
+// Runs on the VMThread inside a VM operation — async-signal-safe only.
 static void hook_doit(void* self) {
     uint64_t t0 = now_ns();
     g_orig(self);
@@ -53,7 +55,14 @@ static void hook_doit(void* self) {
     // lock-free max
     uint64_t prev = g_max_ns.load(std::memory_order_relaxed);
     while (dt > prev && !g_max_ns.compare_exchange_weak(prev, dt, std::memory_order_relaxed)) {}
-    if (hp::g_log_level >= 2) HP_INFO("[handshake-watch] handshake %.3f ms", dt / 1e6);
+    if (hp::g_log_level >= 2) {
+        // Not HP_INFO: fprintf could block on a stdio lock held by a paused thread.
+        char buf[96];
+        int len = snprintf(buf, sizeof(buf), "handshake-watch: handshake took %llu us\n",
+                           (unsigned long long)(dt / 1000));
+        if (len > 0)
+            write(STDERR_FILENO, buf, (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1);
+    }
 }
 
 static void print_report() {

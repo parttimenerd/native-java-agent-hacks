@@ -1,29 +1,33 @@
 /*
- * vtable_demo.cpp — self-contained demo of C++ vtable patching
+ * vtable_demo.cpp — self-contained demo of per-object vtable patching
  *
- * Shows exactly what hp::InstanceVtablePatch does, without any JVM.
- * Compile and run:
- *   clang++ -std=c++17 -O1 vtable_demo.cpp -o vtable_demo && ./vtable_demo
+ * Shows what hp::InstanceVtablePatch does inside hello-patch, without any JVM:
  *
- * Key concepts:
- *  - Every polymorphic C++ object starts with a vptr: a pointer to its vtable.
- *  - The vtable is a contiguous array of function pointers, shared across all
- *    instances of a class (usually in read-only memory / __DATA_CONST).
- *  - InstanceVtablePatch: for ONE object, malloc a private copy of the vtable,
- *    overwrite the slot we care about, then swap the object's vptr to point at
- *    the copy. All other instances keep the original vtable untouched.
+ *  - Every polymorphic C++ object starts with a vptr: a pointer to its class's
+ *    vtable, a contiguous array of function pointers shared by all instances
+ *    (usually in read-only memory / __DATA_CONST).
+ *  - Itanium ABI: two words precede slot 0 — offset-to-top and the RTTI
+ *    pointer — and the vptr points at slot 0, past them.
+ *  - InstanceVtablePatch: for ONE object, malloc a private copy of the vtable
+ *    (prefix included, so typeid keeps working), overwrite the slot we care
+ *    about, then swap that object's vptr to the copy.  Other instances keep the
+ *    original vtable.  Reverting swaps the vptr back.
+ *
+ * Build & run:  make build/vtable_demo && ./build/vtable_demo
+ * Exits non-zero (without "PASS: vtable_demo") if any check fails.
  */
 
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
+#include <typeinfo>
 
-// ── A simple class hierarchy to demonstrate vtable layout ──────────────────
+// ── A simple class hierarchy ─────────────────────────────────────────────────
 
 struct Animal {
-    virtual const char* name() const = 0;  // slot 0 (after RTTI overhead)
+    virtual const char* name() const = 0;  // slot 0
     virtual const char* sound() const = 0; // slot 1
-    virtual ~Animal() = default;           // slot 2
+    virtual ~Animal() = default;           // slots 2 and 3 (complete + deleting dtor)
 };
 
 struct Dog : Animal {
@@ -31,106 +35,99 @@ struct Dog : Animal {
     const char* sound() const override { return "Woof"; }
 };
 
-// ── Helpers that read vptr directly (what InstanceVtablePatch does) ─────────
+static constexpr int ABI_PREFIX = 2;       // offset-to-top + RTTI, before slot 0
+static constexpr int DOG_VTABLE_SLOTS = 4; // hotpatch.h sizes this from the vtable symbol
+static constexpr int NAME_SLOT = 0;        // hotpatch.h finds this by demangled-name scan
 
 using name_fn_t = const char* (*)(const Animal*);
-using sound_fn_t = const char* (*)(const Animal*);
 
-// Get the raw vtable from an object (the vptr points past RTTI to the first slot)
-static void** get_vptr(Animal* obj) {
+// The object's vptr field is its first word.
+static void** get_vptr(const Animal* obj) {
     // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.UndefReturn) — obj is always a live object
-    return *reinterpret_cast<void***>(obj);
+    return *reinterpret_cast<void** const*>(obj);
 }
-
-// Count vtable entries until we hit nullptr or a recognizable sentinel.
-// Real code (hotpatch.h) scans by demangled name — here we just use a small limit.
-static constexpr int kVtableSlots = 5;
-
-// ── Before/after print helper ───────────────────────────────────────────────
-
-static void describe(const char* label, Animal* obj) {
-    printf("[%s] name()='%s'  sound()='%s'\n", label, obj->name(), obj->sound());
+static void set_vptr(Animal* obj, void** vtable) {
+    *reinterpret_cast<void***>(obj) = vtable;
 }
 
 // ── The replacement function ────────────────────────────────────────────────
 
-// Saved original pointer so the replacement can call through.
-static name_fn_t g_orig_name = nullptr;
+static name_fn_t g_orig_name = nullptr; // saved original, for calling through
 
 static const char* patched_name(const Animal* self) {
-    // thread_local: name() can be called from multiple threads concurrently.
-    // This avoids a data race without allocating on the heap.
+    // thread_local: name() could be called from several threads concurrently;
+    // this avoids a data race without allocating.
     thread_local char buf[256];
-    const char* real = g_orig_name(self);
-    snprintf(buf, sizeof buf, "[patched] %s", real);
+    snprintf(buf, sizeof buf, "[patched] %s", g_orig_name(self));
     return buf;
 }
 
 // ── Main demo ───────────────────────────────────────────────────────────────
 
+static bool g_ok = true;
+
+// Print name()/sound() via virtual calls and compare with the expectation.
+// noinline keeps the compiler from devirtualizing the calls (it would know
+// the dynamic type is Dog and skip the vtable entirely).
+static void __attribute__((noinline)) describe(const char* label, const Animal* obj,
+                                               const char* want_name) {
+    const char* name = obj->name();
+    printf("[%-16s] name()='%s'  sound()='%s'\n", label, name, obj->sound());
+    if (strcmp(name, want_name) != 0 || strcmp(obj->sound(), "Woof") != 0) {
+        printf("  ^ expected name()='%s'\n", want_name);
+        g_ok = false;
+    }
+}
+
 int main() {
     Dog fido;
     Dog rex;
+    // Base-class pointers so the calls are real virtual calls.
+    Animal* pf = &fido;
+    Animal* pr = &rex;
 
     puts("=== BEFORE PATCH ===");
-    printf("\n");
+    puts("    fido.vptr ──▶ Dog vtable (shared)   slot 0: name()  → Dog::name()");
+    puts("                                        slot 1: sound() → Dog::sound()\n");
+    describe("fido", pf, "Dog");
+    describe("rex", pr, "Dog");
 
-    printf("    Object layout of 'fido':\n");
-    printf("    ┌─────────────────────────────────────────────────────┐\n");
-    printf("    │  fido  (Dog object)                                 │\n");
-    printf("    │  vptr ──────────────────────────────────────────────┼──▶  Dog vtable (shared)\n");
-    printf("    └─────────────────────────────────────────────────────┘       slot 0: name()  → "
-           "Dog::name()\n");
-    printf("                                                                   slot 1: sound() → "
-           "Dog::sound()\n");
-    printf("\n");
-    describe("fido", &fido);
-    describe("rex ", &rex);
-    printf("\n");
+    // Step 1: remember the shared vtable and the original name() entry.
+    void** orig_vtable = get_vptr(pf);
+    g_orig_name = reinterpret_cast<name_fn_t>(orig_vtable[NAME_SLOT]);
 
-    // ── Step 1: Discover which slot is name() ────────────────────────────
-    // Real code uses symbol scanning (find_vtable_slot). Here we know it's slot 0.
-    void** orig_vtable = get_vptr(&fido);
-    int name_slot = 0; // slot 0 = first virtual after RTTI (Animal::name)
-    g_orig_name = reinterpret_cast<name_fn_t>(orig_vtable[name_slot]);
+    // Step 2: malloc a private copy, ABI prefix included.
+    void** alloc = static_cast<void**>(malloc((ABI_PREFIX + DOG_VTABLE_SLOTS) * sizeof(void*)));
+    if (!alloc) return 1;
+    // char* arithmetic avoids GCC -Warray-bounds on the negative offset.
+    const char* src = reinterpret_cast<const char*>(orig_vtable) - ABI_PREFIX * sizeof(void*);
+    memcpy(alloc, src, (ABI_PREFIX + DOG_VTABLE_SLOTS) * sizeof(void*));
+    void** fake_vtable = alloc + ABI_PREFIX;
 
-    // ── Step 2: Malloc a private vtable copy for 'fido' only ────────────
-    void** fake_vtable = reinterpret_cast<void**>(malloc(kVtableSlots * sizeof(void*)));
-    memcpy(fake_vtable, orig_vtable, kVtableSlots * sizeof(void*));
+    // Step 3: overwrite the target slot in the copy.
+    fake_vtable[NAME_SLOT] = reinterpret_cast<void*>(patched_name);
 
-    // ── Step 3: Overwrite the target slot in the copy ────────────────────
-    fake_vtable[name_slot] = reinterpret_cast<void*>(patched_name);
+    // Step 4: point fido (only) at the copy.
+    set_vptr(pf, fake_vtable);
 
-    // ── Step 4: Atomically swap fido's vptr to point at the fake vtable ──
-    *reinterpret_cast<void***>(&fido) = fake_vtable;
+    puts("\n=== AFTER PATCH (fido only) ===");
+    puts("    fido.vptr ──▶ private copy          slot 0: name()  → patched_name()");
+    puts("                                        slot 1: sound() → Dog::sound() (copied)");
+    puts("    rex.vptr  ──▶ Dog vtable (shared, unchanged)\n");
+    describe("fido (patched)", pf, "[patched] Dog");
+    describe("rex (unchanged)", pr, "Dog");
+    bool rtti_ok = typeid(*pf) == typeid(Dog);
+    printf("typeid(fido) is still Dog (RTTI word copied): %s\n", rtti_ok ? "yes" : "NO");
+    g_ok = g_ok && rtti_ok;
 
-    puts("=== AFTER PATCH (fido only) ===");
-    printf("\n");
-    printf("    Object layout after InstanceVtablePatch:\n");
-    printf("    ┌─────────────────────────────────────────────────────┐\n");
-    printf("    │  fido  (Dog object)                                 │\n");
-    printf("    │  vptr ──────────────────────────────────────────────┼──▶  fake vtable (malloc'd "
-           "copy)\n");
-    printf("    └─────────────────────────────────────────────────────┘       slot 0: name()  → "
-           "patched_name()\n");
-    printf("                                                                   slot 1: sound() → "
-           "Dog::sound() (unchanged)\n");
-    printf("\n");
-    printf("    'rex' vptr still points at the original Dog vtable — UNCHANGED.\n");
-    printf("\n");
-    describe("fido (patched)", &fido);
-    describe("rex  (unchanged)", &rex);
-    printf("\n");
+    // Step 5: revert — restore fido's vptr, then free the copy.
+    set_vptr(pf, orig_vtable);
+    free(alloc);
 
-    // ── Step 5: Revert — restore fido's vptr to the original vtable ──────
-    *reinterpret_cast<void***>(&fido) = orig_vtable;
-    free(fake_vtable);
+    puts("\n=== AFTER REVERT ===");
+    describe("fido (reverted)", pf, "Dog");
+    describe("rex", pr, "Dog");
 
-    puts("=== AFTER REVERT ===");
-    describe("fido (reverted)", &fido);
-    describe("rex ", &rex);
-
-    printf("\n");
-    puts("Done. Both objects back to normal.");
-    return 0;
+    puts(g_ok ? "\nPASS: vtable_demo" : "\nFAIL: vtable_demo");
+    return g_ok ? 0 : 1;
 }

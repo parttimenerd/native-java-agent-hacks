@@ -4,16 +4,15 @@
  * Drives PrintCompilation through two phases:
  *   1. Warm-up loop — compiles a variety of hot methods at tiers 1-4.
  *   2. Deoptimisation + recompilation cycle — triggers "made not entrant"
- *      and "made zombie" lines in the tty log.
+ *      lines in the tty log.
  *
  * Captures are expected to be 10-50× larger than a plain Test.java run.
  *
  * Run:
- *   java -agentpath:$PWD/libtty_compressor.dylib=verbose \
+ *   java -agentpath:$PWD/build/libtty_compressor.so=verbose \
  *        -XX:+PrintCompilation \
- *        -XX:+PrintDeoptimizationDetails \
  *        -Xlog:disable \
- *        -cp . StressTtyTest
+ *        -cp build StressTtyTest
  */
 public class StressTtyTest {
 

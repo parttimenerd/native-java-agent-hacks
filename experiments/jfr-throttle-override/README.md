@@ -6,21 +6,38 @@ boundary.
 
 ## Technique
 
-Patches vtable slot 3 of `JfrEventThrottler::next_window_params()`. The
-replacement returns a pinned max-params struct and sets the reconfigure flag so
-the sampler applies new params immediately, bypassing the adaptive algorithm
-entirely.
+JFR throttles high-volume events (e.g. `jdk.ObjectAllocationSample`) with an
+adaptive sampler. At every window boundary the sampler calls the virtual
+`JfrEventThrottler::next_window_params(const JfrSamplerWindow*)` to get the
+parameters for the next window.
+
+The agent patches that vtable slot (`hp::VtablePatch`; slot 3 on SapMachine 25,
+resolved at load time via `hp::find_vtable_slot`). The replacement never calls
+the original: it returns a pinned max-params struct with `reconfigure` set, so
+the sampler applies the new params immediately and the adaptive algorithm is
+bypassed. The patch is reverted on `VMDeath` and `Agent_OnUnload`.
 
 ## Demo
 
 ```sh
-make test
+make test       # with the agent: DEMO-PASS
+make baseline   # same recording without the agent, for comparison
 ```
 
-Records a short JFR session with `jdk.ObjectAllocationSample` (default 150/s)
-and `jdk.ExecutionSample` while running a busy loop. The demo logs each window
-boundary intercept to stderr, then dumps the recording and counts events to
-confirm the throttle was overridden.
+The demo records `jdk.ObjectAllocationSample` with `throttle=100/s` while
+allocating 64 KiB arrays for one second, then counts the recorded samples.
+Typical numbers (Apple M-series):
+
+| run                 | `ALLOC-SAMPLES` |
+| ------------------- | --------------- |
+| no agent (baseline) | ~100            |
+| with agent          | ~5 000          |
+
+The demo passes when more than 3× the throttle budget survive.
+
+## Options
+
+`quiet` | `verbose` (log level only).
 
 ## Notes
 

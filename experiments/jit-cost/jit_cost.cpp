@@ -21,6 +21,8 @@
  *
  * Options: quiet | verbose, top=<n> (1..64, default 10), min_ms=<n> (only
  * compiles >= n ms enter the slow table and the verbose live stream; default 0).
+ * Invalid top=/min_ms= values are reported and the default is kept.  The
+ * aggregate report is always printed (also under quiet).
  *
  * Verified on: SapMachine 25 aarch64 macOS Sequoia.
  */
@@ -170,6 +172,16 @@ static void hook_c2(void* self, ciEnv* env, ciMethod* target, int bci, bool inst
 }
 
 // ── options ──────────────────────────────────────────────────────────────────
+// Strict decimal parse of [begin, end): the whole range must be digits (an
+// optional leading '-' is parsed so negatives can be rejected by the caller).
+static bool parse_long(const char* begin, const char* end, long* out) {
+    char* num_end = nullptr;
+    long v = strtol(begin, &num_end, 10);
+    if (num_end == begin || num_end != end) return false;
+    *out = v;
+    return true;
+}
+
 static void parse_options(const char* options) {
     if (!options) return;
     const char* p = options;
@@ -180,19 +192,21 @@ static void parse_options(const char* options) {
         while (*end && *end != ',' && *end != ' ')
             end++;
         size_t len = (size_t)(end - p);
+        long v = 0;
         if (len >= 4 && strncmp(p, "top=", 4) == 0) {
-            int v = atoi(p + 4);
-            if (v >= 1 && v <= kMaxTop)
-                g_top_n = v;
+            if (parse_long(p + 4, end, &v) && v >= 1 && v <= kMaxTop)
+                g_top_n = (int)v;
             else
                 HP_ERR("jit-cost: invalid top='%.*s' (1..%d), keeping %d", (int)(len - 4), p + 4,
                        kMaxTop, g_top_n);
         } else if (len >= 7 && strncmp(p, "min_ms=", 7) == 0) {
-            long v = atol(p + 7);
-            if (v < 0) v = 0;
-            g_min_ns = (uint64_t)v * 1000000ull;
+            if (parse_long(p + 7, end, &v) && v >= 0)
+                g_min_ns = (uint64_t)v * 1000000ull;
+            else
+                HP_ERR("jit-cost: invalid min_ms='%.*s' (>= 0), keeping %llu", (int)(len - 7),
+                       p + 7, (unsigned long long)(g_min_ns / 1000000ull));
         }
-        p = *end ? end + 1 : end;
+        p = end;
     }
 }
 
@@ -243,28 +257,26 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
         HP_ERR("jit-cost: name rendering unavailable (print_short_name/stringStream) — "
                "names will show as <unknown>");
 
-    // Patch C1 then C2.  If a compiler is absent (e.g. -XX:TieredStopAtLevel=1
-    // or a client-only build) we still report the tier that patched.
+    // Patch C1 then C2.  If a compiler is absent (e.g. a client-only build) we
+    // still report the tier that patched.  Check each patch's own state:
+    // g_ctx.ok() is sticky, so after a failed C1 patch it would also report
+    // the (successful) C2 patch as failed.
     int patched = 0;
-    {
-        auto& p = g_ctx.patch_vtable<compile_method_fn_t>(C1_COMPILE_METHOD, hook_c1);
-        if (g_ctx.ok()) {
-            g_orig_c1 = p.orig;
-            patched++;
-            HP_INFO("jit-cost: patched Compiler::compile_method (C1)");
-        } else {
-            HP_ERR("jit-cost: Compiler::compile_method (C1) patch failed");
-        }
+    auto& c1 = g_ctx.patch_vtable<compile_method_fn_t>(C1_COMPILE_METHOD, hook_c1);
+    if (c1.is_active()) {
+        g_orig_c1 = c1.orig;
+        patched++;
+        HP_INFO("jit-cost: patched Compiler::compile_method (C1)");
+    } else {
+        HP_ERR("jit-cost: Compiler::compile_method (C1) patch failed");
     }
-    {
-        auto& p = g_ctx.patch_vtable<compile_method_fn_t>(C2_COMPILE_METHOD, hook_c2);
-        if (g_ctx.ok()) {
-            g_orig_c2 = p.orig;
-            patched++;
-            HP_INFO("jit-cost: patched C2Compiler::compile_method (C2)");
-        } else {
-            HP_ERR("jit-cost: C2Compiler::compile_method (C2) patch failed");
-        }
+    auto& c2 = g_ctx.patch_vtable<compile_method_fn_t>(C2_COMPILE_METHOD, hook_c2);
+    if (c2.is_active()) {
+        g_orig_c2 = c2.orig;
+        patched++;
+        HP_INFO("jit-cost: patched C2Compiler::compile_method (C2)");
+    } else {
+        HP_ERR("jit-cost: C2Compiler::compile_method (C2) patch failed");
     }
     if (patched == 0) {
         HP_ERR("jit-cost: no compiler vtable patched — agent inert");
@@ -273,7 +285,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void*) {
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
-    if (!hp::setup_events(jvmti, "jit-cost", cbs, {JVMTI_EVENT_VM_DEATH})) return JNI_ERR;
+    if (!hp::setup_events(jvmti, "jit-cost", cbs, {JVMTI_EVENT_VM_DEATH})) {
+        g_ctx.shutdown(); // no VMDeath callback will ever run to undo the patches
+        return JNI_ERR;
+    }
     return JNI_OK;
 }
 

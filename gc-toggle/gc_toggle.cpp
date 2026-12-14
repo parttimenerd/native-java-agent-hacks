@@ -1,38 +1,43 @@
 /*
- * gc_toggle: JVMTI agent that suppresses ALL G1GC pauses and exposes a Java API
- * to enable/disable GC suppression at runtime.
+ * gc_toggle: JVMTI agent that lets Java code switch G1 stop-the-world GC pauses
+ * off and on at runtime (GcToggle.disable() / GcToggle.enable()).
  *
- * GC suppression: patches the doit() virtual method of every G1 VM operation
- * that can trigger a GC cycle. When g_gc_disabled == 1, all GC cycles are dropped.
+ * How: vtable surgery gated by one atomic flag (g_gc_disabled). Every hook
+ * checks the flag; when GC is enabled it forwards to the original JVM code.
  *
- * Patched VM operation vtables (all in __DATA_CONST, require vm_protect Mach API):
- *   VM_G1CollectForAllocation::doit() — allocation-pressure young GC     (suppressed)
- *   VM_G1CollectFull::doit()          — full compaction                   (suppressed)
- *   VM_G1TryInitiateConcMark::doit()  — concurrent mark start             (always forwarded)
- *   VM_G1PauseConcurrent::doit()      — concurrent phase pauses           (always forwarded)
- *   VM_G1PauseRemark::doit()          — remark pause                      (suppressed)
- *   VM_G1PauseCleanup::doit()         — cleanup pause                     (suppressed)
+ *   Shared vtables, patched in place (hp::VtablePatch via hp::AgentContext):
+ *     VM_G1CollectForAllocation::doit() — allocation-triggered young GC.
+ *         Disabled: satisfy the allocation with a fresh region via
+ *         G1CollectedHeap::attempt_allocation_at_safepoint() instead of
+ *         collecting; forward to the real GC once that fails (heap full), so
+ *         suppression never starves the JVM of its genuine OOM handling.
+ *     VM_G1CollectFull::doit()          — full GC.           Disabled: dropped.
+ *     VM_G1TryInitiateConcMark::doit()  — start conc. mark.  Always forwarded.
+ *     VM_G1PauseRemark / VM_G1PauseCleanup — the concurrent cycle's pauses
+ *         (doit() inherited from VM_G1PauseConcurrent).     Always forwarded.
  *
- * VM_G1TryInitiateConcMark and VM_G1PauseConcurrent are always forwarded even
- * when GC is "disabled". G1 requires concurrent marking to manage the heap;
- * suppressing these causes a spin loop on JDK 27 where G1 retries concurrent-
- * mark initiation thousands of times per allocation when the heap is full.
+ *   Per-instance vtable copy of the G1CollectedHeap singleton
+ *   (hp::InstanceVtablePatch):
+ *     collect(GCCause::Cause) — System.gc() and friends.    Disabled: dropped.
+ *     do_full_collection(bool) — explicit full collection.  Disabled: dropped.
  *
- * Also patches G1CollectedHeap vtable (per-instance copy-on-write):
- *   collect(GCCause)         — explicit System.gc() calls
- *   do_full_collection(bool) — explicit full collection
+ * Why concurrent-cycle ops are never suppressed: skipping them leaves G1's
+ * concurrent-mark state machine half-done (remark/cleanup are what complete a
+ * marking cycle), and dropping VM_G1TryInitiateConcMark makes G1 retry it in a
+ * tight loop under allocation pressure. They are hooked only so that
+ * GcToggle.forwardedCount() observes them.
  *
- * The replacement for VM_G1CollectForAllocation::doit() calls
- * G1CollectedHeap::attempt_allocation_at_safepoint(word_size, false) to try to
- * get a free region without running GC. If the heap is exhausted, returns null
- * which becomes OOM on the Java side.
- *
- * Java API (registered via JVMTI ClassPrepare on GcToggle):
+ * Java API (natives registered from the ClassPrepare event of class GcToggle):
  *   static native boolean disable()      — suppress GC; returns previous state
  *   static native boolean enable()       — resume GC; returns previous state
  *   static native boolean isDisabled()   — query suppression state
+ *   static native long suppressedCount() — GC attempts swallowed so far
+ *   static native long forwardedCount()  — GC attempts forwarded so far
  *
- * Verified on: SapMachine 25 aarch64 macOS.
+ * G1-only: under another collector the VM_G1* ops never run and the heap
+ * instance patch is skipped (see is_g1_heap), so the agent is a no-op.
+ *
+ * Verified on: SapMachine 25 aarch64 macOS, SapMachine 25 x86_64 Linux.
  */
 
 #include "../hotpatch/hotpatch.h"
@@ -44,28 +49,34 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdint.h>
-
-// vtable for VM_G1PauseRemark (dead-stripped in some JDK builds — quietly probed):
-HP_MANGLE(vm_pause_remark_vtable, "__ZTV18VM_G1PauseRemark");
-// vtable for VM_G1PauseCleanup (dead-stripped in some JDK builds — quietly probed):
-HP_MANGLE(vm_pause_cleanup_vtable, "__ZTV19VM_G1PauseCleanup");
 #include <atomic>
 
 // ---------------------------------------------------------------------------
 // Global GC-disabled flag (atomic for Java-thread access, read at safepoint)
 // ---------------------------------------------------------------------------
-static std::atomic<int> g_gc_disabled{0};
+static std::atomic<bool> g_gc_disabled{false};
 
 // Observability for the demo/tests: how many GC attempts were suppressed vs
 // forwarded to the JVM's real implementation.
 static std::atomic<long> g_suppressed{0};
 static std::atomic<long> g_forwarded{0};
 
+static inline bool gc_disabled() {
+    return g_gc_disabled.load(std::memory_order_relaxed);
+}
+
 static inline void count_suppressed() {
     g_suppressed.fetch_add(1, std::memory_order_relaxed);
 }
 static inline void count_forwarded() {
     g_forwarded.fetch_add(1, std::memory_order_relaxed);
+}
+
+static inline bool suppress_if_disabled(const char* what) {
+    if (!gc_disabled()) return false;
+    count_suppressed();
+    HP_INFO("%s suppressed", what);
+    return true;
 }
 
 // Forward declarations for symbols resolved at VMInit
@@ -85,21 +96,13 @@ static collect_fn_t g_orig_collect = nullptr;
 static do_full_collection_fn_t g_orig_do_full_collection = nullptr;
 
 static void replacement_collect(void* self, int cause) {
-    if (g_gc_disabled.load(std::memory_order_relaxed)) {
-        count_suppressed();
-        HP_INFO("collect() suppressed");
-        return;
-    }
+    if (suppress_if_disabled("collect()")) return;
     count_forwarded();
     if (g_orig_collect) g_orig_collect(self, cause);
 }
 
 static void replacement_do_full_collection(void* self, bool clear_all) {
-    if (g_gc_disabled.load(std::memory_order_relaxed)) {
-        count_suppressed();
-        HP_INFO("do_full_collection() suppressed");
-        return;
-    }
+    if (suppress_if_disabled("do_full_collection()")) return;
     count_forwarded();
     if (g_orig_do_full_collection) g_orig_do_full_collection(self, clear_all);
 }
@@ -120,37 +123,36 @@ static doit_fn_t g_orig_pause_cleanup_doit = nullptr;
 static doit_fn_t g_orig_collect_full_doit = nullptr;
 static doit_fn_t g_orig_collect_for_alloc_doit = nullptr;
 
-#define HP_GC_TOGGLE_OP_HOOK(NAME, ORIG)                                                           \
+#define HP_GC_TOGGLE_OP_HOOK(NAME, ORIG, LABEL)                                                    \
     static void NAME(void* op) {                                                                   \
-        if (g_gc_disabled.load(std::memory_order_relaxed)) {                                       \
-            count_suppressed();                                                                    \
-            HP_INFO(#NAME " suppressed");                                                          \
-            return;                                                                                \
-        }                                                                                          \
+        if (suppress_if_disabled(LABEL)) return;                                                   \
         count_forwarded();                                                                         \
         if (ORIG) ORIG(op);                                                                        \
     }
 
-// VM_G1TryInitiateConcMark and VM_G1PauseConcurrent are concurrent (non-STW)
-// phases that G1 needs to manage the heap regardless of GC pause suppression.
-// Suppressing them on JDK 27 causes a spin loop: G1 retries concurrent-mark
-// initiation continuously when the heap is under allocation pressure.
-// These hooks always forward; we still count them so callers can observe that
-// concurrent GC is running even during "GC disabled" mode.
-static void replacement_conc_mark_doit(void* op) {
-    count_forwarded();
-    if (g_orig_conc_mark_doit) g_orig_conc_mark_doit(op);
-}
-static void replacement_pause_concurrent_doit(void* op) {
-    count_forwarded();
-    if (g_orig_pause_concurrent_doit) g_orig_pause_concurrent_doit(op);
-}
-HP_GC_TOGGLE_OP_HOOK(replacement_pause_remark_doit, g_orig_pause_remark_doit)
-HP_GC_TOGGLE_OP_HOOK(replacement_pause_cleanup_doit, g_orig_pause_cleanup_doit)
-HP_GC_TOGGLE_OP_HOOK(replacement_collect_full_doit, g_orig_collect_full_doit)
+// Concurrent-cycle ops are ALWAYS forwarded, never suppressed: they drive G1's
+// concurrent mark/remark/cleanup state machine, which must complete regardless
+// of STW-pause suppression. Suppressing VM_G1TryInitiateConcMark spins G1 under
+// allocation pressure; suppressing the remark/cleanup pauses leaves a marking
+// cycle half-done (guarantee(!mark_or_rebuild_in_progress()) fails). On JDK 26+
+// remark/cleanup doit() is literally VM_G1PauseConcurrent::doit(). We still hook
+// them so forwardedCount() can observe the concurrent cycle while GC is "off".
+#define HP_GC_TOGGLE_FORWARD_HOOK(NAME, ORIG)                                                      \
+    static void NAME(void* op) {                                                                   \
+        count_forwarded();                                                                         \
+        if (ORIG) ORIG(op);                                                                        \
+    }
+HP_GC_TOGGLE_FORWARD_HOOK(replacement_conc_mark_doit, g_orig_conc_mark_doit)
+HP_GC_TOGGLE_FORWARD_HOOK(replacement_pause_concurrent_doit, g_orig_pause_concurrent_doit)
+HP_GC_TOGGLE_FORWARD_HOOK(replacement_pause_remark_doit, g_orig_pause_remark_doit)
+HP_GC_TOGGLE_FORWARD_HOOK(replacement_pause_cleanup_doit, g_orig_pause_cleanup_doit)
+
+// VM_G1CollectFull (explicit full GC) IS suppressed when disabled.
+HP_GC_TOGGLE_OP_HOOK(replacement_collect_full_doit, g_orig_collect_full_doit,
+                     "VM_G1CollectFull::doit()")
 
 static void replacement_collect_for_alloc_doit(void* op) {
-    if (!g_gc_disabled.load(std::memory_order_relaxed)) {
+    if (!gc_disabled()) {
         count_forwarded();
         if (g_orig_collect_for_alloc_doit) g_orig_collect_for_alloc_doit(op);
         return;
@@ -266,6 +268,28 @@ static bool patch_g1_vtable(void* heap_obj) {
     return true;
 }
 
+// VM_G1PauseRemark::doit() / VM_G1PauseCleanup::doit() — present as own symbols
+// on SapMachine 25, inherited (hence absent here) on JDK 26+. Probed quietly to
+// decide whether to patch the own slot or the inherited one.
+HP_MANGLE(vm_g1_pause_remark_doit, "__ZN16VM_G1PauseRemark4doitEv");
+HP_MANGLE(vm_g1_pause_cleanup_doit, "__ZN17VM_G1PauseCleanup4doitEv");
+
+// Patch a best-effort VM_G1Pause* doit() slot. Skips quietly (without failing
+// the agent) when the vtable is dead-stripped; otherwise picks the own vs.
+// inherited slot spec by probing the own doit() symbol.
+static void patch_pause_op(hp::VtableSymbol vtable, hp::MangledSymbol own_doit,
+                           const hp::SlotSpec& own_slot, const hp::SlotSpec& inherited_slot,
+                           doit_fn_t hook, doit_fn_t& orig_out, const char* label) {
+    if (!hp::find_symbol("libjvm", vtable, true)) {
+        HP_INFO("%s vtable absent — suppression unavailable", label);
+        return;
+    }
+    const hp::SlotSpec& slot =
+        hp::find_symbol("libjvm", own_doit, true) ? own_slot : inherited_slot;
+    auto& p = g_ctx.patch_vtable(slot, hook);
+    if (p.is_active() && p.orig) orig_out = p.orig;
+}
+
 static bool patch_vmop_vtables() {
     auto& p_alloc = g_ctx.patch_vtable(HP_SLOT(VM_G1CollectForAllocation, doit),
                                        (doit_fn_t)replacement_collect_for_alloc_doit);
@@ -279,23 +303,21 @@ static bool patch_vmop_vtables() {
     auto& p_conc = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseConcurrent, doit),
                                       (doit_fn_t)replacement_pause_concurrent_doit);
     if (p_conc.is_active() && p_conc.orig) g_orig_pause_concurrent_doit = p_conc.orig;
-    // VM_G1PauseRemark/Cleanup vtables are dead-stripped in some JDK builds —
-    // probe the vtable symbol first so those builds degrade quietly instead of
-    // printing find_vtable_slot ERR noise.
-    if (hp::find_symbol_quiet("libjvm", vm_pause_remark_vtable)) {
-        auto& p_remark = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseRemark, doit),
-                                            (doit_fn_t)replacement_pause_remark_doit);
-        if (p_remark.is_active() && p_remark.orig) g_orig_pause_remark_doit = p_remark.orig;
-    } else {
-        HP_INFO("VM_G1PauseRemark vtable absent — remark suppression unavailable");
-    }
-    if (hp::find_symbol_quiet("libjvm", vm_pause_cleanup_vtable)) {
-        auto& p_cleanup = g_ctx.patch_vtable(HP_SLOT(VM_G1PauseCleanup, doit),
-                                             (doit_fn_t)replacement_pause_cleanup_doit);
-        if (p_cleanup.is_active() && p_cleanup.orig) g_orig_pause_cleanup_doit = p_cleanup.orig;
-    } else {
-        HP_INFO("VM_G1PauseCleanup vtable absent — cleanup suppression unavailable");
-    }
+    // VM_G1PauseRemark / VM_G1PauseCleanup are best-effort:
+    //  - their vtables are dead-stripped on some JDK builds (absent → skip), and
+    //  - doit() is their own method on SapMachine 25 but inherited from
+    //    VM_G1PauseConcurrent on JDK 26+.
+    // Probe the own doit() symbol to pick the right slot spec, and skip (without
+    // failing the whole agent) when the vtable is absent — the concurrent cycle
+    // still runs; only the extra forwarded-count observability is lost.
+    patch_pause_op(
+        HP_VTABLE(VM_G1PauseRemark), vm_g1_pause_remark_doit, HP_SLOT(VM_G1PauseRemark, doit),
+        HP_SLOT_INHERITED(VM_G1PauseRemark, VM_G1PauseConcurrent, doit),
+        (doit_fn_t)replacement_pause_remark_doit, g_orig_pause_remark_doit, "VM_G1PauseRemark");
+    patch_pause_op(
+        HP_VTABLE(VM_G1PauseCleanup), vm_g1_pause_cleanup_doit, HP_SLOT(VM_G1PauseCleanup, doit),
+        HP_SLOT_INHERITED(VM_G1PauseCleanup, VM_G1PauseConcurrent, doit),
+        (doit_fn_t)replacement_pause_cleanup_doit, g_orig_pause_cleanup_doit, "VM_G1PauseCleanup");
     return g_ctx.ok();
 }
 
@@ -350,15 +372,15 @@ static bool patch_all() {
 // Java native API implementation
 // ---------------------------------------------------------------------------
 static jboolean JNICALL java_disable(JNIEnv* /*env*/, jclass /*cls*/) {
-    int was = g_gc_disabled.exchange(1, std::memory_order_seq_cst);
+    bool was = g_gc_disabled.exchange(true, std::memory_order_seq_cst);
     HP_INFO("GC disabled (was %s)", was ? "already disabled" : "enabled");
     return was ? JNI_TRUE : JNI_FALSE;
 }
 
 static jboolean JNICALL java_enable(JNIEnv* /*env*/, jclass /*cls*/) {
-    int was = g_gc_disabled.exchange(0, std::memory_order_seq_cst);
+    bool was = g_gc_disabled.exchange(false, std::memory_order_seq_cst);
     HP_INFO("GC enabled (was %s)", was ? "disabled" : "already enabled");
-    return was ? JNI_FALSE : JNI_TRUE;
+    return was ? JNI_TRUE : JNI_FALSE;
 }
 
 static jboolean JNICALL java_isDisabled(JNIEnv* /*env*/, jclass /*cls*/) {

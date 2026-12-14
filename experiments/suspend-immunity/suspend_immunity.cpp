@@ -10,13 +10,21 @@
  * Our replacement compares the target against a "protected" JavaThread*
  * (captured from the eetop field of a java.lang.Thread — the one
  * AGENTS.md-sanctioned field-name access) and silently drops the handshake
- * for that one thread: JVMTI SuspendThread returns JVMTI_ERROR_NONE, the
- * caller believes the thread is suspended, but the thread keeps running.
+ * for that one thread: the thread keeps running.  The drop is caller-visible:
+ * SuspendThread on the immune thread returns JVMTI_ERROR_THREAD_SUSPENDED
+ * (the closure never reported did_suspend()), see README "Limitations".
  *
  * JVM-internal machinery (GC, JFR, attach) never uses this handshake — only
  * JVMTI SuspendThread/SuspendThreadList does — so the VM stays healthy.
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Class name by JDK (see slots.h):
+ *   JDK <= 25   SuspendThreadHandshake::do_thread(Thread*)
+ *   JDK 26, 27  SuspendThreadHandshakeClosure::do_thread(Thread*)
+ *   JDK 28+     same class, but do_thread is defined inline in the header, so
+ *               the method symbol is gone — slot 0 is patched blind.
+ *
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia, Linux x86_64;
+ *              OpenJDK 26 aarch64 macOS.
  * Category: Crazy demo — vtable drop with legitimate guard-rail applications
  */
 
@@ -26,14 +34,15 @@
 #include "../../hotpatch/hotpatch_jni.h"
 #include "slots.h"
 #include <atomic>
-#include <string.h>
+#include <cstdio>
+#include <string>
+#include <unistd.h>
 
 struct Thread;
 using do_thread_fn_t = void (*)(void* self, Thread* thread);
 
 static jvmtiEnv* g_jvmti = nullptr;
 static hp::VtablePatch<do_thread_fn_t> g_patch;
-static do_thread_fn_t g_orig = nullptr;
 
 // JavaThread* (eetop value) of the thread that is immune to suspension.
 static std::atomic<uintptr_t> g_immune{0};
@@ -41,18 +50,30 @@ static std::atomic<uint64_t> g_blocked{0};
 static std::atomic<uint64_t> g_forwarded{0};
 
 // ── replacement ──────────────────────────────────────────────────────────────
-// Handshake closures run in the target thread's context at a safepoint poll.
-// The hot path is a single atomic load + compare for non-immune threads.
+// Handshake closures run in the target thread's context while the handshake
+// machinery holds its per-thread lock, so the hot path must not use stdio
+// (rule 8): the drop notice is formatted into a stack buffer and emitted with
+// a single write(2).  Non-immune threads pay one atomic load + compare.
+static void log_drop(uint64_t n, Thread* thread) {
+    if (hp::g_log_level < 1) return;
+    char buf[160];
+    int len = snprintf(buf, sizeof(buf),
+                       "[hotpatch] suspend-immunity: dropped SuspendThreadHandshake #%llu on "
+                       "immune thread %p — thread keeps running\n",
+                       (unsigned long long)n, (void*)thread);
+    if (len <= 0) return;
+    if ((size_t)len >= sizeof(buf)) len = (int)sizeof(buf) - 1;
+    ssize_t ignored = write(STDERR_FILENO, buf, (size_t)len);
+    (void)ignored;
+}
+
 static void replacement_do_thread(void* self, Thread* thread) {
     if ((uintptr_t)thread == g_immune.load(std::memory_order_acquire)) {
-        uint64_t n = g_blocked.fetch_add(1, std::memory_order_relaxed) + 1;
-        HP_INFO("suspend-immunity: dropped SuspendThreadHandshake #%lu on immune thread %p — "
-                "thread keeps running",
-                (unsigned long)n, (void*)thread);
+        log_drop(g_blocked.fetch_add(1, std::memory_order_relaxed) + 1, thread);
         return; // handshake "completes" instantly; thread never suspends
     }
     g_forwarded.fetch_add(1, std::memory_order_relaxed);
-    g_orig(self, thread);
+    g_patch.orig(self, thread);
 }
 
 // ── JNI bridge ───────────────────────────────────────────────────────────────
@@ -79,6 +100,7 @@ static void JNICALL n_clear_immunity(JNIEnv* /*env*/, jclass /*cls*/) {
     HP_INFO("suspend-immunity: immunity cleared");
 }
 
+// Demo-only helpers so Demo.java can drive JVMTI suspend/resume itself.
 static jint JNICALL n_suspend(JNIEnv* /*env*/, jclass /*cls*/, jthread t) {
     return (jint)g_jvmti->SuspendThread(t);
 }
@@ -127,12 +149,15 @@ static void JNICALL cb_vm_death(jvmtiEnv*, JNIEnv*) {
             (unsigned long)g_blocked.load(), (unsigned long)g_forwarded.load());
 }
 
-// Try to patch slot 0 of a vtable blindly (method symbol may be inlined away).
-// Used as last-resort fallback on JDK >= 28.
+// Last-resort fallback for JDK >= 28, where do_thread is defined inline and its
+// method symbol is gone, so find_vtable_slot cannot verify the slot.  Patches
+// slot 0 (the only virtual a HandshakeClosure subclass overrides) and fills
+// in the VtablePatch fields by hand so the normal revert() path undoes it.
 static bool patch_slot0_blind(const char* lib, const char* vtable_sym) {
     void* vtable = hp::find_symbol(lib, vtable_sym);
     if (!vtable) return false;
     void** base = (void**)vtable + 2;
+    if (*base == (void*)replacement_do_thread) return false; // already patched (double load)
     if (!hp::make_writable(base, sizeof(void*))) return false;
     g_patch.orig = (do_thread_fn_t)*base;
     g_patch.slot_ptr = base;
@@ -156,39 +181,25 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
 
     jvmtiCapabilities caps{};
     caps.can_suspend = 1; // required for SuspendThread/ResumeThread
-    if (g_jvmti->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
-        HP_ERR("suspend-immunity: can_suspend capability refused");
+    if (!hp::add_capabilities(g_jvmti, "suspend-immunity", &caps)) return JNI_ERR;
+
+    // Pick the class name the running libjvm actually has (quiet probe, so
+    // the version we are not on does not spam ERR lines), then patch.
+    const std::string v2_vtable = hp::make_vtable_sym(SUSPEND_DO_THREAD_V2.class_name);
+    const bool have_v2 = hp::find_symbol_quiet("libjvm", v2_vtable.c_str()) != nullptr;
+    bool patched =
+        g_patch._init(have_v2 ? SUSPEND_DO_THREAD_V2 : SUSPEND_DO_THREAD, replacement_do_thread);
+    if (!patched && have_v2) {
+        HP_INFO("suspend-immunity: %s present but do_thread symbol missing (JDK >= 28 inlines "
+                "it) — patching slot 0 blindly",
+                v2_vtable.c_str());
+        patched = patch_slot0_blind("libjvm", v2_vtable.c_str());
+    }
+    if (!patched) {
+        HP_ERR("suspend-immunity: vtable patch failed (%s::do_thread)",
+               have_v2 ? SUSPEND_DO_THREAD_V2.class_name : SUSPEND_DO_THREAD.class_name);
         return JNI_ERR;
     }
-
-    // SuspendThreadHandshake::do_thread(Thread*) — single overload,
-    // Thread* arg verified against libjvm symbols (see slots.h).
-    bool patched = g_patch._init(SUSPENDTHREAD_DO_THREAD, replacement_do_thread);
-
-    if (!patched) {
-        // JDK >= 26 renamed the class.
-        HP_INFO("suspend-immunity: SuspendThreadHandshake symbol missing — "
-                "trying JDK>=26 SuspendThreadHandshakeClosure");
-        patched = g_patch._init(HP_SLOT_ARGS(SuspendThreadHandshakeClosure, do_thread, Thread*),
-                                replacement_do_thread);
-
-        if (!patched) {
-            // JDK 28 defines do_thread inline; method symbol may be absent.
-            // Last resort: patch slot 0 of the >=26 vtable blindly.
-            std::string vtable_sym = hp::make_vtable_sym("SuspendThreadHandshakeClosure");
-            if (hp::find_symbol_quiet("libjvm", vtable_sym.c_str())) {
-                HP_INFO("suspend-immunity: >=26 vtable found but method symbol inlined away — "
-                        "patching slot 0 blindly");
-                patched = patch_slot0_blind("libjvm", vtable_sym.c_str());
-            }
-        }
-    }
-
-    if (!patched) {
-        HP_ERR("suspend-immunity: vtable patch failed (both <=25 and >=26 symbols)");
-        return JNI_ERR;
-    }
-    g_orig = g_patch.orig;
 
     jvmtiEventCallbacks cbs{};
     cbs.VMDeath = cb_vm_death;
@@ -196,8 +207,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* /*reserved*
     cbs.ThreadEnd = cb_thread_end;
     if (!hp::setup_events(
             g_jvmti, "suspend-immunity", cbs,
-            {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE, JVMTI_EVENT_THREAD_END}))
+            {JVMTI_EVENT_VM_DEATH, JVMTI_EVENT_CLASS_PREPARE, JVMTI_EVENT_THREAD_END})) {
+        g_patch.revert(); // no VMDeath callback will ever run to undo it
         return JNI_ERR;
+    }
 
     HP_INFO(
         "suspend-immunity: SuspendThreadHandshake::do_thread patched — selective immunity active");

@@ -1,22 +1,16 @@
 /**
- * TtyDemo: triggers JVM diagnostic output that flows through tty.
+ * TtyDemo: produces a steady trickle of tty output (JIT compilation lines)
+ * for the live WebSocket demo:
  *
- * Run with:
- *   java -agentpath:.../libtty_hijack.dylib \
- *        -XX:+PrintCompilation \
- *        -XX:+PrintGC \
- *        -cp . TtyDemo
+ *   make -C tty-capture demo-ws     # then open http://localhost:7655
  *
- * Without the agent:  lines go to stderr undecorated.
- * With the agent:     every tty write gets a yellow [TTY-HIJACK] prefix.
- * Normal System.out/System.err are unaffected — they bypass tty entirely.
+ * System.out / System.err lines bypass tty and are not streamed.
  */
 public class TtyDemo {
     public static void main(String[] args) throws Exception {
         System.out.println("=== TtyDemo starting ===");
         System.out.println("(System.out lines bypass tty — no prefix expected)");
 
-        // Trigger PrintGC output through tty
         System.gc();
         System.gc();
 

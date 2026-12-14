@@ -34,14 +34,18 @@ endif
 
 JDK_INCLUDE := $(JAVA_HOME)/include
 
-CXX      ?= clang++
+# AGENTS.md mandates clang++. `CXX ?=` would never apply because make predefines
+# CXX=c++, so only override the built-in default (an explicit CXX= still wins).
+ifeq ($(origin CXX),default)
+    CXX = clang++
+endif
 CXXFLAGS = -std=c++17 -O1 $(PLATFORM_CFLAGS) -Wall \
            -I$(JDK_INCLUDE) -I$(JDK_INCLUDE_PLATFORM) \
            -I$(REPO_ROOT)
 LDFLAGS  = $(LIB_FLAGS)
 
 # HP_TMP_ROOT(<agent>) — mint a scratch-file path prefix unique to this make
-# invocation. pytest and run_tests.sh run `make test` concurrently in the gate
+# invocation. pytest runs `make test` concurrently in the gate
 # sweep; agents that assert on captured demo output via FIXED /tmp file names
 # interleave into one another's files and flake.  `mktemp -u` only mints a
 # name (no file is created), so referencing the prefix in non-test goals is

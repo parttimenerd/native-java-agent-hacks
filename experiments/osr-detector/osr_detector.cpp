@@ -19,7 +19,7 @@
  *
  * Options: quiet | verbose (verbose live-logs each OSR compile).
  *
- * Verified on: SapMachine 25 aarch64 macOS Sequoia.
+ * Verified on: SapMachine 25 aarch64 macOS Sequoia, SapMachine 25 x86_64 Linux.
  */
 
 #include "../../hotpatch/hotpatch.h"
@@ -46,7 +46,7 @@ using print_short_name_fn_t = void (*)(ciMethod*, void* stream);
 using stringstream_ctor_fn_t = void (*)(void* self, char* buf, size_t size);
 
 // ── OSR record table ─────────────────────────────────────────────────────────
-static constexpr int kMaxOsr = 64;
+static constexpr int kMaxOsr = 64; // further OSR compiles are counted, not listed
 struct OsrEntry {
     int bci;
     char tier;
@@ -101,7 +101,8 @@ static void body(void* self, ciEnv* env, ciMethod* target, int bci, bool install
         if (hp::g_log_level >= 2) {
             char nm[160];
             render_name(target, nm, sizeof(nm));
-            HP_INFO("[osr-detector] OSR #%llu bci=%d C%c %s", (unsigned long long)n, bci, tier, nm);
+            HP_INFO("osr-detector: live OSR #%llu bci=%d C%c %s", (unsigned long long)n, bci, tier,
+                    nm);
         }
         record_osr(bci, tier, target);
     } else {
