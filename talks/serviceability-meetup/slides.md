@@ -33,6 +33,8 @@ Transition: "Why from the outside? Because changing the JDK is hard."
 
 # Changing the JDK is hard — so are its logs
 
+<div class="mt-8"></div>
+
 <v-click>
 
 **A new serviceability feature** = discussion, JEP or CSR, review, months until a release
@@ -86,12 +88,12 @@ Transition: "First experiment: logs into JFR."
 
 ---
 
-# tty-capture: everything HotSpot prints becomes a JFR event
+# tty-capture: HotSpot output → JFR events
 
 <div class="flow mt-8">
-<code>tty->print(...)</code> / <code>-Xlog</code> →
+<code>tty</code> / <code>-Xlog</code> →
 <b>defaultStream::write</b> <span class="opacity-60">(vtable slot swapped)</span> →
-gzip file · WebSocket · <b>JFR event</b> <code>me.bechberger.TtyLog</code>
+<b>JFR event</b> · gzip · WebSocket
 </div>
 
 ```sh
@@ -122,12 +124,12 @@ Transition: "Second experiment: heap dumps are great — until they contain pass
 
 ---
 
-# heap-dumper-sanitizer: heap dumps without secrets, sanitized while written
+# heap-dumper-sanitizer: no secrets in heap dumps
 
 <div class="flow mt-6">
-<code>jcmd GC.heap_dump</code> / <code>jmap</code> / MXBean / OOM →
-<b>DumpWriter</b> output buffer <span class="opacity-60">(hooked)</span> →
-<b>zero every primitive array</b> → file / gzip
+<code>jcmd</code> / <code>jmap</code> / MXBean / OOM →
+<b>DumpWriter</b> <span class="opacity-60">(hooked)</span> →
+<b>zero primitive arrays</b> → file / gzip
 </div>
 
 ```sh
@@ -211,6 +213,8 @@ class: text-center
 ---
 
 # Discussion
+
+<div class="mt-6"></div>
 
 <v-click>
 
