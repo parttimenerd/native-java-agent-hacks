@@ -1,6 +1,6 @@
 # Serviceability Meetup — Exploring Ideas with Native Java Agents (5 min)
 
-Eight short slides plus two live demos: **tty-capture** (JDK logs as JFR events) and
+Nine short slides plus two live demos: **tty-capture** (JDK logs as JFR events) and
 **heap-dumper-sanitizer** (heap dumps without secrets).
 
 ```sh
@@ -21,15 +21,16 @@ on `PATH`).
 |---|---|
 | 0:00 | 1 — Title |
 | 0:15 | 2 — Problem: changing the JDK is hard; GC/JIT logs go to stdout, not JFR |
-| 0:55 | 3 — **Make the native agent intrusive** (bold) |
-| 1:25 | 4 — tty-capture explainer → **Demo 1** `./demo.sh tty` |
-| 3:00 | 5 — heap-dumper-sanitizer explainer → **Demo 2** `./demo.sh heap` |
-| 4:30 | 6 — **Limitations** (bold) |
-| 4:45 | 7 — **Risks** (bold) |
-| 5:00 | 8 — Discussion (three questions, one per click) |
+| 0:50 | 3 — **Make the native agent intrusive** (bold) |
+| 1:10 | 4 — Precedent: async-profiler's own AsyncGetCallTrace (VMStructs walker) |
+| 1:35 | 5 — tty-capture explainer → **Demo 1** `./demo.sh tty` |
+| 3:05 | 6 — heap-dumper-sanitizer explainer → **Demo 2** `./demo.sh heap` |
+| 4:30 | 7 — **Limitations** (bold) |
+| 4:45 | 8 — **Risks** (bold) |
+| 5:00 | 9 — Discussion (three questions, one per click) |
 
 Over time? Skip the last two demo steps (`verify_hprof.py`, `ls -lh`), and
-say the limitations and risks in one breath.
+say the limitations and risks in one breath, or skip the async-profiler slide.
 
 ## What the audience should see
 

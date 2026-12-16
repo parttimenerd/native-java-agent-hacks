@@ -83,7 +83,44 @@ JVMTI agent finds private HotSpot symbols → swaps C++ vtable slots<br/>
   (libjvm symbol table) and swap one entry in a C++ vtable: monkey patching for HotSpot.
 - Load with -agentpath at startup, revert all patches at VM death.
 - That gives a running prototype of a JDK feature in minutes, on JDK 25 and the latest JDK.
-Transition: "First experiment: logs into JFR."
+Transition: "And this is not a crazy idea — async-profiler already does it."
+-->
+
+---
+
+# async-profiler rebuilt AsyncGetCallTrace
+
+<div class="flow mt-8">
+<code>AsyncGetCallTrace</code> <span class="opacity-60">(in the JDK, crash-prone)</span> →
+<b>own stack walker</b> via <b>VMStructs</b>
+</div>
+
+<v-click>
+
+| async-profiler | stack walking |
+|---|---|
+| 4.0 | VMStructs walker productized: `--cstack vm` |
+| 4.2 | **default on HotSpot** — no more AsyncGetCallTrace crashes |
+
+</v-click>
+<v-click>
+
+<div class="mt-6">
+Same building blocks as our agents: private layouts from <code>gHotSpotVMStructs</code>, no JDK change
+</div>
+
+</v-click>
+
+<!--
+(~25 s)
+- AsyncGetCallTrace: an unofficial, unsupported JDK export that profilers rely on;
+  it crashed in corner cases, and fixing it means changing the JDK.
+- async-profiler reimplemented it outside the JDK: it reads frame layouts, Method*,
+  nmethod data via the VMStructs table (the one jhsdb uses) and walks Java frames itself.
+- Productized in 4.0 (--cstack vm), default since 4.2 (Oct 2025). Bonus: shows
+  the compilation level per frame, which AGCT never could.
+- Point: prototyping JDK features from the outside works, and can even replace JDK APIs.
+Transition: "We go one step further and patch behaviour. First experiment: logs into JFR."
 -->
 
 ---
