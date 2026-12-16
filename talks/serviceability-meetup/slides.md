@@ -83,24 +83,24 @@ JVMTI agent finds private HotSpot symbols → swaps C++ vtable slots<br/>
   (libjvm symbol table) and swap one entry in a C++ vtable: monkey patching for HotSpot.
 - Load with -agentpath at startup, revert all patches at VM death.
 - That gives a running prototype of a JDK feature in minutes, on JDK 25 and the latest JDK.
-Transition: "And this is not a crazy idea — async-profiler already does it."
+Transition: "And this is not a crazy idea — profilers already do it."
 -->
 
 ---
 
-# async-profiler rebuilt AsyncGetCallTrace
+# Profilers already walk HotSpot from the outside
 
 <div class="flow mt-8">
 <code>AsyncGetCallTrace</code> <span class="opacity-60">(in the JDK, crash-prone)</span> →
-<b>own stack walker</b> via <b>VMStructs</b>
+<b>own stack walkers</b> built on <b>VMStructs</b>
 </div>
 
 <v-click>
 
-| async-profiler | stack walking |
+| profiler | how |
 |---|---|
-| 4.0 | VMStructs walker productized: `--cstack vm` |
-| 4.2 | **default on HotSpot** — no more AsyncGetCallTrace crashes |
+| **async-profiler** | in-process: VMStructs walker, `--cstack vm`, default since 4.2 |
+| **eBPF profilers** (OpenTelemetry) | from the kernel: VMStructs from `libjvm`, Java unwinding in eBPF |
 
 </v-click>
 <v-click>
@@ -119,6 +119,9 @@ Same building blocks as our agents: private layouts from <code>gHotSpotVMStructs
   nmethod data via the VMStructs table (the one jhsdb uses) and walks Java frames itself.
 - Productized in 4.0 (--cstack vm), default since 4.2 (Oct 2025). Bonus: shows
   the compilation level per frame, which AGCT never could.
+- eBPF profilers (OpenTelemetry eBPF profiler, ex Elastic Universal Profiling) go
+  further: no agent in the JVM at all. User space parses gHotSpotVMStructs from
+  libjvm, an eBPF program walks interpreted + compiled Java frames from the kernel.
 - Point: prototyping JDK features from the outside works, and can even replace JDK APIs.
 Transition: "We go one step further and patch behaviour. First experiment: logs into JFR."
 -->

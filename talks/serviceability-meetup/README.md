@@ -22,7 +22,7 @@ on `PATH`).
 | 0:00 | 1 — Title |
 | 0:15 | 2 — Problem: changing the JDK is hard; GC/JIT logs go to stdout, not JFR |
 | 0:50 | 3 — **Make the native agent intrusive** (bold) |
-| 1:10 | 4 — Precedent: async-profiler's own AsyncGetCallTrace (VMStructs walker) |
+| 1:10 | 4 — Precedent: async-profiler and eBPF profilers walk HotSpot via VMStructs |
 | 1:35 | 5 — tty-capture explainer → **Demo 1** `./demo.sh tty` |
 | 3:05 | 6 — heap-dumper-sanitizer explainer → **Demo 2** `./demo.sh heap` |
 | 4:30 | 7 — **Limitations** (bold) |
@@ -30,7 +30,7 @@ on `PATH`).
 | 5:00 | 9 — Discussion (three questions, one per click) |
 
 Over time? Skip the last two demo steps (`verify_hprof.py`, `ls -lh`), and
-say the limitations and risks in one breath, or skip the async-profiler slide.
+say the limitations and risks in one breath, or skip the profiler slide.
 
 ## What the audience should see
 
