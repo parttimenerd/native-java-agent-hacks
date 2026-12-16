@@ -41,6 +41,6 @@ Each agent's README is attached (`*-README.md`) with all options and caveats.
 | macOS aarch64 | `-aarch64-apple-darwin.dylib` |
 | Linux x86_64 | `-x86_64-linux.so` |
 
-License: GPL-2.0-only (`LICENSE`, `NOTICE` attached; source in the repository).
+License: MIT (`LICENSE` attached).
 
 Everything else (other agents, techniques, build instructions): see the [repository README](https://github.com/parttimenerd/native-java-agent-hacks#readme).

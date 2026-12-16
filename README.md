@@ -360,9 +360,7 @@ echo '__ZN26VM_G1CollectForAllocation4doitEv' | c++filt
 
 ## License
 
-GPL-2.0-only — see [LICENSE](LICENSE). The project was MIT-licensed until
-December 2026; contributions made under MIT keep that license too, see
-[NOTICE](NOTICE).
+MIT — see [LICENSE](LICENSE).
 
 The technique ideas draw heavily from [async-profiler](https://github.com/jvm-profiling-tools/async-profiler)
 and [meta-agent](https://github.com/parttimenerd/meta-agent).
