@@ -28,3 +28,8 @@ __pycache__/
 hotpatch/tests/hotpatch_standalone_tests
 
 techniques/*/demo
+
+# local working notes (never committed)
+docs/notes/
+hotpatch/sync.py
+.vscode/

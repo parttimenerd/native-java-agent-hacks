@@ -13,7 +13,7 @@ Usage:
 
 Examples:
   ./test.py --suite standalone --filter "patch_inline*"
-  ./test.py --ssh linux-host --suite standalone
+  ./test.py --ssh user@linux-host --suite standalone
 """
 
 import argparse

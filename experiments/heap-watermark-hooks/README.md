@@ -80,7 +80,7 @@ The agent patches 28 vtable slots (one per concrete GC operation class) using
 `doit_epilogue` then publish a seq-locked single-slot snapshot (pct/used/cap)
 into a pre-allocated mailbox and signal a dedicated worker thread; **no Java
 work happens on the VMThread** (AGENTS.md rule 8 — a listener that allocates
-from inside `doit_epilogue` crashes the JVM outright, see CAUGHT_BUGS round 6).
+from inside `doit_epilogue` crashes the JVM outright).
 
 The worker thread (attached at VMInit via `AttachCurrentThreadAsDaemon`)
 drains the mailbox and runs the hook pipeline from a normal attached Java

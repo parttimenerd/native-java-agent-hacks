@@ -13,7 +13,7 @@ Usage:
 
 Examples:
   ./build.py --clean
-  ./build.py --ssh linux-host --dir build-linux
+  ./build.py --ssh user@linux-host --dir build-linux
 """
 
 import argparse
