@@ -1,12 +1,11 @@
 # native-java-agent-hacks
 
 > [!CAUTION]
-> # 🧪 EXPERIMENTAL — RESEARCH CODE, NOT FOR PRODUCTION
+> # EXPERIMENTAL — RESEARCH CODE
 >
-> These agents monkey-patch **undocumented HotSpot internals** (C++ vtable
+> These agents monkey-patch **HotSpot internals** (C++ vtable
 > slots, private symbols, `Method*` entry points) from a native JVMTI agent.
-> They are experiments to explore what could be useful in the JDK — not a
-> supported tool or library.
+> They are experiments to explore what could be useful in the JDK.
 >
 > - A HotSpot change (renamed class, moved vtable slot, different struct
 >   layout) can make an agent **silently do nothing or crash the JVM**.
