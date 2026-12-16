@@ -1,4 +1,7 @@
-Pre-release nightly built from `main` @ [`@SHA_SHORT@`](https://github.com/parttimenerd/native-java-agent-hacks/commit/@SHA@) on @DATE@, built and tested with JDK @JDK@ on macOS aarch64 and Linux x86_64. Research code: it patches HotSpot internals and is verified on HotSpot JDK 25 and the latest JDK release (OpenJDK / SapMachine) only. Not for production.
+> [!CAUTION]
+> **🧪 EXPERIMENTAL — research code that monkey-patches HotSpot internals. It can silently do nothing or crash the JVM. Not for production.**
+
+Pre-release nightly built from `main` @ [`@SHA_SHORT@`](https://github.com/parttimenerd/native-java-agent-hacks/commit/@SHA@) on @DATE@, built and tested with JDK @JDK@ on macOS aarch64 and Linux x86_64. Verified on HotSpot JDK 25 and the latest JDK release (OpenJDK / SapMachine) only.
 
 ## Quick start
 
@@ -37,5 +40,7 @@ Each agent's README is attached (`*-README.md`) with all options and caveats.
 |---|---|
 | macOS aarch64 | `-aarch64-apple-darwin.dylib` |
 | Linux x86_64 | `-x86_64-linux.so` |
+
+License: GPL-2.0-only (`LICENSE`, `NOTICE` attached; source in the repository).
 
 Everything else (other agents, techniques, build instructions): see the [repository README](https://github.com/parttimenerd/native-java-agent-hacks#readme).

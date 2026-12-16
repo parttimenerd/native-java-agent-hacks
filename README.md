@@ -1,15 +1,20 @@
 # native-java-agent-hacks
 
-> **⚠️ WARNING — DO NOT USE IN PRODUCTION**
+> [!CAUTION]
+> # 🧪 EXPERIMENTAL — RESEARCH CODE, NOT FOR PRODUCTION
 >
-> These agents manipulate undocumented JVM internals (vtable slots, private
-> symbols, Metaspace fields) that **will crash your JVM** if symbol names,
-> struct offsets, or vtable layouts differ from what is expected, but the code 
-> is trying to do its best not to. Vtable slots
-> are discovered dynamically at load time via demangled symbol scanning
-> (no hardcoded slot numbers), but the symbol names themselves are still
-> version-specific, a refactored or renamed HotSpot class will break a patch
-> silently or fatally. This is research code.
+> These agents monkey-patch **undocumented HotSpot internals** (C++ vtable
+> slots, private symbols, `Method*` entry points) from a native JVMTI agent.
+> They are experiments to explore what could be useful in the JDK — not a
+> supported tool or library.
+>
+> - A HotSpot change (renamed class, moved vtable slot, different struct
+>   layout) can make an agent **silently do nothing or crash the JVM**.
+>   Slots and offsets are discovered at load time and the agents try hard to
+>   fail safely, but there is no guarantee.
+> - Verified only on HotSpot **JDK 25 and the latest GA release**, on
+>   **macOS aarch64 and Linux x86_64** (see [Platform support](#platform-support)).
+> - No API or compatibility promises; anything may change or disappear.
 
 Low-level JVM internals manipulation via JVMTI agents.
 Each hack is self-contained in its own directory with a Makefile, a Java demo class, and CI-tested assertions.
@@ -356,7 +361,9 @@ echo '__ZN26VM_G1CollectForAllocation4doitEv' | c++filt
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GPL-2.0-only — see [LICENSE](LICENSE). The project was MIT-licensed until
+December 2026; contributions made under MIT keep that license too, see
+[NOTICE](NOTICE).
 
 The technique ideas draw heavily from [async-profiler](https://github.com/jvm-profiling-tools/async-profiler)
 and [meta-agent](https://github.com/parttimenerd/meta-agent).

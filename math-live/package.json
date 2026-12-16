@@ -8,7 +8,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "GPL-2.0-only",
   "type": "commonjs",
   "devDependencies": {
     "@playwright/test": "^1.62.1"

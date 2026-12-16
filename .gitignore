@@ -33,3 +33,4 @@ techniques/*/demo
 docs/notes/
 hotpatch/sync.py
 .vscode/
+.claude

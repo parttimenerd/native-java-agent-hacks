@@ -51,6 +51,7 @@ if [ "$WITH_JAVA" = 1 ]; then
     cp "$REPO/gc-toggle/README.md" "$OUT/gc-toggle-README.md"
     cp "$REPO/experiments/heap-dumper-sanitizer/README.md" "$OUT/heap-dumper-sanitizer-README.md"
     cp "$REPO/tty-capture/README.md" "$OUT/tty-capture-README.md"
+    cp "$REPO/LICENSE" "$REPO/NOTICE" "$OUT/"
 fi
 
 # Smoke test: every packaged library must load into a JVM and run `-version`
