@@ -2,6 +2,8 @@
 # demo.sh — the live part of the 5-minute "Exploring Ideas with Native Java
 # Agents" demo. Each step prints the command, waits for Enter, then runs it.
 #
+# Run from anywhere, e.g. from the repo root: docs/talks/serviceability-meetup/demo.sh tty
+#
 #   ./demo.sh            all steps (tty-capture, then heap-dumper-sanitizer)
 #   ./demo.sh tty        only the tty-capture part
 #   ./demo.sh heap       only the heap-dumper-sanitizer part
@@ -12,7 +14,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-REPO=$(cd "$HERE/../.." && pwd)
+REPO=$(cd "$HERE/../../.." && pwd)
 case "$(uname -s)" in Darwin) EXT=dylib ;; *) EXT=so ;; esac
 TTY_JFR=$REPO/tty-capture/build/libtty_jfr.$EXT
 TTY_WS=$REPO/tty-capture/build/libtty_ws.$EXT

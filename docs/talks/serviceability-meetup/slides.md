@@ -10,6 +10,7 @@ info: |
   JFR events for JDK logs and sanitized heap dumps, prototyped by
   monkey-patching HotSpot from a native (JVMTI) agent.
 mdc: true
+codeCopy: true
 ---
 
 # Exploring Ideas with Native Java Agents
@@ -20,11 +21,12 @@ experiments with monkey patching HotSpot
 </div>
 
 <div class="mt-12 small">
-Johannes Bechberger · Serviceability Meetup
+Johannes Bechberger · Serviceability Meetup · github.com/parttimenerd/native-java-agent-hacks
 </div>
 
 <!--
 (~15 s)
+SETUP (before the talk, from the repo root): docs/talks/serviceability-meetup/demo.sh build
 - Two small experiments, both prototyped from the outside, against an unmodified JDK.
 Transition: "Why from the outside? Because changing the JDK is hard."
 -->
@@ -144,8 +146,18 @@ java -agentpath:$PWD/libtty_jfr.dylib=capture_ul \
 jfr print --events me.bechberger.TtyLog demo.jfr
 ```
 
-<div class="mt-4 small">
+<div class="mt-2 small">
 PrintCompilation, PrintInlining, thread dumps, <code>-Xlog</code> — all in one recording, with level + tags
+</div>
+
+<div class="demo">
+
+▶ **Demo 1**
+
+```sh
+docs/talks/serviceability-meetup/demo.sh tty
+```
+
 </div>
 
 <!--
@@ -153,7 +165,7 @@ PrintCompilation, PrintInlining, thread dumps, <code>-Xlog</code> — all in one
 - The agent swaps one vtable slot: defaultStream::write. Every line still goes to the
   console AND to a sink: gzip, a live browser view, or a JFR event.
 
-DEMO (./demo.sh tty — Enter between steps):
+DEMO (docs/talks/serviceability-meetup/demo.sh tty — Enter between steps):
 1. java ... Checkout run | grep Checkout::   → normal console output, status lines on stderr
 2. jfr print ... | grep Checkout::price     → the same lines, now as TtyLog events
 3. jfr print ... | grep 'area = "gc"'       → -Xlog:gc lines with level=info, area=gc
@@ -182,6 +194,16 @@ grep -a 4111-1111-1111-1111 sanitized.hprof        # (not found)
 |---|---|
 | objects, classes, references, array lengths | `byte[]`, `char[]`, `long[]`, … → all `String` contents |
 
+<div class="demo">
+
+▶ **Demo 2**
+
+```sh
+docs/talks/serviceability-meetup/demo.sh heap
+```
+
+</div>
+
 <!--
 (~20 s slide, then DEMO 2, ~1:15)
 - Heap dumps leave the machine: support tickets, CI artifacts, vendors.
@@ -190,7 +212,7 @@ grep -a 4111-1111-1111-1111 sanitized.hprof        # (not found)
 - The agent hooks the dump writer and zeroes primitive array data in the buffer
   before it hits the file or the gzip compressor. jcmd, jmap, MXBean, OOM, -gz, -parallel.
 
-DEMO (./demo.sh heap):
+DEMO (docs/talks/serviceability-meetup/demo.sh heap):
 1. Checkout without agent, jcmd dump, grep → card number found
 2. Checkout with agent, jcmd dump, grep → (not found)
 3. verify_hprof.py → valid HPROF, 0 non-zero arrays, SANITIZED
@@ -273,7 +295,8 @@ What would **you** prototype with an intrusive agent?
 </v-click>
 
 <div class="mt-10 small">
-github.com/parttimenerd/native-java-agent-hacks
+github.com/parttimenerd/native-java-agent-hacks<br/>
+try it: agents in the <b>nightly</b> release · demo in <code>docs/talks/serviceability-meetup</code>
 </div>
 
 <!--

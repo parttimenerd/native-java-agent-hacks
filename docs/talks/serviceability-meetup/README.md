@@ -3,14 +3,19 @@
 Nine short slides plus two live demos: **tty-capture** (JDK logs as JFR events) and
 **heap-dumper-sanitizer** (heap dumps without secrets).
 
+Slides and PDF live here; the demo runs from the **repository root** (the same
+commands as on the slides, so you can copy them):
+
 ```sh
-npm install && npm run dev       # slides (press p for presenter view with notes)
-./demo.sh build                  # once: build agents, compile Checkout.java into /tmp/meetup-demo
-./demo.sh tty                    # demo 1 — Enter runs the next step
-./demo.sh heap                   # demo 2
-./demo.sh ws                     # bonus: live view at http://127.0.0.1:7655 (Ctrl-C)
-AUTO=1 ./demo.sh                 # rehearsal without pauses (~2 s)
+docs/talks/serviceability-meetup/demo.sh build    # once: build agents, compile Checkout.java into /tmp/meetup-demo
+docs/talks/serviceability-meetup/demo.sh tty      # demo 1 — Enter runs the next step
+docs/talks/serviceability-meetup/demo.sh heap     # demo 2
+docs/talks/serviceability-meetup/demo.sh ws       # bonus: live view at http://127.0.0.1:7655 (Ctrl-C)
+AUTO=1 docs/talks/serviceability-meetup/demo.sh   # rehearsal without pauses (~20 s)
 ```
+
+Slides (in this directory): `npm install && npm run dev`, press `p` for the
+presenter view with notes. [`slides.pdf`](slides.pdf) is a static export.
 
 Works on macOS aarch64 and Linux x86_64 with JDK 25+ (`java`, `jcmd`, `jfr`
 on `PATH`).
@@ -23,8 +28,8 @@ on `PATH`).
 | 0:15 | 2 — Problem: changing the JDK is hard; GC/JIT logs go to stdout, not JFR |
 | 0:50 | 3 — **Make the native agent intrusive** (bold) |
 | 1:10 | 4 — Precedent: async-profiler and eBPF profilers walk HotSpot via VMStructs |
-| 1:35 | 5 — tty-capture explainer → **Demo 1** `./demo.sh tty` |
-| 3:05 | 6 — heap-dumper-sanitizer explainer → **Demo 2** `./demo.sh heap` |
+| 1:35 | 5 — tty-capture explainer → **Demo 1** `demo.sh tty` |
+| 3:05 | 6 — heap-dumper-sanitizer explainer → **Demo 2** `demo.sh heap` |
 | 4:30 | 7 — **Limitations** (bold) |
 | 4:45 | 8 — **Risks** (bold) |
 | 5:00 | 9 — Discussion (three questions, one per click) |

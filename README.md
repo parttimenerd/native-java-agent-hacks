@@ -358,6 +358,14 @@ echo '__ZN26VM_G1CollectForAllocation4doitEv' | c++filt
 
 ---
 
+## Talks
+
+- *Exploring Ideas with Native Java Agents* (Serviceability Meetup, 5 min):
+  [slides (PDF)](docs/talks/serviceability-meetup/slides.pdf), source and the
+  live demo script in [docs/talks/serviceability-meetup](docs/talks/serviceability-meetup).
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
