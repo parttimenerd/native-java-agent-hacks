@@ -9,7 +9,8 @@ AGENTS = gc-toggle hello-patch interrupt-suppressor thread-hider thread-namer tt
 	experiments/structured-jvm-log-bridge \
 	experiments/heap-dumper-sanitizer \
 	experiments/jfr-gz-writer \
-	experiments/instruction-hooks
+	experiments/instruction-hooks \
+	experiments/fork-heap-dumper
 
 .PHONY: all build test check clean format format-check tidy $(AGENTS)
 
