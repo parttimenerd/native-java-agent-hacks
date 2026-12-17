@@ -96,7 +96,11 @@ def probe_cp(tmp_path_factory):
 
 
 def _probe(probe_cp, mode):
-    out, code = run(["java", "-XX:+PrintCompilation", f"-agentpath:{_AGENT}",
+    # dontinline: once allow()ed, a/b must show up as their own compilations;
+    # otherwise the JIT may inline them into the recompiled spin() instead and
+    # PrintCompilation never lists them (flaky on JDK 27).
+    out, code = run(["java", "-XX:+PrintCompilation", "-XX:CompileCommand=quiet",
+                     "-XX:CompileCommand=dontinline,JitProbe$Hot::*", f"-agentpath:{_AGENT}",
                      "-cp", probe_cp, "JitProbe", mode], timeout=90)
     assert code == 0, f"{mode}: exit {code}:\n{out}"
     assert "DONE " in out, out
