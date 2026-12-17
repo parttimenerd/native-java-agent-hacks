@@ -171,7 +171,8 @@ macOS has no per-process equivalent, so no memory figure is reported there.
   killed after `timeout=` (default 600 s). The application is unaffected; the
   dump fails (`FAILED` in the log, `.part` removed).
 - A crash in the child writes `hs_err_pid<child>.log` and kills only the
-  child. On Linux the child dies with the application (`PR_SET_PDEATHSIG`).
+  child. On Linux the child dies with the application (`PR_SET_PDEATHSIG`);
+  a normal JVM exit therefore waits (up to `timeout=`) for in-flight dumps.
 - If the dump file cannot be identified (several new empty write-only files)
   or `fork()` fails, the dump runs normally, in-process.
 

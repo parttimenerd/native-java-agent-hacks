@@ -20,7 +20,8 @@
  *           3. point the parent's file descriptor at /dev/null and return
  *              without dumping.  HotSpot then finishes an empty dump: its
  *              9-byte end record goes to /dev/null and jcmd reports success.
- *           4. a reaper thread waits for the child and logs the result.
+ *           4. a reaper thread waits for the child and logs the result;
+ *              VMDeath waits for in-flight children (they die with the JVM).
  *
  *   child   1. patch the heap object's vtable (the child's private copy) so
  *              safepoint_workers() returns no workers and
@@ -102,7 +103,8 @@ static struct {
 
 static std::atomic<bool> g_ready{false}; // fork dumps enabled
 static std::atomic<bool> g_cleanup_done{false};
-static bool g_in_child = false; // set in a forked child only
+static std::atomic<int> g_in_flight{0}; // forked dumps whose reaper has not finished
+static bool g_in_child = false;         // set in a forked child only
 
 // HPROF_HEAP_DUMP_END: tag 0x2C, u4 time 0, u4 length 0.
 static const unsigned char kHeapDumpEnd[9] = {0x2C, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -319,6 +321,7 @@ static void* reap_child(void* arg) {
                (int)job->child, timed_out ? "timed out" : "failed", status, dump_ms);
     }
     free(job);
+    g_in_flight.fetch_sub(1, std::memory_order_release);
     return nullptr;
 }
 
@@ -416,8 +419,14 @@ static bool fork_dump(void* vm_op) {
     close(devnull);
     job->child = pid;
     HP_INFO("%s: forked child %d for %s (fork_ms=%.2f)", kAgent, (int)pid, job->path, job->fork_ms);
+    g_in_flight.fetch_add(1, std::memory_order_acq_rel);
     pthread_t reaper;
-    if (pthread_create(&reaper, nullptr, reap_child, job) == 0) pthread_detach(reaper);
+    if (pthread_create(&reaper, nullptr, reap_child, job) == 0) {
+        pthread_detach(reaper);
+    } else {
+        g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        free(job); // the child still writes the file; nobody logs it
+    }
     return true;
 }
 
@@ -479,6 +488,12 @@ static void JNICALL cb_vm_init(jvmtiEnv*, JNIEnv*, jthread) {
 static void cleanup_agent(const char* reason) {
     if (g_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
     g_ready.store(false, std::memory_order_release);
+    // A child dies with the JVM (PR_SET_PDEATHSIG): let in-flight dumps finish.
+    const int64_t deadline = now_ns() + (int64_t)g_cfg.timeout_s * 1000000000LL;
+    if (g_in_flight.load(std::memory_order_acquire) > 0)
+        HP_INFO("%s: waiting for %d heap dump(s) to finish", kAgent, g_in_flight.load());
+    while (g_in_flight.load(std::memory_order_acquire) > 0 && now_ns() < deadline)
+        usleep(10000);
     g_ctx.shutdown();
     HP_INFO("%s: reverted on %s", kAgent, reason);
 }
