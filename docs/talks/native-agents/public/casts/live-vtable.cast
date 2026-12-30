@@ -1,0 +1,9 @@
+{"version":3,"term":{"cols":120,"rows":24},"timestamp":1798582775,"command":"zsh -c 'source record-live-casts.sh; vtable_demo'","env":{"SHELL":"/bin/zsh"}}
+[0.012, "o", "\u001b[2m# the live-coded version — single platform, one vm_protect call\u001b[0m\r\n"]
+[1.205, "m", "clang++ -std=c++17 -O1 vtable-live.cpp -o vtabl…"]
+[0.0, "o", "\r\n\u001b[1;32m$ clang++ -std=c++17 -O1 vtable-live.cpp -o vtable-live\u001b[0m\r\n"]
+[1.182, "m", "vtable-live"]
+[0.0, "o", "\r\n\u001b[1;32m$ ./vtable-live\u001b[0m\r\n"]
+[0.529, "o", "Before:\r\nMeow!\r\nMeow!\r\nWoof!\r\n\r\nAfter (one write, every cat):\r\nWoof!\r\nWoof!\r\nWoof!\r\n\r\nAfter revert:\r\n"]
+[0.0, "o", "Meow!\r\nMeow!\r\n"]
+[0.609, "x", "0"]

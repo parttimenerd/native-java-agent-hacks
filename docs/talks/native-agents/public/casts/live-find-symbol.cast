@@ -1,0 +1,8 @@
+{"version":3,"term":{"cols":120,"rows":24},"timestamp":1798582779,"command":"zsh -c 'source record-live-casts.sh; find_symbol_demo'","env":{"SHELL":"/bin/zsh"}}
+[0.011, "o", "\u001b[2m# the live-coded version — macOS/Mach-O only, looks up sprintf\u001b[0m\r\n"]
+[1.204, "m", "clang++ -std=c++17 -O1 find-symbol-live.cpp -o …"]
+[0.0, "o", "\r\n\u001b[1;32m$ clang++ -std=c++17 -O1 find-symbol-live.cpp -o find-symbol-live\u001b[0m\r\n"]
+[1.177, "m", "find-symbol-live"]
+[0.0, "o", "\r\n\u001b[1;32m$ ./find-symbol-live\u001b[0m\r\n"]
+[0.536, "o", "dlsym:       0x18fa38f60\r\nfind_symbol: 0x18fa38f60  (matches dlsym)\r\ncalled through find_symbol's address: 3 + 4 = 7\r\n"]
+[0.614, "x", "0"]
