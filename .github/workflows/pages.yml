@@ -1,0 +1,70 @@
+name: Deploy talk decks to Pages
+
+# Builds both Slidev decks (native-agents, serviceability-meetup) plus a tiny
+# static landing page (.github/pages-index.html), and deploys them to GitHub
+# Pages. Separate from ci.yml's talk-slides job, which only builds the deck
+# as a PR-time artifact check — this workflow is the one that actually
+# publishes, and only runs on pushes to main.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/talks/native-agents/**'
+      - 'docs/talks/serviceability-meetup/**'
+      - '.github/pages-index.html'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build native-agents deck (public variant)
+        working-directory: docs/talks/native-agents
+        run: |
+          npm ci --ignore-scripts
+          node variant.mjs slides.public.md
+          npx slidev build slides.public.md --out dist --base /native-java-agent-hacks/native-agents/
+
+      - name: Build serviceability-meetup deck
+        working-directory: docs/talks/serviceability-meetup
+        run: |
+          npm ci --ignore-scripts
+          npx slidev build slides.md --out dist --base /native-java-agent-hacks/serviceability-meetup/
+
+      - name: Assemble site
+        run: |
+          mkdir -p site
+          cp -r docs/talks/native-agents/dist site/native-agents
+          cp -r docs/talks/serviceability-meetup/dist site/serviceability-meetup
+          cp .github/pages-index.html site/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

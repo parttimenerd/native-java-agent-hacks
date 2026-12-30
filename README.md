@@ -361,7 +361,11 @@ echo '__ZN26VM_G1CollectForAllocation4doitEv' | c++filt
 
 ## Talks
 
+- *6 Things You Didn't Know Native Java Agents Can Do* (draft, 60 min):
+  [live deck](https://parttimenerd.github.io/native-java-agent-hacks/native-agents/),
+  source and demo scripts in [docs/talks/native-agents](docs/talks/native-agents).
 - *Exploring Ideas with Native Java Agents* (Serviceability Meetup, 5 min):
+  [live deck](https://parttimenerd.github.io/native-java-agent-hacks/serviceability-meetup/) ·
   [slides (PDF)](docs/talks/serviceability-meetup/slides.pdf), source and the
   live demo script in [docs/talks/serviceability-meetup](docs/talks/serviceability-meetup).
 
